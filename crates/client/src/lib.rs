@@ -1,0 +1,436 @@
+mod tunnel;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use acp_room::event::{Down, Event, Participant};
+use acp_room::link::{self, RoomSender};
+use anyhow::Context;
+use futures_util::StreamExt;
+use iroh::EndpointId;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::Message;
+
+pub use acp_room;
+
+pub const PORT: u16 = 7979;
+
+pub const ALPN: &[u8] = b"atrix/0";
+
+const SCHEME: &str = "atrix://";
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub const TRUST_AFTER: u64 = 12 * 60 * 60;
+
+pub const DENIED: &str = "denied";
+
+pub const EXPIRED: &str = "This QR code or link has expired. Show a new one on the other device.";
+
+pub const INVITE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+static VIA: OnceLock<(u16, String)> = OnceLock::new();
+
+pub fn route_through(port: u16, token: String) {
+    if VIA.set((port, token)).is_err() {
+        log::warn!("tunnels already go through a local host");
+    }
+}
+
+pub async fn tunnel(id: EndpointId) -> anyhow::Result<SocketAddr> {
+    tunnel::open(id).await
+}
+
+pub async fn local(port: u16, token: &str) -> anyhow::Result<(Remote, String)> {
+    #[derive(Deserialize)]
+    struct Me {
+        link: String,
+        version: String,
+    }
+
+    let me: Me = serde_json::from_str(
+        &fetch(format!("ws://127.0.0.1:{port}/me?token={}", encode(token))).await?,
+    )?;
+    let mut remote = Remote::parse(&me.link).context("the host sent a broken link")?;
+    remote.local = Some(port);
+
+    Ok((remote, me.version))
+}
+
+async fn fetch(url: String) -> anyhow::Result<String> {
+    let connect = tokio_tungstenite::connect_async(url);
+    let (mut socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .context("the device did not answer in time")??;
+
+    while let Some(message) = socket.next().await {
+        if let Message::Text(text) = message? {
+            return Ok(text.to_string());
+        }
+    }
+
+    anyhow::bail!("the device closed without an answer")
+}
+
+fn fields(link: &str) -> Option<(EndpointId, impl Fn(&str) -> Option<String>)> {
+    let (id, query) = link.trim().strip_prefix(SCHEME)?.split_once('?')?;
+    let id = id.trim_end_matches('/').parse().ok()?;
+    let query = query.to_owned();
+    let param = move |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| percent_decode_str(value).decode_utf8_lossy().into_owned())
+    };
+
+    Some((id, param))
+}
+
+#[must_use]
+pub fn invite_code(link: &str) -> Option<(EndpointId, String)> {
+    let (id, param) = fields(link)?;
+
+    param("code")
+        .filter(|code| !code.is_empty())
+        .map(|code| (id, code))
+}
+
+pub use tunnel::use_endpoint;
+
+#[must_use]
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub link: String,
+    pub name: String,
+    #[serde(default)]
+    pub named: u64,
+    pub added: u64,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default)]
+    pub removed: Option<u64>,
+}
+
+impl Member {
+    #[must_use]
+    pub fn remote(&self) -> Option<Remote> {
+        Remote::parse(&self.link).map(|remote| Remote {
+            name: self.name.clone(),
+            ..remote
+        })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> Option<EndpointId> {
+        Remote::parse(&self.link).map(|remote| remote.id)
+    }
+
+    #[must_use]
+    pub fn present(&self) -> bool {
+        self.removed.is_none_or(|removed| self.added > removed)
+    }
+
+    #[must_use]
+    pub fn is_trusted(&self, now: u64) -> bool {
+        self.trusted || now >= self.trusted_at()
+    }
+
+    #[must_use]
+    pub fn trusted_at(&self) -> u64 {
+        self.added.saturating_add(TRUST_AFTER)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hit {
+    pub harness: String,
+    pub id: String,
+    pub snippet: String,
+}
+
+#[must_use]
+pub fn find_all(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    let hay: Vec<(usize, char)> = text
+        .char_indices()
+        .map(|(at, c)| (at, c.to_lowercase().next().unwrap_or(c)))
+        .collect();
+    let mut found = Vec::new();
+    let mut start = 0;
+
+    while start + needle.len() <= hay.len() {
+        let window = &hay[start..start + needle.len()];
+        if window.iter().map(|(_, c)| *c).eq(needle.iter().copied()) {
+            let end = hay
+                .get(start + needle.len())
+                .map_or(text.len(), |(at, _)| *at);
+            found.push(hay[start].0..end);
+            start += needle.len();
+        } else {
+            start += 1;
+        }
+    }
+
+    found
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    pub harness: String,
+    pub id: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default)]
+    pub live: bool,
+}
+
+impl SessionEntry {
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Untitled session".to_owned())
+    }
+
+    #[must_use]
+    pub fn folder(&self) -> String {
+        let path = self.cwd.to_string_lossy();
+
+        path.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(&path)
+            .to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub id: EndpointId,
+    pub name: String,
+    pub token: String,
+    pub local: Option<u16>,
+}
+
+impl Remote {
+    #[must_use]
+    pub fn parse(link: &str) -> Option<Self> {
+        let (id, param) = fields(link)?;
+        let token = param("token").filter(|token| !token.is_empty())?;
+        let name = param("name").unwrap_or_else(|| "Device".to_owned());
+
+        Some(Self {
+            id,
+            name,
+            token,
+            local: None,
+        })
+    }
+
+    #[must_use]
+    pub fn is_link(link: &str) -> bool {
+        Self::parse(link).is_some() || invite_code(link).is_some()
+    }
+
+    pub async fn resolve(link: &str) -> anyhow::Result<Self> {
+        if let Some(remote) = Self::parse(link) {
+            return Ok(remote);
+        }
+
+        let (id, code) = invite_code(link).context("not a device link")?;
+        let inviter = Self {
+            id,
+            name: String::new(),
+            token: String::new(),
+            local: None,
+        };
+        let answer = inviter.ask("redeem", &[("code", &code)]).await?;
+        anyhow::ensure!(answer != DENIED, "{EXPIRED}");
+
+        Self::parse(&answer).context("the device sent an invalid link")
+    }
+
+    #[must_use]
+    pub fn invite_link(&self, code: &str) -> String {
+        format!(
+            "{SCHEME}{}?code={}&name={}",
+            self.id,
+            encode(code),
+            encode(&self.name)
+        )
+    }
+
+    pub async fn invite(&self) -> anyhow::Result<String> {
+        let answer = self.ask("invite", &[]).await?;
+        anyhow::ensure!(answer != DENIED, "{} refused the request", self.name);
+
+        Ok(answer)
+    }
+
+    pub async fn redeemed(&self, link: &str) -> anyhow::Result<bool> {
+        Ok(self.ask("redeemed", &[("link", link)]).await? == "yes")
+    }
+
+    pub async fn revoke(&self, link: &str) -> anyhow::Result<()> {
+        self.command("revoke", &[("link", link)]).await
+    }
+
+    #[must_use]
+    pub fn link(&self) -> String {
+        format!(
+            "{SCHEME}{}?token={}&name={}",
+            self.id,
+            encode(&self.token),
+            encode(&self.name)
+        )
+    }
+
+    async fn url(&self, path: &str, params: &[(&str, &str)]) -> anyhow::Result<String> {
+        let base = match (self.local, VIA.get()) {
+            (Some(port), _) => format!("ws://127.0.0.1:{port}"),
+            (None, Some((port, token))) => {
+                let addr = fetch(format!(
+                    "ws://127.0.0.1:{port}/tunnel?token={}&device={}",
+                    encode(token),
+                    self.id
+                ))
+                .await?;
+                format!("ws://{addr}")
+            }
+            (None, None) => format!("ws://{}", tunnel::open(self.id).await?),
+        };
+        let mut url = format!("{base}/{path}?token={}", encode(&self.token));
+
+        for (name, value) in params {
+            url.push_str(&format!("&{name}={}", encode(value)));
+        }
+
+        Ok(url)
+    }
+
+    async fn ask(&self, path: &str, params: &[(&str, &str)]) -> anyhow::Result<String> {
+        fetch(self.url(path, params).await?).await
+    }
+
+    pub async fn search(&self, query: &str) -> anyhow::Result<Vec<Hit>> {
+        Ok(serde_json::from_str(
+            &self.ask("search", &[("q", query)]).await?,
+        )?)
+    }
+
+    pub async fn quit(&self) -> anyhow::Result<()> {
+        self.command("quit", &[]).await
+    }
+
+    pub async fn sessions(&self) -> anyhow::Result<Vec<SessionEntry>> {
+        Ok(serde_json::from_str(&self.ask("sessions", &[]).await?)?)
+    }
+
+    pub async fn devices(&self) -> anyhow::Result<Vec<Member>> {
+        Ok(serde_json::from_str(&self.ask("devices", &[]).await?)?)
+    }
+
+    pub async fn pair(&self, device: &Remote) -> anyhow::Result<()> {
+        self.command("pair", &[("link", &device.link())]).await
+    }
+
+    pub async fn join(&self, roster: &[Member]) -> anyhow::Result<Vec<Member>> {
+        self.exchange("join", roster).await
+    }
+
+    pub async fn sync(&self, roster: &[Member]) -> anyhow::Result<Vec<Member>> {
+        self.exchange("sync", roster).await
+    }
+
+    pub async fn trust(&self, id: &str) -> anyhow::Result<()> {
+        self.command("trust", &[("device", id)]).await
+    }
+
+    pub async fn unpair(&self, id: &str) -> anyhow::Result<()> {
+        self.command("unpair", &[("device", id)]).await
+    }
+
+    pub async fn rename(&self, id: &str, name: &str) -> anyhow::Result<()> {
+        self.command("rename", &[("device", id), ("name", name)])
+            .await
+    }
+
+    async fn exchange(&self, path: &str, roster: &[Member]) -> anyhow::Result<Vec<Member>> {
+        let roster = serde_json::to_string(roster)?;
+        let answer = self.ask(path, &[("roster", &roster)]).await?;
+        anyhow::ensure!(answer != DENIED, "{} refused the request", self.name);
+
+        Ok(serde_json::from_str(&answer)?)
+    }
+
+    async fn command(&self, path: &str, params: &[(&str, &str)]) -> anyhow::Result<()> {
+        let answer = self.ask(path, params).await?;
+        anyhow::ensure!(answer != DENIED, "{} refused the request", self.name);
+
+        Ok(())
+    }
+
+    pub async fn harnesses(&self) -> anyhow::Result<Vec<String>> {
+        Ok(serde_json::from_str(&self.ask("harnesses", &[]).await?)?)
+    }
+
+    pub async fn create(&self, harness: &str, cwd: &str) -> anyhow::Result<SessionEntry> {
+        let answer = self
+            .ask("new", &[("harness", harness), ("cwd", cwd)])
+            .await?;
+
+        Ok(serde_json::from_str(&answer)?)
+    }
+
+    pub async fn stamp(&self, entry: &SessionEntry) -> anyhow::Result<String> {
+        self.ask("stamp", &[("harness", &entry.harness), ("id", &entry.id)])
+            .await
+    }
+
+    pub async fn close(&self, entry: &SessionEntry) -> anyhow::Result<()> {
+        self.ask("close", &[("harness", &entry.harness), ("id", &entry.id)])
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn open(
+        &self,
+        entry: &SessionEntry,
+        me: &str,
+    ) -> anyhow::Result<(RoomSender, UnboundedReceiver<Down>)> {
+        let url = self
+            .url("session", &[("harness", &entry.harness), ("id", &entry.id)])
+            .await?;
+        let (room, down) = link::open(&url, Some(0))
+            .await
+            .context("cannot reach the session")?;
+
+        room.send(Event::Join {
+            who: Participant::Human(me.to_owned()),
+        });
+
+        Ok((room, down))
+    }
+}
+
+fn encode(value: &str) -> String {
+    utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
+}
