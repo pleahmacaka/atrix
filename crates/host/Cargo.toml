@@ -1,0 +1,20 @@
+[package]
+name = "atrix-host"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+acp-room = "0.3"
+agent-client-protocol = { version = "5.6", features = ["process"] }
+anyhow = "1.0.105"
+atrix-client = { version = "0.1.0", path = "../client" }
+futures-util = "0.3.34"
+iroh = "1.6.0"
+log = "0.4.35"
+percent-encoding = "2.3.2"
+serde_json = "1.0.157"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tackroom = "0.1.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-tungstenite = "0.30"
+uuid = { version = "1.29.3", features = ["v4"] }
