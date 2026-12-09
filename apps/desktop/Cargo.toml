@@ -1,0 +1,21 @@
+[package]
+name = "atrix"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+atrix-client = { version = "0.1.0", path = "../../crates/client" }
+atrix-host = { version = "0.1.0", path = "../../crates/host" }
+atrix-ui = { version = "0.1.0", path = "../../crates/ui" }
+dirs = "7.0.0"
+env_logger = "0.11.12"
+gethostname = "1.1.0"
+gpui-kit = { version = "=0.9.1", default-features = false, features = ["assets", "component"] }
+gpui-pre = { version = "=0.3.12", default-features = false, features = ["hot-reload"], optional = true }
+log = "0.4.35"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[features]
+hot-reload = ["dep:gpui-pre"]

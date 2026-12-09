@@ -1,0 +1,186 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use atrix_client::{PORT, Remote};
+use atrix_ui::Profile;
+use gpui_kit::{Bounds, px, size};
+
+const HOST_FLAG: &str = "--host";
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const HOST_WAIT: Duration = Duration::from_secs(20);
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(
+        env_logger::Env::default()
+            .default_filter_or("warn,atrix=info,atrix_host=info,atrix_client=info,atrix_ui=info"),
+    )
+    .init();
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    let dir = home()?;
+    let me = whoami();
+    let token = token(&dir)?;
+
+    if std::env::args().nth(1).as_deref() == Some(HOST_FLAG) {
+        return runtime.block_on(serve(dir, token, me));
+    }
+
+    let local = runtime.block_on(connect(&dir, &token))?;
+    atrix_client::route_through(PORT, token);
+    let pairing = Some(local.link());
+    let handle = runtime.handle().clone();
+    let host = local.clone();
+    let quitting = handle.clone();
+
+    gpui_kit::application()
+        .with_assets(atrix_ui::Assets)
+        .run(move |cx| {
+            cx.on_app_quit(move |_| {
+                let host = host.clone();
+                let ended = quitting.block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(3), host.quit()).await
+                });
+                if !matches!(ended, Ok(Ok(()))) {
+                    log::warn!("the host did not stop");
+                }
+                async {}
+            })
+            .detach();
+
+            atrix_ui::init(
+                cx,
+                handle,
+                Profile {
+                    me,
+                    pairing,
+                    data_dir: Some(dir),
+                    save_remote: None,
+                },
+            );
+
+            let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+            if let Err(error) = atrix_ui::open(cx, Some(local), Some(bounds)) {
+                eprintln!("cannot open the window: {error:#}");
+                cx.quit();
+            }
+        });
+
+    Ok(())
+}
+
+async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()> {
+    let host = atrix_host::start(atrix_host::Config {
+        port: PORT,
+        token,
+        owner,
+        name: gethostname::gethostname().to_string_lossy().into_owned(),
+        dir,
+        version: VERSION.to_owned(),
+    })
+    .await?;
+    host.stopped().await;
+
+    Ok(())
+}
+
+async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
+    if let Ok((host, version)) = atrix_client::local(PORT, token).await {
+        let busy = host
+            .sessions()
+            .await
+            .is_ok_and(|sessions| sessions.iter().any(|session| session.open));
+        if version == VERSION || busy {
+            return Ok(host);
+        }
+
+        host.quit().await?;
+        wait(|| async { atrix_client::local(PORT, token).await.is_err() }).await?;
+    }
+
+    launch(dir)?;
+    wait(|| async { atrix_client::local(PORT, token).await.is_ok() }).await?;
+
+    Ok(atrix_client::local(PORT, token).await?.0)
+}
+
+async fn wait<F: Future<Output = bool>>(done: impl Fn() -> F) -> anyhow::Result<()> {
+    let start = Instant::now();
+    while !done().await {
+        anyhow::ensure!(
+            start.elapsed() < HOST_WAIT,
+            "the background host did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    Ok(())
+}
+
+fn launch(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let log = std::fs::File::create(dir.join("host.log"))?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(HOST_FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+        let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        // a job without breakaway rights rejects the flag, and its kill-on-close would take the host down with the window
+        if command
+            .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        command.creation_flags(flags);
+    }
+
+    command.spawn()?;
+
+    Ok(())
+}
+
+fn home() -> anyhow::Result<PathBuf> {
+    Ok(dirs::home_dir()
+        .context("no home directory")?
+        .join(".atrix"))
+}
+
+fn token(dir: &Path) -> anyhow::Result<String> {
+    let path = dir.join("token");
+
+    if let Ok(token) = std::fs::read_to_string(&path)
+        && !token.trim().is_empty()
+    {
+        return Ok(token.trim().to_owned());
+    }
+
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, &token)?;
+
+    Ok(token)
+}
+
+fn whoami() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "me".to_owned())
+}
