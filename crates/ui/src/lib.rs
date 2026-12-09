@@ -1,0 +1,131 @@
+mod assets;
+mod autoscroll;
+mod chat;
+mod invite;
+mod launch;
+mod menu;
+mod motion;
+mod seen;
+mod settings;
+mod smooth;
+mod style;
+mod transcript;
+mod update;
+mod workspace;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use atrix_client::Remote;
+use futures::channel::oneshot;
+use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::{
+    App, AppContext, Bounds, Context, Edges, Entity, Global, IntoElement, KeyBinding, Pixels,
+    Render, StyleRefinement, Styled, Window, WindowBounds, WindowOptions,
+};
+
+gpui_kit::actions!(atrix, [SearchSessions, FindSessions, NewSession]);
+
+#[cfg(target_os = "macos")]
+const FIND_KEYS: &str = "cmd-shift-f";
+
+#[cfg(not(target_os = "macos"))]
+const FIND_KEYS: &str = "ctrl-shift-f";
+
+#[cfg(target_os = "macos")]
+const SEARCH_KEYS: &str = "cmd-k";
+
+#[cfg(not(target_os = "macos"))]
+const SEARCH_KEYS: &str = "ctrl-k";
+
+#[cfg(target_os = "macos")]
+const NEW_KEYS: &str = "cmd-n";
+
+#[cfg(not(target_os = "macos"))]
+const NEW_KEYS: &str = "ctrl-n";
+
+pub use assets::Assets;
+pub use settings::Settings;
+pub use workspace::Workspace;
+
+pub struct Runtime(pub tokio::runtime::Handle);
+
+impl Global for Runtime {}
+
+pub type SaveRemote = Arc<dyn Fn(&Remote) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Profile {
+    pub me: String,
+    pub pairing: Option<String>,
+    pub data_dir: Option<PathBuf>,
+    pub save_remote: Option<SaveRemote>,
+}
+
+impl Global for Profile {}
+
+pub struct SafeArea(pub fn() -> Edges<Pixels>);
+
+impl Global for SafeArea {}
+
+pub struct Scanner(pub fn() -> Result<Option<String>, String>);
+
+impl Global for Scanner {}
+
+pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
+    gpui_kit::init(cx);
+    cx.bind_keys([
+        KeyBinding::new(SEARCH_KEYS, SearchSessions, None),
+        KeyBinding::new(FIND_KEYS, FindSessions, None),
+        KeyBinding::new(NEW_KEYS, NewSession, None),
+    ]);
+    let settings = Settings::load(profile.data_dir.as_ref());
+    style::apply_theme(&settings, cx);
+    cx.set_reduce_motion(!settings.motion);
+    cx.set_global(settings);
+    cx.set_global(Runtime(runtime));
+    cx.set_global(profile);
+}
+
+pub fn open(
+    cx: &mut App,
+    remote: Option<Remote>,
+    bounds: Option<Bounds<Pixels>>,
+) -> anyhow::Result<()> {
+    let options = WindowOptions {
+        window_bounds: bounds.map(WindowBounds::Windowed),
+        window_background: Settings::get(cx).background(),
+        ..TitleBar::window_options()
+    };
+
+    cx.open_window(options, |window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(remote, window, cx));
+        let frame = cx.new(|_| Frame(workspace));
+        cx.new(|cx| Root::new(frame, window, cx))
+    })?;
+
+    Ok(())
+}
+
+struct Frame(Entity<Workspace>);
+
+impl Render for Frame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .clone()
+            .cached(StyleRefinement::default().size_full())
+    }
+}
+
+fn spawn<T: Send + 'static>(
+    cx: &App,
+    future: impl Future<Output = T> + Send + 'static,
+) -> oneshot::Receiver<T> {
+    let (tx, rx) = oneshot::channel();
+    cx.global::<Runtime>().0.spawn(async move {
+        let _ = tx.send(future.await);
+    });
+
+    rx
+}
