@@ -1,0 +1,138 @@
+extern crate gpui_mobile;
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use atrix_client::Remote;
+use atrix_ui::Profile;
+use gpui_kit::App;
+
+const REMOTE_FILE: &str = "remote.txt";
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+    RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
+}
+
+fn data_dir() -> Option<PathBuf> {
+    gpui_mobile::packages::path_provider::support_directory()
+        .or_else(|_| gpui_mobile::packages::path_provider::documents_directory())
+        .ok()
+}
+
+fn saved_remote(dir: Option<&PathBuf>) -> Option<Remote> {
+    let link = std::fs::read_to_string(dir?.join(REMOTE_FILE)).ok()?;
+
+    Remote::parse(&link)
+}
+
+pub fn start(cx: &mut App) {
+    let dir = data_dir();
+    let remote = saved_remote(dir.as_ref());
+    let save_dir = dir.clone();
+
+    atrix_ui::init(
+        cx,
+        runtime().handle().clone(),
+        Profile {
+            me: "mobile".to_owned(),
+            pairing: None,
+            data_dir: dir,
+            save_remote: Some(Arc::new(move |remote: &Remote| {
+                if let Some(dir) = &save_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    if let Err(error) = std::fs::write(dir.join(REMOTE_FILE), remote.link()) {
+                        log::warn!("cannot save the pairing link: {error}");
+                    }
+                }
+            })),
+        },
+    );
+
+    #[cfg(target_os = "android")]
+    cx.set_global(atrix_ui::Scanner(scan_qr));
+
+    #[cfg(target_os = "ios")]
+    cx.set_global(atrix_ui::SafeArea(ios_safe_area));
+
+    if let Err(error) = atrix_ui::open(cx, remote, None) {
+        log::error!("cannot open the window: {error:#}");
+    }
+    cx.activate(true);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    use gpui_kit::Application;
+    use gpui_mobile::android::jni;
+
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("atrix"),
+    );
+    jni::install_panic_hook();
+
+    let _platform = jni::init_platform(&app);
+    let Some(shared) = jni::shared_platform() else {
+        log::error!("no android platform");
+        return;
+    };
+
+    Application::with_platform(shared.into_rc())
+        .with_assets(atrix_ui::Assets)
+        .run(start);
+
+    std::process::exit(0);
+}
+
+#[cfg(target_os = "ios")]
+fn ios_safe_area() -> gpui_kit::Edges<gpui_kit::Pixels> {
+    let (top, bottom, left, right) = gpui_mobile::safe_area_insets();
+
+    gpui_kit::Edges {
+        top: gpui_kit::px(top),
+        right: gpui_kit::px(right),
+        bottom: gpui_kit::px(bottom),
+        left: gpui_kit::px(left),
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_register_app() {
+    gpui_mobile::ios::ffi::set_app_callback(Box::new(start));
+}
+
+#[cfg(target_os = "ios")]
+pub fn ios_main() {
+    gpui_ios_register_app();
+    gpui_mobile::ios::ffi::run_app();
+}
+
+#[cfg(target_os = "android")]
+fn scan_qr() -> Result<Option<String>, String> {
+    use gpui_mobile::android::jni as helpers;
+    use jni::objects::JValue;
+
+    helpers::with_env(|env| {
+        let activity = helpers::activity(env)?;
+        let class = helpers::find_app_class(env, "dev.atrix.app.AtrixScanner")?;
+        let value = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("scan"),
+                jni::jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })?;
+
+        Ok((!value.is_null()).then(|| helpers::get_string(env, &value)))
+    })
+}
