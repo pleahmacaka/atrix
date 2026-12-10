@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: gh release create "$TAG" --title "$TAG" --generate-notes
+
+  windows:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo build --release --locked -p atrix
+      - shell: pwsh
+        run: |
+          $zip = "atrix-$env:TAG-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path target/release/atrix.exe -DestinationPath $zip
+          gh release upload $env:TAG $zip
+
+  android:
+    needs: release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - run: |
+          $env:ANDROID_NDK_HOME = $env:ANDROID_NDK_LATEST_HOME
+          cargo ndk -t arm64-v8a -P 26 -o apps/mobile/android/app/src/main/jniLibs build --release --locked -p atrix-mobile
+      - working-directory: apps/mobile/android
+        run: |
+          ./gradlew.bat assembleDebug -Pabis=arm64-v8a
+          $apk = "atrix-$env:TAG-android-arm64.apk"
+          Move-Item app/build/outputs/apk/debug/app-debug.apk $apk
+          gh release upload $env:TAG $apk
