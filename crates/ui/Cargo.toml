@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-acp-room = "0.3"
+acp-room = { version = "0.4.0" }
 agent-client-protocol = "5.6"
 anyhow = "1.0.105"
 atrix-client = { version = "0.1.0", path = "../client" }

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use atrix_client::{Member, Remote, SessionEntry};
+use atrix_client::{Agent, Member, Remote, SessionEntry};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -17,17 +17,20 @@ use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandSt
 use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::HandleEdge;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    Colorize, Icon, Sizable, StyledExt, TitleBar, WindowExt, h_flex, v_flex,
+    ActiveTheme, Colorize, Icon, Sizable, StyledExt, TitleBar, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnimationExt, AnyElement, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle,
     Image, ImageFormat, KeyDownEvent, MouseButton, ObjectFit, SharedString, StyleRefinement,
-    Subscription, UniformListScrollHandle, WeakEntity, Window, div, img, px, relative,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, div, img, px, relative, rems,
     uniform_list,
 };
 
@@ -35,23 +38,29 @@ use self::finder::Finder;
 use self::panes::{DraggedSession, Pane, SIDEBAR_RANGE, SidebarEdge, Zone};
 use crate::autoscroll::{self, Autoscroll};
 use crate::chat::Chat;
-use crate::launch::{Launch, LaunchEvent, Place};
+use crate::compose::{Compose, ComposeEvent, Place};
+use crate::onboarding::{Onboarding, OnboardingEvent};
 use crate::seen::Seen;
 use crate::settings::{Group, MAX_SCALE, MIN_SCALE, Settings, Show};
 use crate::smooth::Smooth;
 use crate::style::{Palette, badge};
 use crate::{FindSessions, NewSession, Profile, Scanner, SearchSessions, spawn};
-use crate::{menu, motion, update};
+use crate::{agents, menu, motion, update};
 
+pub(crate) use preferences::ACCENTS;
 pub use preferences::Section;
 
 const WIDE: f32 = 760.;
 
-const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+pub(crate) const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 const POLL: Duration = Duration::from_secs(20);
 
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
+
+const AGENTS_CHECK: Duration = Duration::from_secs(5 * 60);
+
+const STACK: usize = 5;
 
 #[derive(Clone)]
 enum Upgrade {
@@ -149,7 +158,7 @@ enum Manage {
 enum Page {
     Home,
     Chat(Entity<Chat>),
-    New(Entity<Launch>),
+    New(Entity<Compose>),
     Settings(Section),
     Search,
 }
@@ -176,7 +185,6 @@ pub struct Workspace {
     pairing_note: Option<SharedString>,
     setup_note: Option<SharedString>,
     section_open: bool,
-    page_subscription: Option<Subscription>,
     seen: Seen,
     collapsed: HashSet<String>,
     roster: Vec<Member>,
@@ -193,6 +201,9 @@ pub struct Workspace {
     rows: RefCell<Option<(RowsKey, Rows)>>,
     autoscroll: Option<Autoscroll>,
     upgrade: Upgrade,
+    compose: Option<Entity<Compose>>,
+    compose_subscription: Option<Subscription>,
+    agents: Rc<Vec<Agent>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,7 +304,6 @@ impl Workspace {
             pairing_note: None,
             setup_note: None,
             section_open: false,
-            page_subscription: None,
             seen: Seen::load(cx.global::<Profile>().data_dir.as_ref()),
             collapsed: HashSet::new(),
             roster: Vec::new(),
@@ -310,9 +320,27 @@ impl Workspace {
             rows: RefCell::new(None),
             autoscroll: None,
             upgrade: Upgrade::Current,
+            compose: None,
+            compose_subscription: None,
+            agents: Rc::new(Vec::new()),
             _subscriptions: subscriptions,
         };
         workspace.refresh(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |this, cx| this.load_agents(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(AGENTS_CHECK).await;
+            }
+        })
+        .detach();
+        if !MOBILE && workspace.remote.is_some() && !Settings::get(cx).onboarded {
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |this, cx| this.onboard(window, cx));
+            });
+        }
         let runtime = cx.global::<crate::Runtime>().0.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -541,6 +569,7 @@ impl Workspace {
                 if let (0, Ok(members)) = (index, devices) {
                     this.apply_roster(members, cx);
                 }
+                this.sync_compose(cx);
                 cx.notify();
             });
         })
@@ -674,19 +703,105 @@ impl Workspace {
         cx.notify();
     }
 
-    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.devices.is_empty() {
+    pub(super) fn load_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.devices.first().map(|device| device.remote.clone()) else {
             return;
-        }
+        };
 
-        let places = self
-            .devices
+        let listed = spawn(cx, async move { remote.agents().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(listed) = listed.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match listed {
+                Ok(agents) => {
+                    this.agents = Rc::new(agents);
+                    cx.notify();
+                }
+                Err(error) => log::info!("cannot list agents: {error:#}"),
+            });
+        })
+        .detach();
+    }
+
+    fn onboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let onboarding = cx.new(|_| Onboarding::new(view));
+        cx.subscribe_in(
+            &onboarding,
+            window,
+            |this, _, _: &OnboardingEvent, window, cx| {
+                this.change(window, cx, |settings| settings.onboarded = true);
+                window.close_dialog(cx);
+            },
+        )
+        .detach();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .w(px(560.))
+                .p_0()
+                .entrance(DialogEntrance::FadeSlide)
+                .bg(Palette::new(None).panel)
+                .close_button(false)
+                .overlay_closable(false)
+                .keyboard(false)
+                .child(onboarding.clone())
+        });
+    }
+
+    pub(crate) fn agents(&self) -> Rc<Vec<Agent>> {
+        self.agents.clone()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        self.devices
             .iter()
             .map(|device| Place {
                 remote: device.remote.clone(),
                 folders: recent_folders(&device.listing),
             })
-            .collect();
+            .collect()
+    }
+
+    fn ensure_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Compose> {
+        if let Some(compose) = &self.compose {
+            return compose.clone();
+        }
+
+        let places = self.places();
+        let compose = cx.new(|cx| Compose::new(places, 0, window, cx));
+        self.compose_subscription = Some(cx.subscribe_in(
+            &compose,
+            window,
+            |this, compose, event, window, cx| match event {
+                ComposeEvent::Back => this.show(Page::Home, cx),
+                ComposeEvent::Started(device, entry, text) => {
+                    compose.update(cx, |compose, cx| compose.clear(window, cx));
+                    this.select(*device, (**entry).clone(), window, cx);
+                    if let Page::Chat(chat) = &this.page {
+                        chat.update(cx, |chat, cx| chat.queue(text.clone(), cx));
+                    }
+                    this.refresh(cx);
+                }
+            },
+        ));
+        self.compose = Some(compose.clone());
+
+        compose
+    }
+
+    fn sync_compose(&self, cx: &mut Context<Self>) {
+        if let Some(compose) = self.compose.clone() {
+            let places = self.places();
+            compose.update(cx, |compose, cx| compose.update_places(places, cx));
+        }
+    }
+
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.devices.is_empty() {
+            return;
+        }
+
         let current = match &self.page {
             Page::Chat(chat) => {
                 let (id, ..) = chat.read(cx).key();
@@ -698,17 +813,16 @@ impl Workspace {
             _ => 0,
         };
 
-        let launch = cx.new(|cx| Launch::new(places, current, window, cx));
-        self.page_subscription =
-            Some(
-                cx.subscribe_in(&launch, window, |this, _, event, window, cx| match event {
-                    LaunchEvent::Back => this.show(Page::Home, cx),
-                    LaunchEvent::Started(device, entry) => {
-                        this.select(*device, (**entry).clone(), window, cx);
-                    }
-                }),
-            );
-        self.show(Page::New(launch), cx);
+        let compose = self.ensure_compose(window, cx);
+        compose.update(cx, |compose, cx| {
+            compose.prefer(current, cx);
+            compose.focus(window, cx);
+        });
+        if window.viewport_size().width >= px(WIDE) {
+            self.show(Page::Home, cx);
+        } else {
+            self.show(Page::New(compose), cx);
+        }
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1306,7 +1420,7 @@ impl Workspace {
                             "new",
                             IconName::SquarePen,
                             "New session",
-                            matches!(self.page, Page::New(_)),
+                            matches!(self.page, Page::New(_) | Page::Home),
                             &palette,
                         )
                         .child(shortcut("Ctrl N"))
@@ -1350,49 +1464,215 @@ impl Workspace {
                     ),
             )
             .child(list)
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_2()
-                    .gap_2()
-                    .child(
-                        div().flex_1().child(
-                            self.nav(
-                                "settings",
-                                IconName::Settings,
-                                "Settings",
-                                matches!(self.page, Page::Settings(_)),
-                                &palette,
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.section_open = false;
-                                this.show(Page::Settings(Section::About), cx);
-                            })),
-                        ),
-                    )
-                    .children(self.render_upgrade(cx)),
-            )
+            .child(self.render_footer(cx))
             .into_any_element()
     }
 
-    fn render_upgrade(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let button = Button::new("upgrade").small().cursor_pointer();
-        let button = match &self.upgrade {
-            Upgrade::Current => return None,
-            Upgrade::Ready(version) => button
-                .primary()
-                .label("Update")
-                .tooltip(format!("Install {version} and restart")),
-            Upgrade::Installing => button.primary().loading(true).label("Updating"),
-            Upgrade::Failed(error) => button.danger().label("Retry update").tooltip(error.clone()),
-        };
+    fn render_agents(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.agents.is_empty() || self.remote.is_none() {
+            return None;
+        }
+
+        let palette = Palette::of(cx);
+        let shown = self
+            .agents
+            .iter()
+            .take(STACK)
+            .enumerate()
+            .map(|(n, agent)| {
+                let summary = SharedString::from(agents::summary(agent));
+                div()
+                    .id(("stack", n))
+                    .when(n > 0, |avatar| avatar.ml(px(-6.)))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(palette.window)
+                    .child(agents::avatar(&agent.harness, rems(1.25), &palette))
+                    .tooltip(move |window, cx| Tooltip::new(summary.clone()).build(window, cx))
+            });
+        let more = self.agents.len().saturating_sub(STACK);
+        let account = self.agents.iter().find(|agent| agent.plan.is_some());
+        let label = account.and_then(|agent| {
+            let plan = agent.plan.clone()?;
+            let summary = SharedString::from(agents::summary(agent));
+            Some(
+                div()
+                    .id("stack-plan")
+                    .ml_1()
+                    .child(agents::plan(plan, &palette, cx))
+                    .tooltip(move |window, cx| Tooltip::new(summary.clone()).build(window, cx)),
+            )
+        });
+        let list = self.agents.clone();
 
         Some(
-            button
-                .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+            div()
+                .occlude()
+                .pr_2()
+                .child(
+                    Popover::new("agents")
+                        .anchor(Anchor::TopRight)
+                        .trigger(
+                            Button::new("agents-trigger")
+                                .ghost()
+                                .small()
+                                .cursor_pointer()
+                                .child(h_flex().items_center().children(shown).when(
+                                    more > 0,
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .ml_1()
+                                                .text_xs()
+                                                .text_color(palette.muted)
+                                                .child(SharedString::from(format!("+{more}"))),
+                                        )
+                                    },
+                                ))
+                                .children(label),
+                        )
+                        .content(move |_, _, cx| {
+                            let palette = Palette::of(cx);
+                            v_flex()
+                                .id("agents-list")
+                                .w(px(340.))
+                                .max_h(px(520.))
+                                .overflow_y_scroll()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Agents on this device"),
+                                )
+                                .children(
+                                    list.iter().map(|agent| agents::card(agent, &palette, cx)),
+                                )
+                        }),
+                )
                 .into_any_element(),
         )
+    }
+
+    fn render_upgrade(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let accent = cx.theme().primary;
+        let palette = Palette::of(cx);
+        let (text, clickable, tooltip) = match &self.upgrade {
+            Upgrade::Current => return None,
+            Upgrade::Ready(version) => (
+                SharedString::from(format!("Update to {version}")),
+                true,
+                Some(SharedString::from("Install the update and restart Atrix")),
+            ),
+            Upgrade::Installing => (SharedString::from("Installing update"), false, None),
+            Upgrade::Failed(error) => (
+                SharedString::from("Update failed. Retry"),
+                true,
+                Some(error.clone()),
+            ),
+        };
+        let installing = matches!(self.upgrade, Upgrade::Installing);
+
+        Some(
+            motion::rise(
+                h_flex()
+                    .id("upgrade")
+                    .gap_2()
+                    .px_3()
+                    .h_8()
+                    .rounded_lg()
+                    .bg(accent.opacity(0.16))
+                    .text_sm()
+                    .text_color(accent.blend(palette.text.opacity(0.45)))
+                    .child(Icon::new(IconName::ArrowDown).size_3p5())
+                    .child(if installing {
+                        ShimmerText::new(text).into_any_element()
+                    } else {
+                        div().child(text).into_any_element()
+                    })
+                    .when(clickable, |banner| {
+                        banner
+                            .cursor_pointer()
+                            .hover(|banner| banner.bg(accent.opacity(0.24)))
+                            .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                    })
+                    .when_some(tooltip, |banner, tooltip| {
+                        banner.tooltip(move |window, cx| {
+                            Tooltip::new(tooltip.clone()).build(window, cx)
+                        })
+                    }),
+                "upgrade-banner",
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let accent = cx.theme().primary;
+        let name = self
+            .devices
+            .first()
+            .map(|device| device.remote.name.clone())
+            .unwrap_or_default();
+        let initial = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map_or('?', |c| c.to_ascii_uppercase())
+            .to_string();
+        let settings = matches!(self.page, Page::Settings(_));
+
+        v_flex()
+            .flex_none()
+            .px_2()
+            .pb_2()
+            .pt_1()
+            .gap_2()
+            .children(self.render_upgrade(cx))
+            .child(
+                h_flex()
+                    .id("device")
+                    .gap_2p5()
+                    .px_2()
+                    .h_9()
+                    .relative()
+                    .rounded_lg()
+                    .hover(|row| row.bg(palette.hover))
+                    .child(motion::highlight("selection", settings, palette.selected))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size_6()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(accent.opacity(0.85))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().primary_foreground)
+                            .child(SharedString::from(initial)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(SharedString::from(name)),
+                    )
+                    .child(
+                        Icon::new(IconName::Settings)
+                            .size_4()
+                            .text_color(palette.muted),
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.section_open = false;
+                        this.show(Page::Settings(Section::About), cx);
+                    })),
+            )
     }
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
@@ -1613,12 +1893,16 @@ impl Workspace {
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element()
             }
-            Page::New(launch) => {
-                launch.update(cx, |launch, _| launch.set_back(back));
-                launch.clone().into_any_element()
+            Page::New(compose) => {
+                compose.update(cx, |compose, _| compose.set_back(back));
+                compose.clone().into_any_element()
             }
             Page::Settings(section) => self.render_settings(*section, back, cx).into_any_element(),
             Page::Search => self.render_finder(cx),
+            Page::Home if let Some(compose) = self.compose.clone() => {
+                compose.update(cx, |compose, _| compose.set_back(false));
+                compose.into_any_element()
+            }
             Page::Home => {
                 let palette = Palette::of(cx);
                 v_flex()
@@ -2012,25 +2296,27 @@ impl Workspace {
             }))
         } else {
             root.child(
-                TitleBar::new().child(
-                    h_flex().pl_1().child(
-                        div().occlude().child(
-                            Button::new("toggle-sidebar")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::PanelLeft))
-                                .cursor_pointer()
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.hover_toggle(*hovered, cx);
-                                }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar = !this.sidebar;
-                                    this.peek = false;
-                                    cx.notify();
-                                })),
+                TitleBar::new()
+                    .child(
+                        h_flex().pl_1().child(
+                            div().occlude().child(
+                                Button::new("toggle-sidebar")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::PanelLeft))
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.hover_toggle(*hovered, cx);
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar = !this.sidebar;
+                                        this.peek = false;
+                                        cx.notify();
+                                    })),
+                            ),
                         ),
-                    ),
-                ),
+                    )
+                    .children(self.render_agents(cx)),
             )
         };
 
@@ -2051,6 +2337,9 @@ impl Workspace {
 
         if self.remote.is_none() {
             return root.child(self.render_setup(cx));
+        }
+        if self.compose.is_none() && !self.devices.is_empty() {
+            self.ensure_compose(window, cx);
         }
 
         if !wide {

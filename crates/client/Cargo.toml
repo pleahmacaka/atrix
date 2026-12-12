@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-acp-room = "0.3"
+acp-room = { version = "0.4.0" }
 anyhow = "1.0.105"
 futures-util = "0.3.34"
 iroh = "1.6.0"

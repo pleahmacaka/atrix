@@ -2,7 +2,7 @@ use acp_room::event::{Down, Event, Participant, text_of};
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema,
     EmbeddedResourceResource, EnumOption, MessageId, MultiSelectItems, PermissionOption,
-    RequestPermissionRequest, SessionUpdate, ToolCallStatus,
+    RequestPermissionRequest, SessionConfigOption, SessionUpdate, ToolCallStatus,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +59,7 @@ pub struct Transcript {
     pub items: Vec<Item>,
     pub commands: Vec<SlashCommand>,
     pub agents: Vec<String>,
+    pub options: Vec<SessionConfigOption>,
     pub me: Option<String>,
     pub running: bool,
     message: Option<MessageId>,
@@ -276,6 +277,7 @@ impl Transcript {
                     })
                     .collect();
             }
+            SessionUpdate::ConfigOptionUpdate(update) => self.options = update.config_options,
             _ => {}
         }
     }

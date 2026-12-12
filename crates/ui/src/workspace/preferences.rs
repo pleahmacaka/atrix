@@ -6,7 +6,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable, Size, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Colorize, Icon, Sizable, Size, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px, rems, rgb};
 
@@ -23,17 +23,19 @@ pub enum Section {
     Devices,
     Sync,
     Appearance,
+    Agents,
 }
 
-const SECTIONS: [(Section, IconName, &str); 4] = [
+const SECTIONS: [(Section, IconName, &str); 5] = [
     (Section::About, IconName::Info, "About"),
+    (Section::Agents, IconName::Bot, "Agents"),
     (Section::Devices, IconName::Monitor, "Devices"),
     (Section::Sync, IconName::ArrowLeftRight, "Sync"),
     (Section::Appearance, IconName::Palette, "Appearance"),
 ];
 
 impl Workspace {
-    pub(super) fn change(
+    pub(crate) fn change(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -48,6 +50,21 @@ impl Workspace {
         cx.set_reduce_motion(!settings.motion);
         window.set_background_appearance(settings.background());
         cx.refresh_windows();
+    }
+
+    pub(crate) fn set_accent(
+        &mut self,
+        color: Option<gpui_kit::Hsla>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.accent.update(cx, |state, cx| match color {
+            Some(color) => state.set_value(color, window, cx),
+            None => state.clear_value(window, cx),
+        });
+        self.change(window, cx, |settings| {
+            settings.accent = color.map(|color| color.to_hex());
+        });
     }
 
     fn show_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -155,6 +172,7 @@ impl Workspace {
             Section::Devices => self.render_devices(&palette, cx),
             Section::Sync => self.render_sync(&palette, cx),
             Section::Appearance => self.render_appearance(&palette, cx),
+            Section::Agents => self.render_agents_section(&palette, cx),
         };
 
         v_flex()
@@ -471,6 +489,40 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_agents_section(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let list = self.agents();
+
+        v_flex()
+            .gap_3()
+            .py_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(label(
+                        palette,
+                        "Agents on this device",
+                        Some("Accounts and usage of installed agent CLIs."),
+                    ))
+                    .child(
+                        Button::new("agents-refresh")
+                            .small()
+                            .ghost()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.load_agents(cx))),
+                    ),
+            )
+            .when(list.is_empty(), |column| {
+                column.child(value(palette, "No agents found"))
+            })
+            .children(
+                list.iter()
+                    .map(|agent| crate::agents::card(agent, palette, cx)),
+            )
+            .into_any_element()
+    }
+
     fn render_appearance(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let settings = Settings::get(cx);
         let acrylic = settings.acrylic;
@@ -612,7 +664,7 @@ impl Workspace {
     }
 }
 
-const ACCENTS: [u32; 10] = [
+pub(crate) const ACCENTS: [u32; 10] = [
     0x3b82f6, 0x6366f1, 0x8b5cf6, 0xec4899, 0xef4444, 0xf97316, 0xf59e0b, 0x22c55e, 0x14b8a6,
     0xededed,
 ];

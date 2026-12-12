@@ -8,8 +8,8 @@ use acp_room::link::RoomSender;
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
     ElicitationContentValue, EmbeddedResource, EmbeddedResourceResource, ImageContent,
-    RequestPermissionOutcome, ResourceLink, SelectedPermissionOutcome, TextResourceContents,
-    ToolCallStatus,
+    RequestPermissionOutcome, ResourceLink, SelectedPermissionOutcome, SessionConfigId,
+    SessionConfigOptionValue, SessionUpdate, TextResourceContents, ToolCallStatus,
 };
 use anyhow::Context as _;
 use atrix_client::{Remote, SessionEntry};
@@ -42,7 +42,7 @@ use crate::style::{Palette, badge};
 use crate::transcript::{Field, Item, SlashCommand, Transcript, tidy};
 use crate::workspace::header;
 use crate::{Profile, spawn};
-use crate::{menu, motion};
+use crate::{menu, motion, options};
 
 const LABEL_WIDTH: f32 = 14.;
 
@@ -98,6 +98,7 @@ pub struct Chat {
     pick: usize,
     dismissed: Option<String>,
     slash_scroll: ScrollHandle,
+    queued: Option<String>,
     _subscription: Subscription,
     _intercept: Subscription,
 }
@@ -135,6 +136,9 @@ impl Chat {
                     let _ = this.update(cx, |this, cx| {
                         this.room = Some(room);
                         this.opened = Some(Instant::now());
+                        if let Some(text) = this.queued.take() {
+                            this.post(text, cx);
+                        }
                         cx.notify();
                     });
                     frames
@@ -192,6 +196,7 @@ impl Chat {
             pick: 0,
             dismissed: None,
             slash_scroll: ScrollHandle::new(),
+            queued: None,
             _subscription: subscription,
             _intercept: intercept,
         }
@@ -210,7 +215,20 @@ impl Chat {
                 }
                 this.heard = Instant::now();
                 let ours = this.transcript.running;
+                let configured = matches!(
+                    &frame,
+                    Down::Envelope(envelope) if matches!(
+                        envelope.event,
+                        Event::AgentUpdate {
+                            update: SessionUpdate::ConfigOptionUpdate(_),
+                            ..
+                        }
+                    )
+                );
                 this.transcript.apply(frame);
+                if configured {
+                    Settings::remember(&this.entry.harness, &this.transcript.options, cx);
+                }
                 if ours || this.transcript.running {
                     this.stamp = None;
                 }
@@ -391,21 +409,55 @@ impl Chat {
             .unwrap_or_else(|| cx.global::<Profile>().me.clone())
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_owned();
-        let Some(room) = &self.room else {
-            return;
-        };
-        if (text.is_empty() && self.attachments.is_empty()) || self.transcript.running {
-            return;
+    pub fn queue(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.room.is_some() {
+            self.post(text, cx);
+        } else {
+            self.queued = Some(text);
         }
+    }
 
-        let agent = self
-            .transcript
+    fn agent(&self) -> String {
+        self.transcript
             .agents
             .first()
             .cloned()
-            .unwrap_or_else(|| self.entry.harness.clone());
+            .unwrap_or_else(|| self.entry.harness.clone())
+    }
+
+    fn configure(&mut self, option: String, value: String, cx: &mut Context<Self>) {
+        let Some(room) = &self.room else {
+            return;
+        };
+
+        options::choose(&mut self.transcript.options, &option, &value);
+        room.send(Event::Configure {
+            by: self.me(cx),
+            agent: self.agent(),
+            option: SessionConfigId::new(option),
+            value: SessionConfigOptionValue::from(value.as_str()),
+        });
+        Settings::remember(&self.entry.harness, &self.transcript.options, cx);
+        cx.notify();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().trim().to_owned();
+        if self.post(text, cx) {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn post(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(room) = &self.room else {
+            return false;
+        };
+        if (text.is_empty() && self.attachments.is_empty()) || self.transcript.running {
+            return false;
+        }
+
+        let agent = self.agent();
         let content = std::iter::once(format!("@{agent} {text}").into())
             .chain(
                 self.attachments
@@ -418,10 +470,10 @@ impl Chat {
             from: Participant::Human(self.me(cx)),
             content,
         });
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
+
+        true
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -1117,6 +1169,13 @@ impl Render for Chat {
             )
         });
 
+        let pick: options::Pick = {
+            let chat = cx.entity().downgrade();
+            std::rc::Rc::new(move |option, value, _, cx| {
+                let _ = chat.update(cx, |this, cx| this.configure(option, value, cx));
+            })
+        };
+
         let action = if running {
             Button::new("cancel")
                 .primary()
@@ -1244,6 +1303,12 @@ impl Render for Chat {
                                                                     },
                                                                 )),
                                                         )
+                                                        .child(options::render(
+                                                            "option",
+                                                            &self.transcript.options,
+                                                            &pick,
+                                                            &palette,
+                                                        ))
                                                         .children(status.map(|status| {
                                                             motion::fade(
                                                                 div().child(status),

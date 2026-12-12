@@ -1,0 +1,567 @@
+use std::rc::Rc;
+
+use agent_client_protocol::v1::schema::SessionConfigOption;
+use atrix_client::{Remote, SessionEntry};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    Anchor, AnimationExt, Context, Entity, EventEmitter, Focusable, PathPromptOptions,
+    SharedString, Subscription, Window, div, px, rems,
+};
+
+use crate::settings::Settings;
+use crate::style::Palette;
+use crate::workspace::header;
+use crate::{agents, menu, motion, options, spawn};
+
+const FAILED: &str = "Cannot start a session. Check the folder path and try again.";
+
+const UNREACHABLE: &str = "Cannot reach this device. Make sure Atrix is running on it.";
+
+pub enum ComposeEvent {
+    Started(usize, Box<SessionEntry>, String),
+    Back,
+}
+
+pub struct Place {
+    pub remote: Remote,
+    pub folders: Vec<String>,
+}
+
+enum Harnesses {
+    Loading,
+    Failed,
+    Ready(Vec<String>),
+}
+
+pub struct Compose {
+    places: Vec<Place>,
+    place: usize,
+    harnesses: Harnesses,
+    harness: Option<String>,
+    folder: Option<String>,
+    input: Entity<InputState>,
+    path: Entity<InputState>,
+    typing_path: bool,
+    busy: bool,
+    note: Option<SharedString>,
+    back: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ComposeEvent> for Compose {}
+
+impl Compose {
+    pub fn new(
+        places: Vec<Place>,
+        place: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| menu::field("Ask anything...", window, cx));
+        let path = cx.new(|cx| menu::field("Folder path", window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.start(cx),
+                _ => cx.notify(),
+            }),
+            cx.subscribe_in(&path, window, |this, path, event, window, cx| {
+                if let InputEvent::PressEnter { .. } | InputEvent::Blur = event {
+                    let typed = path.read(cx).value().trim().to_owned();
+                    if !typed.is_empty() {
+                        this.folder = Some(typed);
+                    }
+                    this.typing_path = false;
+                    this.input.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }
+            }),
+        ];
+
+        let mut compose = Self {
+            places,
+            place: 0,
+            harnesses: Harnesses::Loading,
+            harness: None,
+            folder: None,
+            input,
+            path,
+            typing_path: false,
+            busy: false,
+            note: None,
+            back: false,
+            _subscriptions: subscriptions,
+        };
+        compose.pick_place(place, cx);
+
+        compose
+    }
+
+    pub fn prefer(&mut self, place: usize, cx: &mut Context<Self>) {
+        if place != self.place && place < self.places.len() {
+            self.pick_place(place, cx);
+        }
+    }
+
+    pub fn set_back(&mut self, back: bool) {
+        self.back = back;
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn update_places(&mut self, places: Vec<Place>, cx: &mut Context<Self>) {
+        let current = self.places.get(self.place).map(|place| place.remote.id);
+        let place = current
+            .and_then(|id| places.iter().position(|place| place.remote.id == id))
+            .unwrap_or(0);
+        let changed = places.len() != self.places.len() || place != self.place;
+        self.places = places;
+        if changed {
+            self.pick_place(place, cx);
+        } else if self.folder.is_none() {
+            self.folder = self
+                .places
+                .get(place)
+                .and_then(|it| it.folders.first().cloned());
+            cx.notify();
+        }
+    }
+
+    fn pick_place(&mut self, place: usize, cx: &mut Context<Self>) {
+        let Some(remote) = self.places.get(place).map(|place| place.remote.clone()) else {
+            return;
+        };
+
+        self.place = place;
+        self.harnesses = Harnesses::Loading;
+        self.note = None;
+        self.folder = self.places[place].folders.first().cloned();
+        cx.notify();
+
+        let listed = spawn(cx, async move { remote.harnesses().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(listed) = listed.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.place != place {
+                    return;
+                }
+                match listed {
+                    Ok(harnesses) => {
+                        let keep = this
+                            .harness
+                            .clone()
+                            .filter(|harness| harnesses.contains(harness));
+                        let harness = keep.or_else(|| harnesses.first().cloned());
+                        this.harnesses = Harnesses::Ready(harnesses);
+                        this.pick_harness(harness, cx);
+                    }
+                    Err(error) => {
+                        log::warn!("cannot list harnesses: {error:#}");
+                        this.harnesses = Harnesses::Failed;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_harness(&mut self, harness: Option<String>, cx: &mut Context<Self>) {
+        self.harness = harness;
+        cx.notify();
+    }
+
+    fn options(&self, cx: &Context<Self>) -> Vec<SessionConfigOption> {
+        self.harness
+            .as_ref()
+            .and_then(|harness| Settings::get(cx).options.get(harness).cloned())
+            .unwrap_or_default()
+    }
+
+    fn configure(&mut self, option: &str, value: &str, cx: &mut Context<Self>) {
+        let Some(harness) = self.harness.clone() else {
+            return;
+        };
+
+        let mut options = self.options(cx);
+        options::choose(&mut options, option, value);
+        Settings::remember(&harness, &options, cx);
+        cx.notify();
+    }
+
+    fn browse(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select folder".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.folder = Some(path.display().to_string());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn type_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.folder.clone().unwrap_or_default();
+        self.typing_path = true;
+        self.path.update(cx, |path, cx| {
+            path.set_value(current, window, cx);
+            path.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().trim().to_owned();
+        let (Some(harness), Some(folder), Some(place)) = (
+            self.harness.clone(),
+            self.folder.clone(),
+            self.places.get(self.place),
+        ) else {
+            return;
+        };
+        if text.is_empty() || self.busy {
+            return;
+        }
+
+        let remote = place.remote.clone();
+        let place = self.place;
+        let config = options::chosen(&self.options(cx));
+        self.busy = true;
+        self.note = None;
+        cx.notify();
+
+        let created = spawn(cx, async move {
+            remote.create(&harness, &folder, &config).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(created) = created.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match created {
+                    Ok(entry) => cx.emit(ComposeEvent::Started(place, Box::new(entry), text)),
+                    Err(error) => {
+                        log::warn!("cannot start a session: {error:#}");
+                        this.note = Some(FAILED.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn agent_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = match &self.harnesses {
+            Harnesses::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        let label = match (&self.harnesses, &self.harness) {
+            (Harnesses::Loading, _) => "Loading agents".to_owned(),
+            (Harnesses::Failed, _) => "No connection".to_owned(),
+            (_, Some(harness)) => agents::name(harness),
+            (_, None) => "No agent installed".to_owned(),
+        };
+        let view = cx.entity().downgrade();
+        let current = self.harness.clone();
+
+        Button::new("agent")
+            .ghost()
+            .xsmall()
+            .when_some(
+                self.harness.as_deref().and_then(crate::assets::logo),
+                |button, path| button.icon(Icon::empty().path(path)),
+            )
+            .label(SharedString::from(label))
+            .disabled(list.is_empty())
+            .cursor_pointer()
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                menu = menu.min_w(px(200.)).label("Agent");
+                for harness in &list {
+                    let view = view.clone();
+                    let picked = harness.clone();
+                    let item = PopupMenuItem::new(agents::name(harness))
+                        .checked(current.as_ref() == Some(harness))
+                        .on_click(move |_, _, cx| {
+                            let picked = picked.clone();
+                            let _ = view.update(cx, |this, cx| this.pick_harness(Some(picked), cx));
+                        });
+                    let item = match crate::assets::logo(harness) {
+                        Some(path) => item.icon(Icon::empty().path(path)),
+                        None => item,
+                    };
+                    menu = menu.item(item);
+                }
+                menu
+            })
+    }
+
+    fn place_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let names: Vec<String> = self
+            .places
+            .iter()
+            .map(|place| place.remote.name.clone())
+            .collect();
+        let current = self.place;
+        let view = cx.entity().downgrade();
+
+        Button::new("place")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Monitor))
+            .label(SharedString::from(
+                names.get(current).cloned().unwrap_or_default(),
+            ))
+            .cursor_pointer()
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.min_w(px(200.)).label("Device");
+                for (index, name) in names.iter().enumerate() {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(index == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.pick_place(index, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn folder_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let local = self
+            .places
+            .get(self.place)
+            .is_some_and(|place| place.remote.local.is_some());
+        let recent: Vec<String> = self
+            .places
+            .get(self.place)
+            .map(|place| place.folders.iter().take(8).cloned().collect())
+            .unwrap_or_default();
+        let label = self
+            .folder
+            .as_deref()
+            .map_or_else(|| "Choose a folder".to_owned(), short);
+        let current = self.folder.clone();
+        let view = cx.entity().downgrade();
+
+        Button::new("folder")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Folder))
+            .label(SharedString::from(label))
+            .when_some(self.folder.clone(), |button, folder| button.tooltip(folder))
+            .cursor_pointer()
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.min_w(px(260.)).max_h(px(360.)).scrollable(true);
+                if !recent.is_empty() {
+                    menu = menu.label("Recent folders");
+                }
+                for folder in &recent {
+                    let view = view.clone();
+                    let picked = folder.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(folder.clone())
+                            .checked(current.as_ref() == Some(folder))
+                            .on_click(move |_, _, cx| {
+                                let picked = picked.clone();
+                                let _ = view.update(cx, |this, cx| {
+                                    this.folder = Some(picked);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                if !recent.is_empty() {
+                    menu = menu.separator();
+                }
+                if local {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Browse folders")
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| this.browse(window, cx));
+                            }),
+                    );
+                }
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new("Enter a path")
+                        .icon(Icon::new(IconName::TextCursorInput))
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.type_path(window, cx));
+                        }),
+                )
+            })
+    }
+}
+
+fn short(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+impl Render for Compose {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        let typed = !self.input.read(cx).value().trim().is_empty();
+        let ready = typed && self.harness.is_some() && self.folder.is_some() && !self.busy;
+        let pick: options::Pick = {
+            let view = cx.entity().downgrade();
+            Rc::new(
+                move |option: String, value: String, _: &mut Window, cx: &mut gpui_kit::App| {
+                    let _ = view.update(cx, |this, cx| this.configure(&option, &value, cx));
+                },
+            )
+        };
+
+        let send = Button::new("send")
+            .primary()
+            .small()
+            .icon(Icon::new(IconName::ArrowUp))
+            .rounded_full()
+            .loading(self.busy)
+            .disabled(!ready)
+            .when(ready, |button| button.cursor_pointer())
+            .on_click(cx.listener(|this, _, _, cx| this.start(cx)));
+
+        let composer = v_flex()
+            .w_full()
+            .gap_3()
+            .p_3()
+            .rounded_2xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.raised)
+            .shadow_md()
+            .with_spring("compose-focus", motion::spring(focused), {
+                let border = palette.border;
+                let ring = palette.muted;
+                move |composer, phase| {
+                    composer.border_color(border.blend(ring.opacity(0.6 * phase.0.clamp(0., 1.))))
+                }
+            })
+            .child(
+                menu::editable(&self.input)
+                    .min_h(rems(3.))
+                    .child(Input::new(&self.input).appearance(false).px_0()),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(self.agent_picker(cx))
+                            .child(options::render(
+                                "compose-option",
+                                &self.options(cx),
+                                &pick,
+                                &palette,
+                            )),
+                    )
+                    .child(send),
+            );
+
+        let folder = if self.typing_path {
+            div()
+                .w(rems(18.))
+                .child(Input::new(&self.path).xsmall())
+                .into_any_element()
+        } else {
+            self.folder_picker(cx).into_any_element()
+        };
+        let place = h_flex()
+            .gap_0p5()
+            .items_center()
+            .text_color(palette.muted)
+            .child(self.place_picker(cx))
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size_3()
+                    .text_color(palette.muted),
+            )
+            .child(folder);
+
+        let note = self.note.clone().map(|note| {
+            motion::fade(
+                div()
+                    .text_sm()
+                    .text_color(palette.danger)
+                    .child(note.clone()),
+                SharedString::from(format!("compose-note/{note}")),
+            )
+        });
+        let unreachable = matches!(self.harnesses, Harnesses::Failed)
+            .then(|| div().text_sm().text_color(palette.muted).child(UNREACHABLE));
+
+        v_flex()
+            .size_full()
+            .when(self.back, |page| {
+                page.child(header(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("back")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::ArrowLeft))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposeEvent::Back))),
+                        )
+                        .child(div().font_semibold().child("New session")),
+                ))
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .px_4()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(rems(40.))
+                            .gap_2()
+                            .child(motion::rise(div().w_full().child(composer), "compose"))
+                            .child(h_flex().px_1().child(place))
+                            .children(unreachable)
+                            .children(note),
+                    ),
+            )
+    }
+}

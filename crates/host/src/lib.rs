@@ -12,11 +12,15 @@ use acp_room::link;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    Implementation, InitializeRequest, ListSessionsRequest, SessionId, SessionInfo,
+    Implementation, InitializeRequest, ListSessionsRequest, SessionConfigId,
+    SessionConfigOptionValue, SessionId, SessionInfo,
 };
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use anyhow::Context;
-use atrix_client::{ALPN, DENIED, Hit, INVITE_LIFETIME, Member, Remote, SessionEntry, find_all};
+use atrix_client::{
+    ALPN, Agent as Installed, DENIED, Hit, INVITE_LIFETIME, Limit, Member, Remote, SessionEntry,
+    find_all,
+};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{Connection, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
@@ -74,7 +78,10 @@ enum Caller {
 
 enum Target {
     Sessions,
-    Session { key: Key, since: Option<u64> },
+    Session {
+        key: Key,
+        since: Option<u64>,
+    },
     Close(Key),
     Stamp(Key),
     Devices,
@@ -89,7 +96,12 @@ enum Target {
     Unpair(EndpointId),
     Rename(EndpointId, String),
     Harnesses,
-    New { harness: String, cwd: PathBuf },
+    Agents,
+    New {
+        harness: String,
+        cwd: PathBuf,
+        config: Vec<(String, String)>,
+    },
     Me,
     Search(String),
     Tunnel(EndpointId),
@@ -243,9 +255,14 @@ impl Host {
             }
             Some(Target::Stamp((_, id))) => self.stamp(&id),
             Some(Target::Harnesses) => serde_json::to_string(&harnesses())?,
-            Some(Target::New { harness, cwd }) => {
-                serde_json::to_string(&self.create(harness, cwd).await?)?
+            Some(Target::Agents) => {
+                serde_json::to_string(&tokio::task::spawn_blocking(agents).await?)?
             }
+            Some(Target::New {
+                harness,
+                cwd,
+                config,
+            }) => serde_json::to_string(&self.create(harness, cwd, config).await?)?,
             Some(Target::Search(query)) => serde_json::to_string(&self.search(query).await)?,
             Some(Target::Me) => match caller {
                 Caller::Local => {
@@ -334,10 +351,15 @@ impl Host {
                 .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "link is required")),
             "devices" => Ok(Target::Devices),
             "harnesses" => Ok(Target::Harnesses),
+            "agents" => Ok(Target::Agents),
             "new" => match (params.get("harness"), params.get("cwd")) {
                 (Some(harness), Some(cwd)) => Ok(Target::New {
                     harness: harness.clone(),
                     cwd: PathBuf::from(cwd),
+                    config: params
+                        .get("config")
+                        .and_then(|config| serde_json::from_str(config).ok())
+                        .unwrap_or_default(),
                 }),
                 _ => Err(reject(
                     StatusCode::BAD_REQUEST,
@@ -681,6 +703,7 @@ impl Host {
                 entry.harness,
                 entry.cwd,
                 Some(SessionId::new(entry.id)),
+                Vec::new(),
                 oneshot::channel().0,
             )
             .await?;
@@ -690,13 +713,25 @@ impl Host {
         Ok(room)
     }
 
-    async fn create(&self, harness: String, cwd: PathBuf) -> anyhow::Result<SessionEntry> {
+    async fn create(
+        &self,
+        harness: String,
+        cwd: PathBuf,
+        config: Vec<(String, String)>,
+    ) -> anyhow::Result<SessionEntry> {
         anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
 
         let room = uuid();
         let (started_tx, started) = oneshot::channel();
         let task = self
-            .launch(&room, harness.clone(), cwd.clone(), None, started_tx)
+            .launch(
+                &room,
+                harness.clone(),
+                cwd.clone(),
+                None,
+                config,
+                started_tx,
+            )
             .await?;
         let Ok(Ok(id)) = tokio::time::timeout(START_TIMEOUT, started).await else {
             task.abort();
@@ -725,6 +760,7 @@ impl Host {
         harness: String,
         cwd: PathBuf,
         session: Option<SessionId>,
+        config: Vec<(String, String)>,
         started: oneshot::Sender<SessionId>,
     ) -> anyhow::Result<JoinHandle<()>> {
         let options = attach::Options {
@@ -733,6 +769,15 @@ impl Host {
             cwd,
             history: HISTORY,
             session,
+            config: config
+                .into_iter()
+                .map(|(option, value)| {
+                    (
+                        SessionConfigId::new(option),
+                        SessionConfigOptionValue::from(value.as_str()),
+                    )
+                })
+                .collect(),
         };
         let (created, _) = tokio_tungstenite::connect_async(&options.url).await?;
         drop(created);
@@ -758,6 +803,64 @@ fn harnesses() -> Vec<&'static str> {
     }
 
     ids
+}
+
+fn agents() -> Vec<Installed> {
+    let mut seen = HashSet::new();
+    let found: Vec<tackroom::Detected> = tackroom::scan(tackroom::HARNESSES.iter())
+        .into_iter()
+        .filter(|detected| detected.acp_command().is_some())
+        .filter(|detected| seen.insert(detected.install.harness.id))
+        .collect();
+
+    std::thread::scope(|scope| {
+        let reads: Vec<_> = found
+            .iter()
+            .map(|detected| scope.spawn(|| (detected.account(), detected.usage())))
+            .collect();
+
+        found
+            .iter()
+            .zip(reads)
+            .map(|(detected, read)| {
+                let (account, usage) = read.join().unwrap_or((None, None));
+                let account = account.unwrap_or(tackroom::Account {
+                    email: None,
+                    plan: None,
+                });
+                Installed {
+                    harness: detected.install.harness.id.to_owned(),
+                    version: detected.install.version.clone(),
+                    email: account.email,
+                    plan: account.plan,
+                    limits: usage
+                        .map(|usage| usage.windows.iter().map(limit).collect())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    })
+}
+
+fn limit(window: &tackroom::UsageWindow) -> Limit {
+    let label = match &window.kind {
+        tackroom::WindowKind::Session => "Session".to_owned(),
+        tackroom::WindowKind::Weekly => "Week".to_owned(),
+        tackroom::WindowKind::WeeklyModel(model) => format!("Week {model}"),
+        tackroom::WindowKind::Minutes(minutes) if minutes % 1440 == 0 => {
+            format!("{} days", minutes / 1440)
+        }
+        tackroom::WindowKind::Minutes(minutes) if minutes % 60 == 0 => {
+            format!("{} hours", minutes / 60)
+        }
+        tackroom::WindowKind::Minutes(minutes) => format!("{minutes} minutes"),
+    };
+
+    Limit {
+        label,
+        used: window.used_percent,
+        resets_at: window.resets_at,
+    }
 }
 
 fn secret(dir: &Path) -> anyhow::Result<SecretKey> {

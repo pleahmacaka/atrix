@@ -1,10 +1,13 @@
+mod agents;
 mod assets;
 mod autoscroll;
 mod chat;
+mod compose;
 mod invite;
-mod launch;
 mod menu;
 mod motion;
+mod onboarding;
+mod options;
 mod seen;
 mod settings;
 mod smooth;

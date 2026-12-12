@@ -84,9 +84,9 @@ dependencies = [
 
 [[package]]
 name = "acp-room"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bf3fcd6b471750ac8373d22a0b4600d137f38af98d0216302b8353d0d716fd5"
+checksum = "d05aed225f55df2856b50e898987e6f767726659ecf2fbc5f6b1d89577cca748"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -8560,10 +8560,11 @@ dependencies = [
 
 [[package]]
 name = "tackroom"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "169d115bf25c37680db76802d1c0c0e4a22bf6855decb0409225e636d6e31adb"
+checksum = "e9cf2fc5655478563994795be35c1728404c85d5e206594c6b7d4b78b56e2fe7"
 dependencies = [
+ "base64 0.23.1",
  "bzip2",
  "dirs 7.0.0",
  "dunce",

@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use agent_client_protocol::v1::schema::SessionConfigOption;
 use gpui_kit::component::Colorize;
 use gpui_kit::{App, Global, Hsla, WindowBackgroundAppearance};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,8 @@ pub struct Settings {
     pub compact: bool,
     pub ui_scale: f32,
     pub text_scale: f32,
+    pub onboarded: bool,
+    pub options: BTreeMap<String, Vec<SessionConfigOption>>,
 }
 
 impl Default for Settings {
@@ -39,6 +43,8 @@ impl Default for Settings {
             compact: false,
             ui_scale: 1.,
             text_scale: 1.,
+            onboarded: false,
+            options: BTreeMap::new(),
         }
     }
 }
@@ -104,6 +110,19 @@ impl Settings {
 
     pub fn get(cx: &App) -> &Self {
         cx.global::<Self>()
+    }
+
+    pub fn remember(harness: &str, options: &[SessionConfigOption], cx: &mut App) {
+        let settings = cx.global_mut::<Self>();
+        if options.is_empty() || settings.options.get(harness).map(Vec::as_slice) == Some(options) {
+            return;
+        }
+
+        settings
+            .options
+            .insert(harness.to_owned(), options.to_vec());
+        let settings = settings.clone();
+        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
     }
 }
 

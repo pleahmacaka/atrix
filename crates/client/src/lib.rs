@@ -188,6 +188,22 @@ pub fn find_all(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+    pub harness: String,
+    pub version: Option<String>,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+    pub limits: Vec<Limit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    pub label: String,
+    pub used: f32,
+    pub resets_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub harness: String,
@@ -391,9 +407,22 @@ impl Remote {
         Ok(serde_json::from_str(&self.ask("harnesses", &[]).await?)?)
     }
 
-    pub async fn create(&self, harness: &str, cwd: &str) -> anyhow::Result<SessionEntry> {
+    pub async fn agents(&self) -> anyhow::Result<Vec<Agent>> {
+        Ok(serde_json::from_str(&self.ask("agents", &[]).await?)?)
+    }
+
+    pub async fn create(
+        &self,
+        harness: &str,
+        cwd: &str,
+        config: &[(String, String)],
+    ) -> anyhow::Result<SessionEntry> {
+        let config = serde_json::to_string(config)?;
         let answer = self
-            .ask("new", &[("harness", harness), ("cwd", cwd)])
+            .ask(
+                "new",
+                &[("harness", harness), ("cwd", cwd), ("config", &config)],
+            )
             .await?;
 
         Ok(serde_json::from_str(&answer)?)
