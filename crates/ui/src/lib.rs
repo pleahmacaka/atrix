@@ -80,6 +80,8 @@ pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
         KeyBinding::new(FIND_KEYS, FindSessions, None),
         KeyBinding::new(NEW_KEYS, NewSession, None),
     ]);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    style::load_fonts(cx);
     let settings = Settings::load(profile.data_dir.as_ref());
     style::apply_theme(&settings, cx);
     cx.set_reduce_motion(!settings.motion);

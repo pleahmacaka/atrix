@@ -8,6 +8,16 @@ use crate::settings::Settings;
 pub const FONT: &str = "Pretendard";
 pub const CODE_FONT: &str = "JetBrainsMono Nerd Font Mono";
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const FONTS: [&[u8]; 6] = [
+    include_bytes!("../assets/fonts/Pretendard-Regular.otf"),
+    include_bytes!("../assets/fonts/Pretendard-Medium.otf"),
+    include_bytes!("../assets/fonts/Pretendard-SemiBold.otf"),
+    include_bytes!("../assets/fonts/Pretendard-Bold.otf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold.ttf"),
+];
+
 const BADGES: [u32; 6] = [0xc0306f, 0xb3343a, 0x1f7f8f, 0x7a3fc0, 0x2f63c9, 0xb7791f];
 
 pub struct Palette {
@@ -49,6 +59,14 @@ impl Palette {
             unread: rgb(0x60a5fa).into(),
             danger: rgb(0xf87171).into(),
         }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn load_fonts(cx: &App) {
+    let fonts = FONTS.into_iter().map(std::borrow::Cow::Borrowed).collect();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        log::warn!("failed to load bundled fonts: {error:#}");
     }
 }
 
