@@ -7,7 +7,7 @@ edition.workspace = true
 acp-room = { version = "0.4.0" }
 agent-client-protocol = "5.6"
 anyhow = "1.0.105"
-atrix-client = { version = "0.1.0", path = "../client" }
+atrix-client = { version = "0.2.0", path = "../client" }
 base64 = "0.23.1"
 futures = "0.3.34"
 gpui-kit = { version = "=0.9.1", default-features = false, features = ["assets", "component"] }

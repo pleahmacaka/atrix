@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-atrix-client = { version = "0.1.0", path = "../../crates/client" }
-atrix-ui = { version = "0.1.0", path = "../../crates/ui" }
+atrix-client = { version = "0.2.0", path = "../../crates/client" }
+atrix-ui = { version = "0.2.0", path = "../../crates/ui" }
 gpui-kit = { version = "=0.9.1", default-features = false, features = ["component", "assets"] }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", version = "0.1.0", default-features = false, features = ["path_provider"] }
 log = "0.4.35"
