@@ -663,7 +663,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atrix"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "atrix-client",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "atrix-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "acp-room",
  "anyhow",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "atrix-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "acp-room",
  "agent-client-protocol",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "atrix-mobile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "atrix-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "acp-room",
  "agent-client-protocol",
