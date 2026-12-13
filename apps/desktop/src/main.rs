@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -9,11 +11,16 @@ use atrix_client::{PORT, Remote};
 use atrix_ui::Profile;
 use gpui_kit::{Bounds, px, size};
 
+#[cfg(windows)]
+mod tray;
+
 const HOST_FLAG: &str = "--host";
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HOST_WAIT: Duration = Duration::from_secs(20);
+
+const HOST_WATCH: Duration = Duration::from_secs(3);
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(
@@ -32,6 +39,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let local = runtime.block_on(connect(&dir, &token))?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    runtime.spawn(keep_host(dir.clone(), token.clone(), stopping.clone()));
     atrix_client::route_through(PORT, token);
     let pairing = Some(local.link());
     let handle = runtime.handle().clone();
@@ -41,13 +50,16 @@ fn main() -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(atrix_ui::Assets)
         .run(move |cx| {
-            cx.on_app_quit(move |_| {
-                let host = host.clone();
-                let ended = quitting.block_on(async move {
-                    tokio::time::timeout(Duration::from_secs(3), host.quit()).await
-                });
-                if !matches!(ended, Ok(Ok(()))) {
-                    log::warn!("the host did not stop");
+            cx.on_app_quit(move |cx| {
+                stopping.store(true, Ordering::Relaxed);
+                if !atrix_ui::Settings::get(cx).background {
+                    let host = host.clone();
+                    let ended = quitting.block_on(async move {
+                        tokio::time::timeout(Duration::from_secs(3), host.quit()).await
+                    });
+                    if !matches!(ended, Ok(Ok(()))) {
+                        log::warn!("the host did not stop");
+                    }
                 }
                 async {}
             })
@@ -75,6 +87,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    tray::spawn(tokio::runtime::Handle::current(), token.clone());
     let host = atrix_host::start(atrix_host::Config {
         port: PORT,
         token,
@@ -109,6 +123,25 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
     Ok(atrix_client::local(PORT, token).await?.0)
 }
 
+async fn keep_host(dir: PathBuf, token: String, stopping: Arc<AtomicBool>) {
+    let up = || async { atrix_client::local(PORT, &token).await.is_ok() };
+    loop {
+        tokio::time::sleep(HOST_WATCH).await;
+        if stopping.load(Ordering::Relaxed) || up().await || stopping.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        log::warn!("the local host stopped, starting it again");
+        if let Err(error) = launch(&dir) {
+            log::warn!("cannot start the local host: {error:#}");
+            continue;
+        }
+        if let Err(error) = wait(up).await {
+            log::warn!("{error:#}");
+        }
+    }
+}
+
 async fn wait<F: Future<Output = bool>>(done: impl Fn() -> F) -> anyhow::Result<()> {
     let start = Instant::now();
     while !done().await {
@@ -124,7 +157,10 @@ async fn wait<F: Future<Output = bool>>(done: impl Fn() -> F) -> anyhow::Result<
 
 fn launch(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let log = std::fs::File::create(dir.join("host.log"))?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("host.log"))?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(HOST_FLAG)

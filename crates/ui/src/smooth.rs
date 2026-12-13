@@ -1,59 +1,306 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::panic::Location;
 use std::rc::Rc;
+use std::time::Instant;
 
+use gpui_kit::prelude::*;
 use gpui_kit::{
-    DispatchPhase, IntoElement, Pixels, ScrollDelta, ScrollEvent, Styled, Window, canvas, px,
+    App, Bounds, DispatchPhase, Div, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
+    InspectorElementId, LayoutId, ListState, Pixels, ScrollDelta, ScrollEvent, ScrollHandle,
+    Stateful, StyleRefinement, Window, point, px,
 };
 
 const EASE: f32 = 0.22;
 
-#[derive(Clone, Default)]
-pub struct Smooth(Rc<Cell<f32>>);
+const FADE: f32 = 40.;
 
-impl Smooth {
-    pub fn catcher(&self) -> impl IntoElement {
-        let pending = self.0.clone();
+const LINE: f32 = 16.;
 
-        canvas(
-            |_, _, _| {},
-            move |bounds, (), window, _| {
-                let pending = pending.clone();
-                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                    let ScrollDelta::Lines(lines) = event.delta else {
-                        return;
-                    };
-                    if phase != DispatchPhase::Capture
-                        || !bounds.contains(&event.position)
-                        || lines.y == 0.
-                    {
-                        return;
-                    }
-                    let line = f32::from(window.line_height());
-                    pending.set(pending.get() - lines.y * line);
-                    cx.stop_propagation();
-                    window.refresh();
-                });
-            },
-        )
-        .absolute()
-        .size_full()
+const GLIDE: f32 = 0.09;
+
+thread_local! {
+    static FADES: RefCell<Vec<Fade>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy)]
+struct Fade {
+    top: f32,
+    bottom: f32,
+}
+
+pub fn ease(pending: Pixels) -> Pixels {
+    if pending.abs() < px(2.) {
+        pending
+    } else {
+        pending * EASE
+    }
+}
+
+fn smoothstep(x: f32) -> f32 {
+    let x = x.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+pub fn fade(bounds: Bounds<Pixels>, clip: Bounds<Pixels>) -> f32 {
+    let Some(fade) = FADES.with(|fades| fades.borrow().last().copied()) else {
+        let span = bounds.size.height.min(px(FADE));
+        if span <= px(0.) {
+            return 1.;
+        }
+        let shown = (bounds.bottom() - clip.top()).min(clip.bottom() - bounds.top()) / span;
+        return smoothstep(shown);
+    };
+    let reach = px(FADE);
+    let span = bounds.size.height.min(reach);
+    let top = smoothstep((bounds.bottom() - span / 2. - clip.top()) / reach);
+    let bottom = smoothstep((clip.bottom() - bounds.top() - span / 2.) / reach);
+
+    (1. - fade.top * (1. - top)).min(1. - fade.bottom * (1. - bottom))
+}
+
+#[derive(Clone)]
+pub enum Track {
+    Handle(ScrollHandle),
+    List(ListState),
+}
+
+impl From<ScrollHandle> for Track {
+    fn from(handle: ScrollHandle) -> Self {
+        Self::Handle(handle)
+    }
+}
+
+impl From<ListState> for Track {
+    fn from(list: ListState) -> Self {
+        Self::List(list)
+    }
+}
+
+impl Track {
+    fn offset(&self) -> Pixels {
+        match self {
+            Self::Handle(handle) => -handle.offset().y,
+            Self::List(list) => -list.scroll_px_offset_for_scrollbar().y,
+        }
     }
 
-    pub fn step(&self, window: &mut Window) -> Option<Pixels> {
-        let pending = self.0.get();
+    fn max(&self) -> Pixels {
+        match self {
+            Self::Handle(handle) => handle.max_offset().y,
+            Self::List(list) => list.max_offset_for_scrollbar().y,
+        }
+    }
+
+    pub fn by(&self, delta: Pixels) {
+        let offset = self.offset();
+        let delta = delta.clamp(-offset, (self.max() - offset).max(px(0.)));
+        match self {
+            Self::Handle(handle) => {
+                let current = handle.offset();
+                handle.set_offset(point(current.x, current.y - delta));
+            }
+            Self::List(list) => list.scroll_by(delta),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Smooth {
+    pending: Rc<Cell<f32>>,
+    last: Rc<Cell<Option<Instant>>>,
+    handle: ScrollHandle,
+}
+
+impl Smooth {
+    fn step(&self, window: &mut Window) -> Option<Pixels> {
+        let pending = self.pending.get();
         if pending.abs() < 0.5 {
-            self.0.set(0.);
+            self.pending.set(0.);
+            self.last.set(None);
             return None;
         }
-
-        let step = if pending.abs() < 2. {
+        let now = Instant::now();
+        let elapsed = self
+            .last
+            .replace(Some(now))
+            .map_or(1. / 60., |last| (now - last).as_secs_f32().min(0.05));
+        let step = if pending.abs() < 1. {
             pending
         } else {
-            pending * EASE
+            pending * (1. - (-elapsed / GLIDE).exp())
         };
-        self.0.set(pending - step);
+        self.pending.set(pending - step);
         window.request_animation_frame();
 
         Some(px(step))
+    }
+
+    pub fn jump(&self, top: Pixels) {
+        self.pending.set(0.);
+        self.last.set(None);
+        self.handle.set_offset(point(px(0.), -top));
+    }
+
+    pub fn glide(&self, top: Pixels) {
+        self.pending.set(f32::from(top + self.handle.offset().y));
+    }
+}
+
+pub struct Scroll<E> {
+    element: E,
+    track: Track,
+    smooth: Smooth,
+    line: Pixels,
+}
+
+pub fn smooth(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Smooth {
+    window
+        .use_keyed_state(id, cx, |_, _| Smooth {
+            pending: Rc::default(),
+            last: Rc::default(),
+            handle: ScrollHandle::new(),
+        })
+        .read(cx)
+        .clone()
+}
+
+pub fn scroll<E: Element>(
+    id: impl Into<ElementId>,
+    track: impl Into<Track>,
+    element: E,
+    window: &mut Window,
+    cx: &mut App,
+) -> Scroll<E> {
+    let smooth = smooth(id, window, cx);
+    let track = track.into();
+    if let Some(step) = smooth.step(window) {
+        track.by(step);
+    }
+
+    Scroll {
+        element,
+        track,
+        smooth,
+        line: px(LINE),
+    }
+}
+
+pub fn region(
+    id: impl Into<ElementId>,
+    element: Stateful<Div>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Scroll<Stateful<Div>> {
+    let id = id.into();
+    let handle = smooth(id.clone(), window, cx).handle;
+
+    scroll(
+        id,
+        handle.clone(),
+        element.track_scroll(&handle),
+        window,
+        cx,
+    )
+}
+
+impl<E> Scroll<E> {
+    pub fn line(mut self, line: Pixels) -> Self {
+        self.line = line;
+        self
+    }
+}
+
+impl<E: Element> IntoElement for Scroll<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: Element> Element for Scroll<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = (E::PrepaintState, Hitbox);
+
+    fn id(&self) -> Option<ElementId> {
+        self.element.id()
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        self.element.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.element.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let inner = self
+            .element
+            .prepaint(id, inspector_id, bounds, layout, window, cx);
+
+        (inner, window.insert_hitbox(bounds, HitboxBehavior::Normal))
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        (inner, hitbox): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let offset = self.track.offset();
+        let rest = self.track.max() - offset;
+        let fade = Fade {
+            top: (offset / px(FADE)).clamp(0., 1.),
+            bottom: (rest / px(FADE)).clamp(0., 1.),
+        };
+        FADES.with(|fades| fades.borrow_mut().push(fade));
+        self.element
+            .paint(id, inspector_id, bounds, layout, inner, window, cx);
+        FADES.with(|fades| fades.borrow_mut().pop());
+
+        let hitbox = hitbox.clone();
+        let track = self.track.clone();
+        let pending = self.smooth.pending.clone();
+        let line = f32::from(self.line);
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            let ScrollDelta::Lines(lines) = event.delta else {
+                return;
+            };
+            if phase != DispatchPhase::Capture
+                || lines.y == 0.
+                || track.max() <= px(0.)
+                || !hitbox.should_handle_scroll(window)
+            {
+                return;
+            }
+            pending.set(pending.get() - lines.y * line);
+            cx.stop_propagation();
+            window.refresh();
+        });
+    }
+}
+
+impl<E: Element + Styled> Styled for Scroll<E> {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.element.style()
     }
 }

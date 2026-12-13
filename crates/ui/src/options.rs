@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use agent_client_protocol::v1::schema::{
@@ -5,11 +6,12 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectOptions, SessionConfigValueId,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Sizable, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, App, SharedString, Window, px};
+use gpui_kit::{App, SharedString, Window};
 
+use crate::motion;
+use crate::picker::{self, Choice};
 use crate::style::Palette;
 
 const SHOWN: [SessionConfigOptionCategory; 2] = [
@@ -17,18 +19,21 @@ const SHOWN: [SessionConfigOptionCategory; 2] = [
     SessionConfigOptionCategory::ThoughtLevel,
 ];
 
-pub type Pick = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+const AGENT_DEFAULT: &str = "default";
 
-struct Picker {
+const HINT: &str = "Ctrl + Click to set as default";
+
+pub type Pick = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
+
+struct Setting {
     id: String,
-    title: String,
     current: String,
     label: String,
     choices: Vec<SessionConfigSelectOption>,
     model: bool,
 }
 
-fn pickers(options: &[SessionConfigOption]) -> Vec<Picker> {
+fn pickers(options: &[SessionConfigOption]) -> Vec<Setting> {
     SHOWN
         .iter()
         .filter_map(|category| {
@@ -38,16 +43,19 @@ fn pickers(options: &[SessionConfigOption]) -> Vec<Picker> {
             let SessionConfigKind::Select(select) = &option.kind else {
                 return None;
             };
-            let choices = flat(&select.options);
+            let all = flat(&select.options);
             let current = select.current_value.0.to_string();
-            let label = choices
+            let label = all
                 .iter()
                 .find(|choice| choice.value == select.current_value)
                 .map_or_else(|| current.clone(), |choice| choice.name.clone());
+            let choices = all
+                .into_iter()
+                .filter(|choice| &*choice.value.0 != AGENT_DEFAULT)
+                .collect();
 
-            Some(Picker {
+            Some(Setting {
                 id: option.id.0.to_string(),
-                title: option.name.clone(),
                 current,
                 label,
                 choices,
@@ -68,6 +76,50 @@ fn flat(options: &SessionConfigSelectOptions) -> Vec<SessionConfigSelectOption> 
     }
 }
 
+fn family(name: &str) -> (String, Vec<u32>) {
+    let family = name
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && *c != '.')
+        .collect::<String>()
+        .trim()
+        .to_lowercase();
+    let version = name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|number| number.parse().ok())
+        .collect();
+
+    (family, version)
+}
+
+fn split_latest(
+    choices: Vec<SessionConfigSelectOption>,
+) -> (
+    Vec<SessionConfigSelectOption>,
+    Vec<SessionConfigSelectOption>,
+) {
+    let keys: Vec<_> = choices.iter().map(|choice| family(&choice.name)).collect();
+    let newest = |index: usize| {
+        let (name, version) = &keys[index];
+        !keys
+            .iter()
+            .enumerate()
+            .any(|(other, (other_name, other_version))| {
+                other_name == name
+                    && (other_version > version || (other_version == version && other < index))
+            })
+    };
+
+    let (latest, older): (Vec<_>, Vec<_>) = choices
+        .into_iter()
+        .enumerate()
+        .partition(|(index, _)| newest(*index));
+
+    (
+        latest.into_iter().map(|(_, choice)| choice).collect(),
+        older.into_iter().map(|(_, choice)| choice).collect(),
+    )
+}
+
 pub fn choose(options: &mut [SessionConfigOption], id: &str, value: &str) {
     for option in options.iter_mut() {
         if &*option.id.0 == id
@@ -86,45 +138,57 @@ pub fn chosen(options: &[SessionConfigOption]) -> Vec<(String, String)> {
 }
 
 pub fn render(
-    key: &'static str,
+    key: impl Into<SharedString>,
     options: &[SessionConfigOption],
+    defaults: &BTreeMap<String, String>,
     pick: &Pick,
     palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
+    let key = key.into();
+
     h_flex()
         .gap_0p5()
-        .children(pickers(options).into_iter().enumerate().map(|(n, picker)| {
+        .children(pickers(options).into_iter().map(|picker| {
+            let id = SharedString::from(format!("{key}/{}", picker.id));
+            let label = motion::presence(id.clone(), Some(picker.label.clone()), window, cx);
+            let choices = if picker.model {
+                let (latest, older) = split_latest(picker.choices);
+                latest.into_iter().chain(older).collect()
+            } else {
+                picker.choices
+            };
+            let default = defaults.get(&picker.id).cloned();
+            let choice = |option: SessionConfigSelectOption| {
+                let value = option.value.0.to_string();
+                Choice {
+                    tag: (default.as_deref() == Some(value.as_str())).then(|| "default".into()),
+                    label: option.name.into(),
+                    value,
+                }
+            };
+            let choices = choices.into_iter().map(choice).collect();
+            let option = picker.id;
             let pick = pick.clone();
-            let id = picker.id.clone();
-            let current = picker.current.clone();
-            let choices = picker.choices.clone();
-            let title = picker.title.clone();
-
-            Button::new((key, n))
+            let trigger = Button::new(id.clone())
                 .ghost()
                 .xsmall()
-                .label(SharedString::from(picker.label))
+                .child(motion::slot(label, |label| {
+                    SharedString::from(label.clone()).into_any_element()
+                }))
                 .when(!picker.model, |button| button.text_color(palette.muted))
-                .cursor_pointer()
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                    let mut menu = menu
-                        .min_w(px(200.))
-                        .max_h(px(360.))
-                        .scrollable(true)
-                        .label(title.clone());
-                    for choice in &choices {
-                        let pick = pick.clone();
-                        let id = id.clone();
-                        let value = choice.value.0.to_string();
-                        menu = menu.item(
-                            PopupMenuItem::new(choice.name.clone())
-                                .checked(*choice.value.0 == *current)
-                                .on_click(move |_, window, cx| {
-                                    pick(id.clone(), value.clone(), window, cx);
-                                }),
-                        );
-                    }
-                    menu
-                })
+                .cursor_pointer();
+
+            picker::Picker::new(
+                id,
+                trigger,
+                choices,
+                picker.current,
+                Rc::new(move |value, default, window, cx| {
+                    pick(option.clone(), value, default, window, cx)
+                }),
+            )
+            .hint(HINT)
         }))
 }

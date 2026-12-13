@@ -1,9 +1,14 @@
 use atrix_client::{Agent, Limit};
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Div, Hsla, Rems, SharedString, div, relative, rems, rgb, svg};
+use gpui_kit::{
+    AnimationExt, AnyElement, App, Div, ElementId, Hsla, Rems, SharedString, Window, div, relative,
+    rems, rgb, svg,
+};
 
 use crate::assets::logo;
+use crate::motion;
+use crate::settings::Settings;
 use crate::style::Palette;
 
 const TINTS: [(&str, u32); 3] = [
@@ -99,7 +104,7 @@ pub fn plan(text: impl Into<SharedString>, palette: &Palette, cx: &App) -> Div {
         .child(text.into())
 }
 
-pub fn meter(limit: &Limit, palette: &Palette, cx: &App) -> Div {
+pub fn meter(key: &str, limit: &Limit, palette: &Palette, cx: &App) -> Div {
     let used = limit.used.clamp(0., 100.);
     let accent = cx.theme().primary;
 
@@ -119,42 +124,69 @@ pub fn meter(limit: &Limit, palette: &Palette, cx: &App) -> Div {
                 .h(rems(0.25))
                 .rounded_full()
                 .bg(palette.border)
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(accent)
-                        .w(relative(used / 100.)),
-                ),
+                .child(div().h_full().rounded_full().bg(accent).with_spring(
+                    SharedString::from(format!("meter-fill/{key}")),
+                    motion::spring(used / 100.),
+                    |fill, level| fill.w(relative(level.clamp(0., 1.))),
+                )),
         )
-        .child(
-            div()
-                .w(rems(2.5))
-                .text_right()
-                .child(SharedString::from(format!("{}%", used.round()))),
-        )
+        .child(div().w(rems(2.5)).text_right().with_spring(
+            SharedString::from(format!("meter-percent/{key}")),
+            motion::spring(used),
+            |percent, level| {
+                let shown = level.clamp(0., 100.).round();
+                percent.child(SharedString::from(format!("{shown}%")))
+            },
+        ))
 }
 
-pub fn card(agent: &Agent, palette: &Palette, cx: &App) -> Div {
-    let version = agent
-        .version
+pub type Side<'a> = &'a dyn Fn(&Agent, &mut Window, &mut App) -> Option<AnyElement>;
+
+pub fn cards(
+    id: impl Into<ElementId>,
+    list: &[Agent],
+    palette: &Palette,
+    side: Side,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let items = list
+        .iter()
+        .map(|agent| (agent.harness.clone(), agent.clone()))
+        .collect();
+
+    motion::presence_list(id, items, window, cx)
+        .iter()
+        .map(|phase| {
+            let card = card(&phase.value, palette, side, window, cx);
+            motion::edge(div().child(motion::row(phase, card))).into_any_element()
+        })
+        .collect()
+}
+
+fn tag(version: &str) -> String {
+    format!("v{}", version.trim_start_matches('v'))
+}
+
+fn card(agent: &Agent, palette: &Palette, side: Side, window: &mut Window, cx: &mut App) -> Div {
+    let harness = agent.harness.as_str();
+    let update = agent
+        .update
         .as_ref()
-        .map(|version| format!("v{}", version.trim_start_matches('v')));
-    let account = match (&agent.email, &agent.plan) {
-        (None, None) => None,
-        (email, tier) => Some(
-            h_flex()
-                .gap_2()
-                .min_w_0()
-                .text_sm()
-                .children(
-                    email
-                        .clone()
-                        .map(|email| div().min_w_0().truncate().child(SharedString::from(email))),
-                )
-                .children(tier.clone().map(|tier| plan(tier, palette, cx))),
-        ),
-    };
+        .filter(|update| Settings::get(cx).skipped.get(harness) != Some(*update));
+    let version = agent.version.as_ref().map(|version| match update {
+        Some(update) => format!("{} → {}", tag(version), tag(update)),
+        None => tag(version),
+    });
+    let side = side(agent, window, cx);
+    let account = (agent.email.is_some() || agent.plan.is_some())
+        .then(|| (agent.email.clone(), agent.plan.clone()));
+    let limits = (!agent.limits.is_empty()).then(|| ((), agent.limits.clone()));
+
+    let key = |part: &str| SharedString::from(format!("agent-{part}/{harness}"));
+    let version = motion::presence(key("version"), version, window, cx);
+    let account = motion::presence(key("account"), account, window, cx);
+    let limits = motion::presence_by(key("limits"), limits, window, cx);
 
     v_flex()
         .gap_3()
@@ -166,26 +198,45 @@ pub fn card(agent: &Agent, palette: &Palette, cx: &App) -> Div {
         .child(
             h_flex()
                 .gap_3()
-                .child(avatar(&agent.harness, rems(2.), palette))
+                .child(avatar(harness, rems(2.), palette))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().font_semibold().child(name(&agent.harness)))
-                        .children(version.map(|version| {
+                        .child(div().font_semibold().child(name(harness)))
+                        .child(motion::slot(version, |version| {
                             div()
                                 .text_xs()
                                 .text_color(palette.muted)
-                                .child(SharedString::from(version))
+                                .child(SharedString::from(version.clone()))
+                                .into_any_element()
                         })),
-                ),
+                )
+                .children(side),
         )
-        .children(account)
-        .when(!agent.limits.is_empty(), |card| {
-            card.child(
+        .when(!account.is_empty(), |card| {
+            card.child(motion::band(account, |(email, tier)| {
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .text_sm()
+                    .children(
+                        email.clone().map(|email| {
+                            div().min_w_0().truncate().child(SharedString::from(email))
+                        }),
+                    )
+                    .children(tier.clone().map(|tier| plan(tier, palette, cx)))
+                    .into_any_element()
+            }))
+        })
+        .when(!limits.is_empty(), |card| {
+            card.child(motion::band(limits, |limits| {
                 v_flex()
                     .gap_1p5()
-                    .children(agent.limits.iter().map(|limit| meter(limit, palette, cx))),
-            )
+                    .children(limits.iter().map(|limit| {
+                        meter(&format!("{harness}/{}", limit.label), limit, palette, cx)
+                    }))
+                    .into_any_element()
+            }))
         })
 }

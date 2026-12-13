@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use agent_client_protocol::v1::schema::SessionConfigOption;
@@ -5,18 +6,21 @@ use atrix_client::{Remote, SessionEntry};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, Context, Entity, EventEmitter, Focusable, PathPromptOptions,
-    SharedString, Subscription, Window, div, px, rems,
+    Anchor, AnimationExt, Context, Div, Entity, EventEmitter, Focusable, PathPromptOptions,
+    SharedString, SpringAnimationElement, Subscription, Task, WeakEntity, Window, div, px, rems,
 };
 
+use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::workspace::header;
-use crate::{agents, menu, motion, options, spawn};
+use crate::{agents, draft, menu, motion, options, spawn};
+
+const DRAFT: &str = "home";
 
 const FAILED: &str = "Cannot start a session. Check the folder path and try again.";
 
@@ -47,9 +51,11 @@ pub struct Compose {
     input: Entity<InputState>,
     path: Entity<InputState>,
     typing_path: bool,
+    chosen: BTreeMap<(String, String), String>,
     busy: bool,
     note: Option<SharedString>,
     back: bool,
+    kept: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,11 +68,21 @@ impl Compose {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| menu::field("Ask anything...", window, cx));
+        let input = cx.new(|cx| {
+            let mut input = menu::field("Ask anything...", window, cx);
+            if let Some(text) = draft::load::<String>(DRAFT, cx) {
+                input.set_value(text, window, cx);
+            }
+            input
+        });
         let path = cx.new(|cx| menu::field("Folder path", window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.start(cx),
+                InputEvent::Change => {
+                    this.keep(cx);
+                    cx.notify();
+                }
                 _ => cx.notify(),
             }),
             cx.subscribe_in(&path, window, |this, path, event, window, cx| {
@@ -91,9 +107,11 @@ impl Compose {
             input,
             path,
             typing_path: false,
+            chosen: BTreeMap::new(),
             busy: false,
             note: None,
             back: false,
+            kept: Task::ready(()),
             _subscriptions: subscriptions,
         };
         compose.pick_place(place, cx);
@@ -120,7 +138,9 @@ impl Compose {
         let place = current
             .and_then(|id| places.iter().position(|place| place.remote.id == id))
             .unwrap_or(0);
-        let changed = places.len() != self.places.len() || place != self.place;
+        let changed = places.len() != self.places.len()
+            || place != self.place
+            || matches!(self.harnesses, Harnesses::Failed);
         self.places = places;
         if changed {
             self.pick_place(place, cx);
@@ -180,20 +200,35 @@ impl Compose {
     }
 
     fn options(&self, cx: &Context<Self>) -> Vec<SessionConfigOption> {
-        self.harness
-            .as_ref()
-            .and_then(|harness| Settings::get(cx).options.get(harness).cloned())
-            .unwrap_or_default()
+        let Some(harness) = &self.harness else {
+            return Vec::new();
+        };
+        let mut options = Settings::get(cx)
+            .options
+            .get(harness)
+            .cloned()
+            .unwrap_or_default();
+        for (option, value) in Settings::defaults(harness, cx) {
+            options::choose(&mut options, &option, &value);
+        }
+        for ((owner, option), value) in &self.chosen {
+            if owner == harness {
+                options::choose(&mut options, option, value);
+            }
+        }
+
+        options
     }
 
-    fn configure(&mut self, option: &str, value: &str, cx: &mut Context<Self>) {
+    fn configure(&mut self, option: String, value: String, default: bool, cx: &mut Context<Self>) {
         let Some(harness) = self.harness.clone() else {
             return;
         };
 
-        let mut options = self.options(cx);
-        options::choose(&mut options, option, value);
-        Settings::remember(&harness, &options, cx);
+        if default {
+            Settings::set_default(&harness, &option, &value, cx);
+        }
+        self.chosen.insert((harness, option), value);
         cx.notify();
     }
 
@@ -275,9 +310,17 @@ impl Compose {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.keep(cx);
     }
 
-    fn agent_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn keep(&mut self, cx: &mut Context<Self>) {
+        self.kept = draft::keep(DRAFT, cx, |this: &Self, cx| {
+            let text = this.input.read(cx).value().to_string();
+            (!text.trim().is_empty()).then_some(text)
+        });
+    }
+
+    fn agent_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = match &self.harnesses {
             Harnesses::Ready(list) => list.clone(),
             _ => Vec::new(),
@@ -288,21 +331,28 @@ impl Compose {
             (_, Some(harness)) => agents::name(harness),
             (_, None) => "No agent installed".to_owned(),
         };
+        let logo = matches!(self.harnesses, Harnesses::Ready(_))
+            .then(|| self.harness.as_deref().and_then(crate::assets::logo))
+            .flatten();
+        let shown = motion::presence("agent-label", Some((logo, label)), window, cx);
         let view = cx.entity().downgrade();
         let current = self.harness.clone();
 
         Button::new("agent")
             .ghost()
             .xsmall()
-            .when_some(
-                self.harness.as_deref().and_then(crate::assets::logo),
-                |button, path| button.icon(Icon::empty().path(path)),
-            )
-            .label(SharedString::from(label))
+            .child(motion::slot(shown, |(logo, label)| {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .children(logo.map(|path| Icon::empty().path(path).size_3p5()))
+                    .child(label.clone())
+                    .into_any_element()
+            }))
             .disabled(list.is_empty())
             .cursor_pointer()
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                menu = menu.min_w(px(200.)).label("Agent");
+            .dropdown(Anchor::BottomLeft, move |mut menu, _, _| {
+                menu = menu.min_w(px(200.));
                 for harness in &list {
                     let view = view.clone();
                     let picked = harness.clone();
@@ -322,7 +372,7 @@ impl Compose {
             })
     }
 
-    fn place_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn place_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let names: Vec<String> = self
             .places
             .iter()
@@ -330,17 +380,23 @@ impl Compose {
             .collect();
         let current = self.place;
         let view = cx.entity().downgrade();
+        let label = motion::presence(
+            "place-label",
+            Some(names.get(current).cloned().unwrap_or_default()),
+            window,
+            cx,
+        );
 
         Button::new("place")
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::Monitor))
-            .label(SharedString::from(
-                names.get(current).cloned().unwrap_or_default(),
-            ))
+            .child(motion::slot(label, |label| {
+                SharedString::from(label.clone()).into_any_element()
+            }))
             .cursor_pointer()
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                menu = menu.min_w(px(200.)).label("Device");
+            .dropdown(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.min_w(px(200.));
                 for (index, name) in names.iter().enumerate() {
                     let view = view.clone();
                     menu = menu.item(
@@ -355,7 +411,7 @@ impl Compose {
             })
     }
 
-    fn folder_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn folder_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let local = self
             .places
             .get(self.place)
@@ -371,19 +427,19 @@ impl Compose {
             .map_or_else(|| "Choose a folder".to_owned(), short);
         let current = self.folder.clone();
         let view = cx.entity().downgrade();
+        let label = motion::presence("folder-label", Some(label), window, cx);
 
         Button::new("folder")
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::Folder))
-            .label(SharedString::from(label))
+            .child(motion::slot(label, |label| {
+                SharedString::from(label.clone()).into_any_element()
+            }))
             .when_some(self.folder.clone(), |button, folder| button.tooltip(folder))
             .cursor_pointer()
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+            .dropdown(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.min_w(px(260.)).max_h(px(360.)).scrollable(true);
-                if !recent.is_empty() {
-                    menu = menu.label("Recent folders");
-                }
                 for folder in &recent {
                     let view = view.clone();
                     let picked = folder.clone();
@@ -424,6 +480,32 @@ impl Compose {
     }
 }
 
+pub fn card(id: &'static str, focused: bool, palette: &Palette) -> SpringAnimationElement<Div> {
+    let (border, ring) = (palette.border, palette.muted);
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .p_3()
+        .rounded_2xl()
+        .border_1()
+        .border_color(border)
+        .bg(palette.raised)
+        .shadow_md()
+        .with_spring(id, motion::spring(focused), move |card, phase| {
+            card.border_color(motion::mix(border, ring, 0.6 * phase.0.clamp(0., 1.)))
+        })
+}
+
+pub fn pick<V: 'static>(
+    view: WeakEntity<V>,
+    configure: fn(&mut V, String, String, bool, &mut Context<V>),
+) -> options::Pick {
+    Rc::new(move |option, value, default, _, cx| {
+        let _ = view.update(cx, |this, cx| configure(this, option, value, default, cx));
+    })
+}
+
 fn short(path: &str) -> String {
     path.rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
@@ -437,41 +519,39 @@ impl Render for Compose {
         let focused = self.input.focus_handle(cx).is_focused(window);
         let typed = !self.input.read(cx).value().trim().is_empty();
         let ready = typed && self.harness.is_some() && self.folder.is_some() && !self.busy;
-        let pick: options::Pick = {
-            let view = cx.entity().downgrade();
-            Rc::new(
-                move |option: String, value: String, _: &mut Window, cx: &mut gpui_kit::App| {
-                    let _ = view.update(cx, |this, cx| this.configure(&option, &value, cx));
-                },
-            )
-        };
+        let pick = pick(cx.entity().downgrade(), Self::configure);
 
-        let send = Button::new("send")
-            .primary()
-            .small()
-            .icon(Icon::new(IconName::ArrowUp))
-            .rounded_full()
-            .loading(self.busy)
-            .disabled(!ready)
-            .when(ready, |button| button.cursor_pointer())
-            .on_click(cx.listener(|this, _, _, cx| this.start(cx)));
+        let options = self.options(cx);
+        let defaults = self
+            .harness
+            .as_deref()
+            .map(|harness| Settings::defaults(harness, cx))
+            .unwrap_or_default();
+        let harness = self.harness.clone().unwrap_or_default();
+        let choices = motion::presence_by(
+            "compose-options",
+            (!options.is_empty()).then(|| (harness.clone(), (harness, options))),
+            window,
+            cx,
+        );
 
-        let composer = v_flex()
-            .w_full()
-            .gap_3()
-            .p_3()
-            .rounded_2xl()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.raised)
-            .shadow_md()
-            .with_spring("compose-focus", motion::spring(focused), {
-                let border = palette.border;
-                let ring = palette.muted;
-                move |composer, phase| {
-                    composer.border_color(border.blend(ring.opacity(0.6 * phase.0.clamp(0., 1.))))
-                }
-            })
+        let send = motion::slot(
+            motion::presence("compose-send", Some((ready, self.busy)), window, cx),
+            |(ready, busy)| {
+                Button::new("send")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::ArrowRight))
+                    .rounded_full()
+                    .loading(*busy)
+                    .disabled(!*ready)
+                    .when(*ready, |button| button.cursor_pointer())
+                    .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
+                    .into_any_element()
+            },
+        );
+
+        let composer = card("compose-focus", focused, &palette)
             .child(
                 menu::editable(&self.input)
                     .min_h(rems(3.))
@@ -485,30 +565,39 @@ impl Render for Compose {
                         h_flex()
                             .gap_1()
                             .min_w_0()
-                            .child(self.agent_picker(cx))
-                            .child(options::render(
-                                "compose-option",
-                                &self.options(cx),
-                                &pick,
-                                &palette,
-                            )),
+                            .child(self.agent_picker(window, cx))
+                            .child(motion::slot(choices, |(harness, options)| {
+                                options::render(
+                                    format!("compose-option/{harness}"),
+                                    options,
+                                    &defaults,
+                                    &pick,
+                                    &palette,
+                                    window,
+                                    cx,
+                                )
+                                .into_any_element()
+                            })),
                     )
                     .child(send),
             );
 
-        let folder = if self.typing_path {
-            div()
-                .w(rems(18.))
-                .child(Input::new(&self.path).xsmall())
-                .into_any_element()
-        } else {
-            self.folder_picker(cx).into_any_element()
-        };
+        let typing = motion::presence("compose-folder", Some(self.typing_path), window, cx);
+        let folder = motion::slot(typing, |typing| {
+            if *typing {
+                div()
+                    .w(rems(18.))
+                    .child(Input::new(&self.path).xsmall())
+                    .into_any_element()
+            } else {
+                self.folder_picker(window, cx).into_any_element()
+            }
+        });
         let place = h_flex()
             .gap_0p5()
             .items_center()
             .text_color(palette.muted)
-            .child(self.place_picker(cx))
+            .child(self.place_picker(window, cx))
             .child(
                 Icon::new(IconName::ChevronRight)
                     .size_3()
@@ -516,17 +605,24 @@ impl Render for Compose {
             )
             .child(folder);
 
-        let note = self.note.clone().map(|note| {
-            motion::fade(
+        let message = self.note.clone().map(|note| (true, note)).or_else(|| {
+            matches!(self.harnesses, Harnesses::Failed)
+                .then(|| (false, SharedString::from(UNREACHABLE)))
+        });
+        let notes = motion::slot(
+            motion::presence("compose-note", message, window, cx),
+            |(danger, text)| {
                 div()
                     .text_sm()
-                    .text_color(palette.danger)
-                    .child(note.clone()),
-                SharedString::from(format!("compose-note/{note}")),
-            )
-        });
-        let unreachable = matches!(self.harnesses, Harnesses::Failed)
-            .then(|| div().text_sm().text_color(palette.muted).child(UNREACHABLE));
+                    .text_color(if *danger {
+                        palette.danger
+                    } else {
+                        palette.muted
+                    })
+                    .child(text.clone())
+                    .into_any_element()
+            },
+        );
 
         v_flex()
             .size_full()
@@ -559,8 +655,7 @@ impl Render for Compose {
                             .gap_2()
                             .child(motion::rise(div().w_full().child(composer), "compose"))
                             .child(h_flex().px_1().child(place))
-                            .children(unreachable)
-                            .children(note),
+                            .child(notes),
                     ),
             )
     }

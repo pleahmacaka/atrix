@@ -1,0 +1,258 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnimationExt, AnyElement, Context, FollowMode, SharedString, Window, div, px, rems,
+};
+
+use super::Chat;
+use super::seek::{Seek, Target};
+use crate::style::Palette;
+use crate::transcript::{Item, tidy};
+use crate::{motion, smooth};
+
+const LABEL_WIDTH: f32 = 14.;
+
+const LABEL_STAGGER: f32 = 0.035;
+
+const LABEL_STAGGER_MAX: f32 = 0.45;
+
+pub type Marker = (usize, String);
+
+pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, start)| match items.get(*start) {
+            Some(Item::User(text)) => {
+                let (body, names) = tidy(text);
+                let label = body
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().to_owned())
+                    .or_else(|| names.into_iter().next())
+                    .unwrap_or_default();
+                Some((ix, label))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+impl Chat {
+    fn current_marker(&self, markers: &[Marker]) -> Option<usize> {
+        if self.list.is_following_tail() {
+            return markers.len().checked_sub(1);
+        }
+        let top = self.list.logical_scroll_top().item_ix;
+
+        markers
+            .iter()
+            .rposition(|(ix, _)| *ix <= top)
+            .or((!markers.is_empty()).then_some(0))
+    }
+
+    fn jump(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let target = Target::Item(ix);
+        if cx.reduce_motion() {
+            self.list.scroll_to(target.top(&self.list));
+        } else {
+            self.list.pause_following_tail();
+            self.seek = Some(Seek::new(target, &self.list));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn seek_end(&mut self, cx: &mut Context<Self>) {
+        if cx.reduce_motion() || self.list.is_following_tail() {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.seek = Some(Seek::new(Target::End, &self.list));
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let top = match self.seek {
+            Some(seek) => seek.target.top(&self.list),
+            None => self.list.logical_scroll_top(),
+        };
+        let target = if forward {
+            self.markers.iter().find(|(ix, _)| *ix > top.item_ix)
+        } else {
+            self.markers.iter().rev().find(|(ix, _)| {
+                *ix < top.item_ix || (*ix == top.item_ix && top.offset_in_item > px(1.))
+            })
+        };
+
+        match target.map(|(ix, _)| *ix) {
+            Some(ix) => self.jump(ix, cx),
+            None if forward => self.seek_end(cx),
+            None => self.jump(0, cx),
+        }
+    }
+
+    pub(super) fn render_rail(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let shown = (self.markers.len() >= 2).then(|| ((), self.markers.clone()));
+
+        motion::presence_by("rail", shown, window, cx)
+            .into_iter()
+            .map(|phase| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .when(self.back, |rail| rail.right_1())
+                    .when(!self.back, |rail| rail.right_4())
+                    .flex()
+                    .items_center()
+                    .child(motion::show(
+                        &phase,
+                        self.render_markers(&phase.value, phase.leaving, palette, window, cx),
+                    ))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_markers(
+        &self,
+        markers: &[Marker],
+        leaving: bool,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current = self.current_marker(markers);
+        if !leaving {
+            cx.on_next_frame(window, move |this, _, cx| {
+                if this.current_marker(&this.markers) != current {
+                    cx.notify();
+                }
+            });
+        }
+        let (labels, track) = motion::hovering("rail-hover", window, cx);
+        let anchor = current.unwrap_or(markers.len().saturating_sub(1));
+        let (muted, text) = (palette.muted, palette.text);
+
+        let rows = markers
+            .iter()
+            .enumerate()
+            .map(|(n, (ix, label))| {
+                let on = current == Some(n);
+                let ix = *ix;
+                let delay = (n.abs_diff(anchor) as f32 * LABEL_STAGGER).min(LABEL_STAGGER_MAX);
+                let (hot, track) = motion::hovering(("marker", n), window, cx);
+
+                h_flex()
+                    .id(("marker", n))
+                    .relative()
+                    .on_hover(track)
+                    .child(motion::highlight(("marker-hover", n), hot, palette.hover))
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .h_6()
+                    .px_1()
+                    .rounded_md()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(rems(LABEL_WIDTH))
+                                    .truncate()
+                                    .child(SharedString::from(format!("{}. {label}", n + 1))),
+                            )
+                            .with_spring(
+                                ("marker-label", n),
+                                motion::spring(labels),
+                                move |cell, phase| {
+                                    let shown = ((phase.0 - delay) / (1. - delay)).clamp(0., 1.);
+                                    cell.w(rems(LABEL_WIDTH * shown)).opacity(shown)
+                                },
+                            ),
+                    )
+                    .child(div().flex_none().h_0p5().rounded_full().with_spring(
+                        ("dash", n),
+                        motion::spring(on),
+                        move |dash, phase| {
+                            dash.w(rems(0.625 + 0.375 * phase.0))
+                                .bg(motion::mix(muted, text, phase.0))
+                        },
+                    ))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump(ix, cx)))
+                    .with_spring(
+                        ("marker-tone", n),
+                        motion::spring(on || hot),
+                        move |row, phase| row.text_color(motion::mix(muted, text, phase.0)),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        let markers = v_flex()
+            .id("markers")
+            .max_h(rems(20.))
+            .overflow_y_scroll()
+            .children(rows.into_iter().map(|row| motion::edge(div().child(row))));
+        let markers = smooth::region("markers-scroll", markers, window, cx);
+
+        v_flex()
+            .id("rail")
+            .occlude()
+            .items_end()
+            .gap_1()
+            .p_1()
+            .rounded_xl()
+            .border_1()
+            .on_hover(track)
+            .with_spring("rail-surface", motion::spring(labels), {
+                let surface = palette.raised;
+                let border = palette.border;
+                move |rail, phase| {
+                    let shown = phase.0.clamp(0., 1.);
+                    rail.bg(surface.opacity(shown))
+                        .border_color(border.opacity(shown))
+                        .when(shown > 0.5, |rail| rail.shadow_lg())
+                }
+            })
+            .child(markers)
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .with_spring("rail-buttons", motion::spring(labels), |buttons, phase| {
+                        let shown = phase.0.clamp(0., 1.);
+                        buttons
+                            .opacity(shown)
+                            .when(shown < 0.05, |buttons| buttons.invisible())
+                    })
+                    .child(
+                        Button::new("previous-prompt")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
+                    )
+                    .child(
+                        Button::new("next-prompt")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowDown))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
+                    ),
+            )
+    }
+}

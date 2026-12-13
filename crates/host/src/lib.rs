@@ -1,3 +1,4 @@
+mod agents;
 mod roster;
 
 use std::collections::{HashMap, HashSet};
@@ -18,8 +19,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use anyhow::Context;
 use atrix_client::{
-    ALPN, Agent as Installed, DENIED, Hit, INVITE_LIFETIME, Limit, Member, Remote, SessionEntry,
-    find_all,
+    ALPN, Agent as Installed, DENIED, Hit, INVITE_LIFETIME, Member, Remote, SessionEntry, find_all,
 };
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{Connection, presets};
@@ -68,6 +68,8 @@ pub struct Host {
     invites: Mutex<HashMap<String, Instant>>,
     redeemed: Mutex<HashSet<String>>,
     transcripts: Mutex<HashMap<String, PathBuf>>,
+    upgraded: Mutex<HashSet<String>>,
+    installing: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,12 +99,15 @@ enum Target {
     Rename(EndpointId, String),
     Harnesses,
     Agents,
+    Upgrade(String),
+    Restart(String),
     New {
         harness: String,
         cwd: PathBuf,
         config: Vec<(String, String)>,
     },
     Me,
+    Version,
     Search(String),
     Tunnel(EndpointId),
     Quit,
@@ -145,6 +150,8 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         invites: Mutex::new(HashMap::new()),
         redeemed: Mutex::new(HashSet::new()),
         transcripts: Mutex::new(HashMap::new()),
+        upgraded: Mutex::new(HashSet::new()),
+        installing: tokio::sync::Mutex::new(()),
     });
 
     let peers = host.clone();
@@ -254,10 +261,25 @@ impl Host {
                 "ok".to_owned()
             }
             Some(Target::Stamp((_, id))) => self.stamp(&id),
-            Some(Target::Harnesses) => serde_json::to_string(&harnesses())?,
+            Some(Target::Harnesses) => serde_json::to_string(&agents::harnesses())?,
             Some(Target::Agents) => {
-                serde_json::to_string(&tokio::task::spawn_blocking(agents).await?)?
+                let listed = tokio::task::spawn_blocking(agents::agents).await?;
+                serde_json::to_string(&self.mark_stale(listed))?
             }
+            Some(Target::Upgrade(harness)) => match caller {
+                Caller::Local => {
+                    self.upgrade(harness).await?;
+                    "ok".to_owned()
+                }
+                Caller::Peer(_) => DENIED.to_owned(),
+            },
+            Some(Target::Restart(harness)) => match caller {
+                Caller::Local => {
+                    self.restart(&harness).await?;
+                    "ok".to_owned()
+                }
+                Caller::Peer(_) => DENIED.to_owned(),
+            },
             Some(Target::New {
                 harness,
                 cwd,
@@ -271,6 +293,7 @@ impl Host {
                 }
                 Caller::Peer(_) => DENIED.to_owned(),
             },
+            Some(Target::Version) => self.version.clone(),
             Some(Target::Tunnel(id)) => match caller {
                 Caller::Local => atrix_client::tunnel(id).await?.to_string(),
                 Caller::Peer(_) => DENIED.to_owned(),
@@ -331,6 +354,12 @@ impl Host {
                 .and_then(|text| serde_json::from_str(text).ok())
                 .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "roster is required"))
         };
+        let harness = || {
+            params
+                .get("harness")
+                .cloned()
+                .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "harness is required"))
+        };
         let device = || {
             params
                 .get("device")
@@ -352,6 +381,8 @@ impl Host {
             "devices" => Ok(Target::Devices),
             "harnesses" => Ok(Target::Harnesses),
             "agents" => Ok(Target::Agents),
+            "upgrade" => Ok(Target::Upgrade(harness()?)),
+            "restart" => Ok(Target::Restart(harness()?)),
             "new" => match (params.get("harness"), params.get("cwd")) {
                 (Some(harness), Some(cwd)) => Ok(Target::New {
                     harness: harness.clone(),
@@ -368,6 +399,7 @@ impl Host {
             },
             "close" => Ok(Target::Close(key()?)),
             "me" => Ok(Target::Me),
+            "version" => Ok(Target::Version),
             "search" => match params.get("q").map(|query| query.trim()) {
                 Some(query) if !query.is_empty() => Ok(Target::Search(query.to_owned())),
                 _ => Err(reject(StatusCode::BAD_REQUEST, "q is required")),
@@ -676,12 +708,16 @@ impl Host {
     }
 
     async fn attach(&self, key: &Key) -> anyhow::Result<String> {
-        if let Some((room, task)) = lock(&self.attached).get(key)
-            && !task.is_finished()
-        {
-            return Ok(room.clone());
-        }
+        let room = match lock(&self.attached).get(key) {
+            Some((room, task)) if !task.is_finished() => return Ok(room.clone()),
+            Some((room, _)) => room.clone(),
+            None => uuid(),
+        };
 
+        self.resume(key, room).await
+    }
+
+    async fn resume(&self, key: &Key, room: String) -> anyhow::Result<String> {
         let known = lock(&self.catalog).get(key).cloned();
         let entry = match known {
             Some(entry) => entry,
@@ -694,9 +730,6 @@ impl Host {
             }
         };
 
-        let room = lock(&self.attached)
-            .get(key)
-            .map_or_else(uuid, |(room, _)| room.clone());
         let task = self
             .launch(
                 &room,
@@ -711,6 +744,56 @@ impl Host {
         lock(&self.attached).insert(key.clone(), (room.clone(), task));
 
         Ok(room)
+    }
+
+    fn running(&self, harness: &str) -> bool {
+        lock(&self.attached)
+            .iter()
+            .any(|(key, (_, task))| key.0 == harness && !task.is_finished())
+    }
+
+    fn mark_stale(&self, mut listed: Vec<Installed>) -> Vec<Installed> {
+        lock(&self.upgraded).retain(|harness| self.running(harness));
+        let upgraded = lock(&self.upgraded);
+        for agent in &mut listed {
+            agent.stale = upgraded.contains(&agent.harness);
+        }
+
+        listed
+    }
+
+    async fn upgrade(&self, harness: String) -> anyhow::Result<()> {
+        let _installing = self.installing.lock().await;
+        let upgraded = tokio::task::spawn_blocking(move || agents::upgrade(&harness)).await??;
+        if self.running(upgraded) {
+            lock(&self.upgraded).insert(upgraded.to_owned());
+        }
+
+        Ok(())
+    }
+
+    async fn restart(&self, harness: &str) -> anyhow::Result<()> {
+        let running: Vec<(Key, String, JoinHandle<()>)> = {
+            let mut attached = lock(&self.attached);
+            let keys: Vec<Key> = attached
+                .keys()
+                .filter(|key| key.0 == harness)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| attached.remove(&key).map(|(room, task)| (key, room, task)))
+                .collect()
+        };
+
+        for (key, room, task) in running {
+            end_agent(&key.1);
+            task.abort();
+            let _ = task.await;
+            self.resume(&key, room).await?;
+        }
+        lock(&self.upgraded).remove(harness);
+
+        Ok(())
     }
 
     async fn create(
@@ -789,77 +872,6 @@ impl Host {
                 log::error!("agent left the room: {error:#}");
             }
         }))
-    }
-}
-
-fn harnesses() -> Vec<&'static str> {
-    let mut ids = Vec::new();
-
-    for detected in tackroom::scan(tackroom::HARNESSES.iter()) {
-        let id = detected.install.harness.id;
-        if detected.acp_command().is_some() && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-
-    ids
-}
-
-fn agents() -> Vec<Installed> {
-    let mut seen = HashSet::new();
-    let found: Vec<tackroom::Detected> = tackroom::scan(tackroom::HARNESSES.iter())
-        .into_iter()
-        .filter(|detected| detected.acp_command().is_some())
-        .filter(|detected| seen.insert(detected.install.harness.id))
-        .collect();
-
-    std::thread::scope(|scope| {
-        let reads: Vec<_> = found
-            .iter()
-            .map(|detected| scope.spawn(|| (detected.account(), detected.usage())))
-            .collect();
-
-        found
-            .iter()
-            .zip(reads)
-            .map(|(detected, read)| {
-                let (account, usage) = read.join().unwrap_or((None, None));
-                let account = account.unwrap_or(tackroom::Account {
-                    email: None,
-                    plan: None,
-                });
-                Installed {
-                    harness: detected.install.harness.id.to_owned(),
-                    version: detected.install.version.clone(),
-                    email: account.email,
-                    plan: account.plan,
-                    limits: usage
-                        .map(|usage| usage.windows.iter().map(limit).collect())
-                        .unwrap_or_default(),
-                }
-            })
-            .collect()
-    })
-}
-
-fn limit(window: &tackroom::UsageWindow) -> Limit {
-    let label = match &window.kind {
-        tackroom::WindowKind::Session => "Session".to_owned(),
-        tackroom::WindowKind::Weekly => "Week".to_owned(),
-        tackroom::WindowKind::WeeklyModel(model) => format!("Week {model}"),
-        tackroom::WindowKind::Minutes(minutes) if minutes % 1440 == 0 => {
-            format!("{} days", minutes / 1440)
-        }
-        tackroom::WindowKind::Minutes(minutes) if minutes % 60 == 0 => {
-            format!("{} hours", minutes / 60)
-        }
-        tackroom::WindowKind::Minutes(minutes) => format!("{minutes} minutes"),
-    };
-
-    Limit {
-        label,
-        used: window.used_percent,
-        resets_at: window.resets_at,
     }
 }
 

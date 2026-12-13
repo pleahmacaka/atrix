@@ -1,3 +1,4 @@
+use std::mem::discriminant;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,14 +9,14 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    ClipboardItem, Context, EventEmitter, Image, ImageFormat, IntoElement, Render, SharedString,
-    Window, div, img, rems,
+    AnimationExt, ClipboardItem, Context, EventEmitter, Hsla, Image, ImageFormat, IntoElement,
+    Render, SharedString, Window, div, img, rems,
 };
 use qrcode::QrCode;
 use qrcode::render::svg;
 
-use crate::spawn;
 use crate::style::Palette;
+use crate::{motion, spawn};
 
 const TICK: Duration = Duration::from_secs(1);
 const LINGER: Duration = Duration::from_millis(1500);
@@ -145,6 +146,9 @@ impl Invite {
     }
 
     fn expire(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.code, Code::Live { .. }) {
+            return;
+        }
         self.revoke(cx);
         self.generation += 1;
         self.code = Code::Expired;
@@ -170,24 +174,31 @@ impl Invite {
 
 impl EventEmitter<Paired> for Invite {}
 
+#[derive(Clone)]
+enum Picture {
+    Spinner,
+    Qr {
+        clear: Arc<Image>,
+        blurred: Arc<Image>,
+    },
+    Mark(IconName, Hsla),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Actions {
+    Share,
+    Retry { ready: bool },
+}
+
 impl Render for Invite {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let frame = div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(rems(13.))
-            .rounded_lg();
+        let kind = discriminant(&self.code);
+        let sharing = self.sharing;
+        let copied = self.copied;
 
         let (picture, status) = match &self.code {
-            Code::Loading => (
-                frame
-                    .bg(palette.raised)
-                    .child(Spinner::new().color(palette.muted)),
-                SharedString::from("Creating a code"),
-            ),
+            Code::Loading => (Picture::Spinner, SharedString::from("Creating a code")),
             Code::Live {
                 clear,
                 blurred,
@@ -195,108 +206,153 @@ impl Render for Invite {
                 ..
             } => {
                 let left = INVITE_LIFETIME.saturating_sub(born.elapsed()).as_secs();
-                let shown = if self.sharing { blurred } else { clear };
-                let picture = frame
-                    .p_2()
-                    .bg(gpui_kit::white())
-                    .child(img(shown.clone()).size(rems(12.)))
-                    .when(self.sharing, |frame| {
-                        frame.child(
-                            h_flex()
-                                .absolute()
-                                .gap_1p5()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(palette.panel)
-                                .text_sm()
-                                .text_color(palette.text)
-                                .child(Icon::new(IconName::EyeOff).size_4())
-                                .child("Hidden while sharing"),
-                        )
-                    });
                 (
-                    picture,
+                    Picture::Qr {
+                        clear: clear.clone(),
+                        blurred: blurred.clone(),
+                    },
                     SharedString::from(format!("Expires in {}:{:02}", left / 60, left % 60)),
                 )
             }
             Code::Expired => (
-                frame.bg(palette.raised).child(
-                    Icon::new(IconName::TimerOff)
-                        .size_8()
-                        .text_color(palette.muted),
-                ),
+                Picture::Mark(IconName::TimerOff, palette.muted),
                 SharedString::from("This code no longer works"),
             ),
             Code::Paired => (
-                frame.bg(palette.raised).child(
-                    Icon::new(IconName::CircleCheck)
-                        .size_8()
-                        .text_color(palette.live),
-                ),
+                Picture::Mark(IconName::CircleCheck, palette.live),
                 SharedString::from("Device paired"),
             ),
             Code::Failed => (
-                frame.bg(palette.raised).child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size_8()
-                        .text_color(palette.danger),
-                ),
+                Picture::Mark(IconName::TriangleAlert, palette.danger),
                 SharedString::from("Cannot create a code. Try again."),
             ),
         };
-
-        let live = matches!(self.code, Code::Live { .. });
-        let actions = if live {
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("invite-copy")
-                        .outline()
-                        .small()
-                        .icon(Icon::new(IconName::Copy))
-                        .label(if self.copied { "Copied" } else { "Copy link" })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
-                )
-                .child(
-                    Button::new("invite-expire")
-                        .outline()
-                        .small()
-                        .icon(Icon::new(IconName::TimerOff))
-                        .label("Expire now")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.expire(cx))),
-                )
-        } else if matches!(self.code, Code::Paired) {
-            h_flex()
-        } else {
-            h_flex().child(
-                Button::new("invite-new")
-                    .outline()
-                    .small()
-                    .icon(Icon::new(IconName::RefreshCw))
-                    .label("New code")
-                    .disabled(matches!(self.code, Code::Loading))
-                    .when(!matches!(self.code, Code::Loading), |button| {
-                        button.cursor_pointer()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.request(cx))),
-            )
+        let actions = match self.code {
+            Code::Live { .. } => Some(Actions::Share),
+            Code::Paired => None,
+            Code::Loading => Some(Actions::Retry { ready: false }),
+            Code::Expired | Code::Failed => Some(Actions::Retry { ready: true }),
         };
+
+        let picture = motion::presence_by(
+            "invite-picture",
+            Some(((kind, self.generation), picture)),
+            window,
+            cx,
+        );
+        let status = motion::presence_by("invite-status", Some((kind, status)), window, cx);
+        let actions = motion::presence("invite-actions", actions, window, cx);
+
+        let picture = motion::slot(picture, |picture| {
+            let frame = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(rems(13.))
+                .rounded_lg();
+
+            match picture {
+                Picture::Spinner => frame
+                    .bg(palette.raised)
+                    .child(Spinner::new().color(palette.muted)),
+                Picture::Mark(icon, color) => frame
+                    .bg(palette.raised)
+                    .child(Icon::new(*icon).size_8().text_color(*color)),
+                Picture::Qr { clear, blurred } => frame
+                    .p_2()
+                    .bg(gpui_kit::white())
+                    .child(img(blurred.clone()).size(rems(12.)))
+                    .child(img(clear.clone()).absolute().size(rems(12.)).with_spring(
+                        "invite-clear",
+                        motion::spring(sharing),
+                        |image, phase| image.opacity(1. - phase.0.clamp(0., 1.)),
+                    ))
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .gap_1p5()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(palette.panel)
+                            .text_sm()
+                            .text_color(palette.text)
+                            .child(Icon::new(IconName::EyeOff).size_4())
+                            .child("Hidden while sharing")
+                            .with_spring(
+                                "invite-hidden",
+                                motion::spring(sharing),
+                                |pill, phase| {
+                                    let shown = phase.0.clamp(0., 1.);
+                                    pill.opacity(shown).mt(rems(0.5 * (1. - shown)))
+                                },
+                            ),
+                    ),
+            }
+            .into_any_element()
+        });
+        let status = motion::band(status, |status| {
+            div()
+                .text_center()
+                .text_sm()
+                .text_color(palette.muted)
+                .child(status.clone())
+                .into_any_element()
+        });
+        let actions = motion::band(actions, |actions| {
+            let row = h_flex().w_full().justify_center().gap_2();
+
+            match actions {
+                Actions::Share => {
+                    let label = motion::presence("invite-copied", Some(copied), window, cx);
+                    row.child(
+                        Button::new("invite-copy")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(IconName::Copy))
+                            .accessibility_label(if copied { "Copied" } else { "Copy link" })
+                            .child(motion::slot(label, |&copied| {
+                                SharedString::from(if copied { "Copied" } else { "Copy link" })
+                                    .into_any_element()
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                    )
+                    .child(
+                        Button::new("invite-expire")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(IconName::TimerOff))
+                            .label("Expire now")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.expire(cx))),
+                    )
+                }
+                Actions::Retry { ready } => row.child(
+                    Button::new("invite-new")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label("New code")
+                        .disabled(!ready)
+                        .when(*ready, |button| button.cursor_pointer())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !matches!(this.code, Code::Loading) {
+                                this.request(cx);
+                            }
+                        })),
+                ),
+            }
+            .into_any_element()
+        });
 
         v_flex()
             .items_center()
             .gap_4()
             .pb_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child("Scan this code with Atrix on your phone, or paste the link on another device. Each code works once."),
-            )
             .child(picture)
-            .child(div().text_sm().text_color(palette.muted).child(status))
+            .child(status)
             .child(actions)
     }
 }

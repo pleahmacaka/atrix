@@ -26,6 +26,10 @@ pub struct Settings {
     pub text_scale: f32,
     pub onboarded: bool,
     pub options: BTreeMap<String, Vec<SessionConfigOption>>,
+    pub defaults: BTreeMap<String, BTreeMap<String, String>>,
+    pub auto_update: bool,
+    pub background: bool,
+    pub skipped: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -45,6 +49,10 @@ impl Default for Settings {
             text_scale: 1.,
             onboarded: false,
             options: BTreeMap::new(),
+            defaults: BTreeMap::new(),
+            auto_update: true,
+            background: true,
+            skipped: BTreeMap::new(),
         }
     }
 }
@@ -123,6 +131,34 @@ impl Settings {
             .insert(harness.to_owned(), options.to_vec());
         let settings = settings.clone();
         settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+    }
+
+    pub fn set_default(harness: &str, option: &str, value: &str, cx: &mut App) {
+        let settings = cx.global_mut::<Self>();
+        settings
+            .defaults
+            .entry(harness.to_owned())
+            .or_default()
+            .insert(option.to_owned(), value.to_owned());
+        let settings = settings.clone();
+        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+    }
+
+    pub fn skip(harness: &str, version: &str, cx: &mut App) {
+        let settings = cx.global_mut::<Self>();
+        settings
+            .skipped
+            .insert(harness.to_owned(), version.to_owned());
+        let settings = settings.clone();
+        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+    }
+
+    pub fn defaults(harness: &str, cx: &App) -> BTreeMap<String, String> {
+        Self::get(cx)
+            .defaults
+            .get(harness)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

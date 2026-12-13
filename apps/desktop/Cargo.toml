@@ -19,3 +19,7 @@ uuid = { version = "1.29.3", features = ["v4"] }
 
 [features]
 hot-reload = ["dep:gpui-pre"]
+
+[target."cfg(windows)".dependencies]
+tray-icon = "0.28.0"
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging"] }

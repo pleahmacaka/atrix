@@ -2,36 +2,40 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::dialog::DialogEntrance;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Colorize, Icon, Sizable, Size, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px, rems, rgb};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, Entity, Hsla, SharedString, Window, div, px, rems, rgb,
+    rgba,
+};
 
-use super::{Listing, Manage, Page, Workspace, header};
+use super::devices::{Listing, Manage};
+use super::{Page, Workspace, header};
 use crate::invite::{Invite, Paired};
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::{Profile, Scanner};
-use crate::{menu, motion};
+use crate::{menu, motion, smooth};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    About,
+    General,
     Devices,
     Sync,
     Appearance,
-    Agents,
+    Voice,
 }
 
-const SECTIONS: [(Section, IconName, &str); 5] = [
-    (Section::About, IconName::Info, "About"),
-    (Section::Agents, IconName::Bot, "Agents"),
+pub(super) const SECTIONS: [(Section, IconName, &str); 5] = [
+    (Section::General, IconName::Settings, "General"),
     (Section::Devices, IconName::Monitor, "Devices"),
     (Section::Sync, IconName::ArrowLeftRight, "Sync"),
     (Section::Appearance, IconName::Palette, "Appearance"),
+    (Section::Voice, IconName::Mic, "Voice"),
 ];
 
 impl Workspace {
@@ -91,39 +95,57 @@ impl Workspace {
         &self,
         section: Section,
         back: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let palette = Palette::of(cx);
-        let title = SECTIONS
-            .iter()
-            .find(|(id, ..)| *id == section)
-            .map_or("Settings", |(_, _, label)| *label);
+    ) -> AnyElement {
+        if !back {
+            return self.render_section_page(section, false, window, cx);
+        }
 
-        if back && !self.section_open {
-            return v_flex()
-                .size_full()
-                .child(header(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("back")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::ArrowLeft))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
-                        )
-                        .child(div().font_semibold().child("Settings")),
-                ))
-                .child(v_flex().px_2().gap_0p5().children(SECTIONS.iter().map(
-                    |&(id, icon, label)| {
-                        h_flex()
+        let page = motion::presence(
+            "settings-page",
+            Some(self.section_open.then_some(section)),
+            window,
+            cx,
+        );
+
+        motion::stage(page, |page| match page {
+            Some(section) => self.render_section_page(*section, true, window, cx),
+            None => self.render_settings_list(window, cx),
+        })
+        .into_any_element()
+    }
+
+    fn render_settings_list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let palette = Palette::of(cx);
+        let hover = palette.hover;
+
+        v_flex()
+            .size_full()
+            .child(header(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("back")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::ArrowLeft))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
+                    )
+                    .child(div().font_semibold().child("Settings")),
+            ))
+            .child(
+                v_flex()
+                    .px_2()
+                    .gap_0p5()
+                    .children(SECTIONS.iter().map(|&(id, icon, label)| {
+                        let row = h_flex()
                             .id(label)
                             .gap_3()
                             .px_3()
                             .h_12()
                             .rounded_lg()
-                            .active(|row| row.bg(palette.hover))
                             .child(Icon::new(icon).size_5().text_color(palette.muted))
                             .child(div().flex_1().child(label))
                             .child(
@@ -134,46 +156,49 @@ impl Workspace {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.section_open = true;
-                                this.serial += 1;
                                 this.show(Page::Settings(id), cx);
-                            }))
-                    },
-                )));
-        }
+                            }));
 
-        let nav = v_flex()
-            .flex_none()
-            .w_48()
-            .p_2()
-            .gap_0p5()
-            .children(SECTIONS.iter().map(|&(id, icon, label)| {
-                h_flex()
-                    .id(label)
-                    .gap_2p5()
-                    .px_2()
-                    .h_8()
-                    .rounded_lg()
-                    .text_sm()
-                    .relative()
-                    .child(motion::highlight(
-                        "selection",
-                        id == section,
-                        palette.selected,
-                    ))
-                    .hover(|row| row.bg(palette.hover))
-                    .child(Icon::new(icon).size_4().text_color(palette.muted))
-                    .child(label)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.show(Page::Settings(id), cx)))
-            }));
+                        motion::pressed(
+                            SharedString::from(format!("settings-press/{label}")),
+                            row,
+                            window,
+                            cx,
+                            move |row, t| row.bg(hover.opacity(t)),
+                        )
+                    })),
+            )
+            .into_any_element()
+    }
 
-        let body = match section {
-            Section::About => self.render_about(&palette, cx),
-            Section::Devices => self.render_devices(&palette, cx),
-            Section::Sync => self.render_sync(&palette, cx),
-            Section::Appearance => self.render_appearance(&palette, cx),
-            Section::Agents => self.render_agents_section(&palette, cx),
+    fn render_section_page(
+        &self,
+        section: Section,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::of(cx);
+        let content = if back {
+            self.render_section(section, back, &palette, window, cx)
+        } else {
+            let shown = motion::presence("settings-section", Some(section), window, cx);
+            motion::band(shown, |&section| {
+                self.render_section(section, back, &palette, window, cx)
+            })
+            .into_any_element()
         };
+        let body = v_flex()
+            .id("settings-body")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .when(back, |body| body.px_4())
+            .when(!back, |body| body.px_6())
+            .pb_6()
+            .child(content);
+        let body = smooth::region("settings-scroll", body, window, cx);
 
         v_flex()
             .size_full()
@@ -189,49 +214,89 @@ impl Workspace {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.section_open = false;
-                                    this.serial += 1;
                                     cx.notify();
                                 })),
                         )
                     })
-                    .child(
-                        div()
-                            .font_semibold()
-                            .child(if back { title } else { "Settings" }),
-                    ),
+                    .child(div().font_semibold().child(if back {
+                        title(section)
+                    } else {
+                        "Settings"
+                    })),
             ))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .when(!back, |row| row.child(nav))
-                    .child(
-                        v_flex()
-                            .id("settings-body")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .when(back, |body| body.px_4())
-                            .when(!back, |body| body.px_6())
-                            .pb_6()
-                            .child(motion::rise(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(rems(40.))
-                                    .when(!back, |column| {
-                                        column
-                                            .child(div().pt_2().pb_1().font_semibold().child(title))
-                                    })
-                                    .child(body),
-                                ("settings-section", section as usize),
-                            )),
-                    ),
-            )
+            .child(h_flex().flex_1().min_h_0().items_start().child(body))
+            .into_any_element()
     }
 
-    fn render_about(&self, palette: &Palette, cx: &Context<Self>) -> AnyElement {
+    fn render_section(
+        &self,
+        section: Section,
+        back: bool,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = match section {
+            Section::General => self.render_general(palette, cx),
+            Section::Devices => self.render_devices(palette, window, cx),
+            Section::Sync => self.render_sync(palette, window, cx),
+            Section::Appearance => self.render_appearance(palette, window, cx),
+            Section::Voice => self.render_voice(palette, window, cx),
+        };
+
+        v_flex()
+            .w_full()
+            .max_w(rems(40.))
+            .when(!back, |column| {
+                column.child(div().pt_2().pb_1().font_semibold().child(title(section)))
+            })
+            .child(
+                div()
+                    .mt_2()
+                    .px_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.selected)
+                    .bg(palette.hover)
+                    .overflow_hidden()
+                    .child(div().mt(px(-1.)).child(body)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_settings_nav(
+        &self,
+        section: Section,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .px_2()
+            .child(
+                div()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child("Settings"),
+            )
+            .children(SECTIONS.iter().map(|&(id, icon, label)| {
+                self.nav(
+                    icon,
+                    label,
+                    id == section,
+                    window,
+                    cx,
+                    move |this, _, cx| this.show(Page::Settings(id), cx),
+                )
+            }))
+    }
+
+    fn render_general(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let device = self
             .remote
             .as_ref()
@@ -240,13 +305,47 @@ impl Workspace {
         let user = cx.global::<Profile>().me.clone();
 
         v_flex()
-            .child(row(palette, "Version", None).child(value(palette, env!("CARGO_PKG_VERSION"))))
-            .child(row(palette, "Device", None).child(value(palette, device)))
-            .child(row(palette, "User", None).child(value(palette, user)))
+            .child(row("Version").child(value(palette, env!("CARGO_PKG_VERSION"))))
+            .child(row("Device").child(value(palette, device)))
+            .child(row("User").child(value(palette, user)))
+            .when(!super::MOBILE, |column| {
+                let settings = Settings::get(cx);
+                let (auto_update, background) = (settings.auto_update, settings.background);
+                column
+                    .child(
+                        row("Update automatically").child(
+                            Switch::new("auto-update")
+                                .checked(auto_update)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                    this.change(window, cx, |settings| {
+                                        settings.auto_update = *checked
+                                    });
+                                })),
+                        ),
+                    )
+                    .child(
+                        row("Keep running in background").child(
+                            Switch::new("background")
+                                .checked(background)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                    this.change(window, cx, |settings| {
+                                        settings.background = *checked
+                                    });
+                                })),
+                        ),
+                    )
+            })
             .into_any_element()
     }
 
-    fn render_devices(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_devices(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let now = atrix_client::now();
         let manager = self.primary_trusted();
 
@@ -260,6 +359,18 @@ impl Workspace {
                     Listing::Loading => "Connecting".to_owned(),
                     Listing::Failed(_) => "Offline".to_owned(),
                     Listing::Ready(sessions) => format!("{} sessions", sessions.len()),
+                };
+                let build = match &device.version {
+                    Some(Some(version)) => {
+                        let color = if version == env!("CARGO_PKG_VERSION") {
+                            palette.muted
+                        } else {
+                            palette.danger
+                        };
+                        Some((format!("Atrix {version}"), color))
+                    }
+                    Some(None) => Some(("Outdated Atrix".to_owned(), palette.danger)),
+                    None => None,
                 };
                 let detail = match (device.remote.local.is_some(), trusted, member) {
                     (true, true, _) => "This device, trusted".to_owned(),
@@ -277,149 +388,57 @@ impl Workspace {
                     .as_ref()
                     .filter(|(target, _)| *target == id)
                     .map(|(_, input)| input.clone());
-                let link = device.remote.link();
 
-                let name = match renaming {
-                    Some(input) => h_flex()
-                        .gap_2()
-                        .child(
-                            menu::editable(&input)
-                                .flex_1()
-                                .child(Input::new(&input).small()),
-                        )
-                        .child(
-                            Button::new(("save", index))
-                                .small()
-                                .primary()
-                                .label("Save")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.finish_rename(window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new(("cancel", index))
-                                .small()
-                                .ghost()
-                                .label("Cancel")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.renaming = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                    None => div()
-                        .truncate()
-                        .child(SharedString::from(device.remote.name.clone()))
-                        .into_any_element(),
+                let row = DeviceRow {
+                    id: id.clone(),
+                    name: device.remote.name.clone(),
+                    link: device.remote.link(),
+                    trusted,
+                    detail: format!("{detail}. {status}"),
+                    build,
+                    renaming,
+                    trust: manager && !trusted,
+                    unpair: manager && index != 0,
                 };
 
-                h_flex()
-                    .id(("device", index))
-                    .context_menu(move |popup, _, _| {
-                        popup.item(menu::copy("Copy device link", IconName::Link, link.clone()))
-                    })
-                    .gap_3()
-                    .py_3()
-                    .items_center()
-                    .child(
-                        Icon::new(if trusted {
-                            IconName::ShieldCheck
-                        } else {
-                            IconName::Shield
-                        })
-                        .size_5()
-                        .text_color(if trusted {
-                            palette.live
-                        } else {
-                            palette.muted
-                        }),
-                    )
-                    .child(
-                        v_flex().flex_1().min_w_0().child(name).child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.muted)
-                                .child(SharedString::from(format!("{detail}. {status}"))),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .when(manager && !trusted, |actions| {
-                                actions.child(
-                                    Button::new(("trust", index))
-                                        .small()
-                                        .outline()
-                                        .label("Trust")
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.manage(Manage::Trust, index, cx)
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(("rename", index))
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::Pencil))
-                                    .tooltip("Rename")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_rename(index, window, cx)
-                                    })),
-                            )
-                            .when(manager && index != 0, |actions| {
-                                actions.child(
-                                    Button::new(("unpair", index))
-                                        .small()
-                                        .ghost()
-                                        .icon(Icon::new(IconName::Unlink))
-                                        .tooltip("Unpair")
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.manage(Manage::Unpair, index, cx)
-                                        })),
-                                )
-                            }),
-                    )
+                (id, row)
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let rows = motion::presence_list("devices", rows, window, cx);
+        let note = motion::presence("device-note", self.device_note.clone(), window, cx);
 
         v_flex()
-            .children(rows)
-            .children(
-                self.device_note
-                    .clone()
-                    .map(|note| motion::rise(
-                        div().py_2().text_sm().text_color(palette.muted).child(note.clone()),
-                        SharedString::from(format!("device-note/{note}")),
-                    )),
-            )
-            .child(
+            .children(rows.iter().map(|phase| {
+                motion::edge(div().child(motion::row(
+                    phase,
+                    device(&phase.value, palette, window, cx),
+                )))
+            }))
+            .child(motion::band(note, |note| {
                 div()
-                    .py_3()
+                    .py_2()
                     .text_sm()
                     .text_color(palette.muted)
-                    .child("A device added later starts as new. It becomes trusted when a trusted device approves it, or 12 hours after it was added. Only trusted devices can unpair other devices."),
-            )
+                    .child(note.clone())
+                    .into_any_element()
+            }))
             .into_any_element()
     }
 
-    fn render_sync(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sync(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pairing = cx.global::<Profile>().pairing.is_some() && self.remote.is_some();
         let scanner = cx.has_global::<Scanner>();
+        let invite = motion::presence("pairing-row", pairing.then_some(()), window, cx);
+        let note = motion::presence("pairing-note", self.pairing_note.clone(), window, cx);
 
         v_flex()
-            .when(pairing, |column| {
-                column.child(
-                    row(
-                        palette,
-                        "Pair a device",
-                        Some("Show a QR code and link that work once, for 5 minutes."),
-                    )
+            .child(motion::band(invite, |_| {
+                row("Pair a device")
                     .child(
                         Button::new("pairing")
                             .small()
@@ -427,19 +446,17 @@ impl Workspace {
                             .icon(Icon::new(IconName::QrCode))
                             .label("Show QR code")
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.show_invite(window, cx))),
-                    ),
-                )
-            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.show_invite(window, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            }))
             .child(
                 v_flex()
                     .gap_3()
                     .py_3()
-                    .child(label(
-                        palette,
-                        "Add device",
-                        Some("Paste the device link from another device. Both devices then list each other's sessions."),
-                    ))
+                    .child(label("Add device"))
                     .child(
                         h_flex()
                             .gap_2()
@@ -448,7 +465,13 @@ impl Workspace {
                                 menu::editable(&self.device_link)
                                     .flex_1()
                                     .when(super::MOBILE, |field| field.min_w_full())
-                                    .child(Input::new(&self.device_link).with_size(if super::MOBILE { Size::Medium } else { Size::Small })),
+                                    .child(Input::new(&self.device_link).with_size(
+                                        if super::MOBILE {
+                                            Size::Medium
+                                        } else {
+                                            Size::Small
+                                        },
+                                    )),
                             )
                             .when(scanner, |row| {
                                 row.child(
@@ -477,53 +500,25 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .children(
-                        self.pairing_note
-                            .clone()
-                            .map(|note| motion::rise(
-                                div().text_sm().text_color(palette.muted).child(note.clone()),
-                                SharedString::from(format!("pairing-note/{note}")),
-                            )),
-                    ),
+                    .when(!note.is_empty(), |column| {
+                        column.child(motion::band(note, |note| {
+                            div()
+                                .text_sm()
+                                .text_color(palette.muted)
+                                .child(note.clone())
+                                .into_any_element()
+                        }))
+                    }),
             )
             .into_any_element()
     }
 
-    fn render_agents_section(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let list = self.agents();
-
-        v_flex()
-            .gap_3()
-            .py_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(label(
-                        palette,
-                        "Agents on this device",
-                        Some("Accounts and usage of installed agent CLIs."),
-                    ))
-                    .child(
-                        Button::new("agents-refresh")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.load_agents(cx))),
-                    ),
-            )
-            .when(list.is_empty(), |column| {
-                column.child(value(palette, "No agents found"))
-            })
-            .children(
-                list.iter()
-                    .map(|agent| crate::agents::card(agent, palette, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn render_appearance(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_appearance(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let settings = Settings::get(cx);
         let acrylic = settings.acrylic;
         let opacity = settings.opacity;
@@ -534,16 +529,13 @@ impl Workspace {
         let ui_scale = settings.ui_scale();
         let text_scale = settings.text_scale();
         let custom = settings.accent.is_some();
+        let reset = motion::presence("accent-reset", custom.then_some(()), window, cx);
+        let level = motion::presence("grain-row", noise.then_some(()), window, cx);
 
         v_flex()
             .when(!super::MOBILE, |column| {
                 column.child(
-                    row(
-                        palette,
-                        "Acrylic window",
-                        Some("Show the desktop through the window."),
-                    )
-                    .child(
+                    row("Acrylic window").child(
                         Switch::new("acrylic")
                             .checked(acrylic)
                             .cursor_pointer()
@@ -554,22 +546,10 @@ impl Workspace {
                 )
             })
             .when(!super::MOBILE, |column| {
-                column.child(
-                    row(
-                        palette,
-                        "Window opacity",
-                        Some("Make the window background see-through."),
-                    )
-                    .child(slider(palette, &self.opacity, opacity)),
-                )
+                column.child(row("Window opacity").child(slider(palette, &self.opacity, opacity)))
             })
             .child(
-                row(
-                    palette,
-                    "Compact mode",
-                    Some("Fit more sessions in the sidebar."),
-                )
-                .child(
+                row("Compact mode").child(
                     Switch::new("compact")
                         .checked(compact)
                         .cursor_pointer()
@@ -578,31 +558,14 @@ impl Workspace {
                         })),
                 ),
             )
+            .child(row("UI scale").child(slider(palette, &self.ui_scale, ui_scale)))
+            .child(row("Text size").child(slider(palette, &self.text_scale, text_scale)))
             .child(
-                row(palette, "UI scale", Some("Size of the whole interface.")).child(slider(
-                    palette,
-                    &self.ui_scale,
-                    ui_scale,
-                )),
-            )
-            .child(
-                row(palette, "Text size", Some("Size of conversation text.")).child(slider(
-                    palette,
-                    &self.text_scale,
-                    text_scale,
-                )),
-            )
-            .child(
-                row(
-                    palette,
-                    "Primary color",
-                    Some("Color of primary buttons and focus rings."),
-                )
-                .child(
+                row("Primary color").child(
                     h_flex()
                         .gap_2()
-                        .when(custom, |row| {
-                            row.child(
+                        .when(!reset.is_empty(), |row| {
+                            row.child(motion::slot(reset, |_| {
                                 Button::new("accent-reset")
                                     .small()
                                     .ghost()
@@ -612,8 +575,9 @@ impl Workspace {
                                         this.accent
                                             .update(cx, |state, cx| state.clear_value(window, cx));
                                         this.change(window, cx, |settings| settings.accent = None);
-                                    })),
-                            )
+                                    }))
+                                    .into_any_element()
+                            }))
                         })
                         .child(
                             ColorPicker::new(&self.accent)
@@ -625,12 +589,7 @@ impl Workspace {
                 ),
             )
             .child(
-                row(
-                    palette,
-                    "Noise",
-                    Some("Add a film grain texture to the window."),
-                )
-                .child(
+                row("Noise").child(
                     Switch::new("noise")
                         .checked(noise)
                         .cursor_pointer()
@@ -639,19 +598,13 @@ impl Workspace {
                         })),
                 ),
             )
-            .when(noise, |column| {
-                column.child(motion::rise(
-                    row(palette, "Noise level", None).child(slider(palette, &self.grain, grain)),
-                    "grain-row",
-                ))
-            })
+            .child(motion::band(level, |_| {
+                row("Noise level")
+                    .child(slider(palette, &self.grain, grain))
+                    .into_any_element()
+            }))
             .child(
-                row(
-                    palette,
-                    "Animations",
-                    Some("Animate pages, lists and messages."),
-                )
-                .child(
+                row("Animations").child(
                     Switch::new("motion")
                         .checked(motion)
                         .cursor_pointer()
@@ -662,6 +615,186 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
+
+#[derive(Clone)]
+struct DeviceRow {
+    id: String,
+    name: String,
+    link: String,
+    trusted: bool,
+    detail: String,
+    build: Option<(String, Hsla)>,
+    renaming: Option<Entity<InputState>>,
+    trust: bool,
+    unpair: bool,
+}
+
+fn device(
+    row: &DeviceRow,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let key = |part: &str| SharedString::from(format!("device-{part}/{}", row.id));
+    let shield = motion::presence(key("shield"), Some(row.trusted), window, cx);
+    let name = motion::presence(
+        key("name"),
+        Some((row.name.clone(), row.renaming.clone())),
+        window,
+        cx,
+    );
+    let detail = motion::presence(key("detail"), Some(row.detail.clone()), window, cx);
+    let build = motion::presence(key("build"), row.build.clone(), window, cx);
+    let trust = motion::presence(key("trust"), row.trust.then_some(()), window, cx);
+    let unpair = motion::presence(key("unpair"), row.unpair.then_some(()), window, cx);
+    let (live, muted) = (palette.live, palette.muted);
+    let link = row.link.clone();
+
+    h_flex()
+        .id(key("row"))
+        .context_menu(move |popup, _, _| {
+            popup.item(menu::copy("Copy device link", IconName::Link, link.clone()))
+        })
+        .w_full()
+        .gap_3()
+        .py_3()
+        .items_center()
+        .child(motion::slot(shield, |&trusted| {
+            Icon::new(if trusted {
+                IconName::ShieldCheck
+            } else {
+                IconName::Shield
+            })
+            .size_5()
+            .text_color(if trusted { live } else { muted })
+            .into_any_element()
+        }))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(motion::band(name, |(name, renaming)| match renaming {
+                    Some(input) => rename(input, cx),
+                    None => div()
+                        .truncate()
+                        .child(SharedString::from(name.clone()))
+                        .into_any_element(),
+                }))
+                .child(motion::band(detail, |detail| {
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(SharedString::from(detail.clone()))
+                        .into_any_element()
+                }))
+                .child(motion::band(build, |(text, color)| {
+                    div()
+                        .text_sm()
+                        .text_color(*color)
+                        .child(SharedString::from(text.clone()))
+                        .into_any_element()
+                })),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .when(!trust.is_empty(), |actions| {
+                    actions.child(motion::slot(trust, |_| {
+                        Button::new("trust")
+                            .small()
+                            .outline()
+                            .label("Trust")
+                            .cursor_pointer()
+                            .on_click(on_device(&row.id, cx, |this, index, _, cx| {
+                                this.manage(Manage::Trust, index, cx)
+                            }))
+                            .into_any_element()
+                    }))
+                })
+                .child(
+                    Button::new("rename")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(IconName::Pencil))
+                        .tooltip("Rename")
+                        .cursor_pointer()
+                        .on_click(on_device(&row.id, cx, |this, index, window, cx| {
+                            this.start_rename(index, window, cx)
+                        })),
+                )
+                .when(!unpair.is_empty(), |actions| {
+                    actions.child(motion::slot(unpair, |_| {
+                        Button::new("unpair")
+                            .small()
+                            .ghost()
+                            .icon(Icon::new(IconName::Unlink))
+                            .tooltip("Unpair")
+                            .cursor_pointer()
+                            .on_click(on_device(&row.id, cx, |this, index, _, cx| {
+                                this.manage(Manage::Unpair, index, cx)
+                            }))
+                            .into_any_element()
+                    }))
+                }),
+        )
+        .into_any_element()
+}
+
+fn rename(input: &Entity<InputState>, cx: &mut Context<Workspace>) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .child(
+            menu::editable(input)
+                .flex_1()
+                .child(Input::new(input).small()),
+        )
+        .child(
+            Button::new("save")
+                .small()
+                .primary()
+                .label("Save")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.finish_rename(window, cx))),
+        )
+        .child(
+            Button::new("cancel")
+                .small()
+                .ghost()
+                .label("Cancel")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.renaming = None;
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+fn on_device(
+    id: &str,
+    cx: &mut Context<Workspace>,
+    act: impl Fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let id = id.to_owned();
+
+    cx.listener(move |this, _: &ClickEvent, window, cx| {
+        let index = this
+            .devices
+            .iter()
+            .position(|device| device.remote.id.to_string() == id);
+        if let Some(index) = index {
+            act(this, index, window, cx);
+        }
+    })
+}
+
+fn title(section: Section) -> &'static str {
+    SECTIONS
+        .iter()
+        .find(|(id, ..)| *id == section)
+        .map_or("Settings", |(_, _, label)| *label)
 }
 
 pub(crate) const ACCENTS: [u32; 10] = [
@@ -682,20 +815,19 @@ fn slider(palette: &Palette, state: &Entity<SliderState>, fraction: f32) -> gpui
         )
 }
 
-fn label(palette: &Palette, title: &'static str, hint: Option<&'static str>) -> gpui_kit::Div {
-    v_flex()
-        .gap_0p5()
-        .child(div().child(title))
-        .children(hint.map(|hint| div().text_sm().text_color(palette.muted).child(hint)))
+fn label(title: &'static str) -> gpui_kit::Div {
+    div().child(title)
 }
 
-fn row(palette: &Palette, title: &'static str, hint: Option<&'static str>) -> gpui_kit::Div {
-    h_flex()
+pub(super) fn row(title: &'static str) -> motion::Edge<gpui_kit::Div> {
+    motion::edge(h_flex())
+        .border_t_1()
+        .border_color(rgba(0xffffff0d))
         .justify_between()
         .items_center()
         .gap_6()
         .py_3()
-        .child(label(palette, title, hint).flex_1().min_w_0())
+        .child(label(title).flex_1().min_w_0())
 }
 
 fn value(palette: &Palette, text: impl Into<SharedString>) -> gpui_kit::Div {

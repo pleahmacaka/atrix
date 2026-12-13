@@ -1,12 +1,19 @@
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
+use std::hash::Hash;
+use std::panic::Location;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::MotionReveal;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt, App, ElementId, Hsla, SpringAnimation,
-    SpringAnimationElement, SpringConfig, Window, ease_out_quint, px, rems,
+    Animation, AnimationElement, AnimationExt, AnyElement, App, Bounds, Div, ElementId,
+    GlobalElementId, Hsla, InspectorElementId, Interactivity, LayoutId, Pixels, Role,
+    SpringAnimation, SpringAnimationElement, SpringConfig, Stateful, StyleRefinement, Window,
+    accesskit, div, ease_out_quint, px,
 };
 
 pub const ENTER: Duration = Duration::from_millis(220);
@@ -35,7 +42,12 @@ pub fn rise<E: Styled + IntoElement + 'static>(
     element.with_animation(
         id,
         Animation::new(ENTER).with_easing(ease_out_quint()),
-        |element, delta| element.opacity(delta).relative().top(px(8. * (1. - delta))),
+        |element, delta| {
+            element
+                .opacity(delta)
+                .relative()
+                .top(px(LIFT * (1. - delta)))
+        },
     )
 }
 
@@ -47,22 +59,20 @@ pub fn chevron(id: impl Into<ElementId>, open: bool) -> SpringAnimationElement<I
         })
 }
 
-pub fn young(since: Option<Instant>) -> Option<f32> {
-    let elapsed = since?.elapsed();
-
-    (elapsed < ENTER).then(|| ease_out_quint()(elapsed.as_secs_f32() / ENTER.as_secs_f32()))
-}
-
-pub fn settle<E: Styled>(element: E, delta: f32, window: &mut Window, cx: &App) -> E {
-    if cx.reduce_motion() {
+pub fn arrive<E: Styled>(element: E, since: Option<Instant>, window: &mut Window, cx: &App) -> E {
+    let Some(since) = since else {
+        return element;
+    };
+    let level = level(since, false, Instant::now(), cx.reduce_motion());
+    if level >= 1. {
         return element;
     }
 
     window.request_animation_frame();
     element
-        .opacity(delta)
+        .opacity(level)
         .relative()
-        .top(rems(0.5 * (1. - delta)))
+        .top(px(LIFT * (1. - level)))
 }
 
 pub fn highlight(id: impl Into<ElementId>, on: bool, color: Hsla) -> impl IntoElement {
@@ -73,5 +83,480 @@ pub fn highlight(id: impl Into<ElementId>, on: bool, color: Hsla) -> impl IntoEl
         .bg(color)
         .with_spring(id, spring(on), |layer, phase| {
             layer.opacity(phase.0.clamp(0., 1.))
+        })
+}
+
+pub const EXIT: Duration = Duration::from_millis(160);
+
+pub const LIFT: f32 = 4.;
+
+static SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+pub struct Phase<T> {
+    pub value: T,
+    pub level: f32,
+    pub leaving: bool,
+    overlay: bool,
+    alone: bool,
+    serial: usize,
+}
+
+struct Entry<K, T> {
+    key: K,
+    value: T,
+    since: Instant,
+    from: f32,
+    leaving: bool,
+    serial: usize,
+}
+
+impl<K, T> Entry<K, T> {
+    fn new(key: K, value: T, now: Instant, from: f32) -> Self {
+        Self {
+            key,
+            value,
+            since: now,
+            from,
+            leaving: false,
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    fn level(&self, now: Instant, reduce: bool) -> f32 {
+        if reduce {
+            return if self.leaving { 0. } else { 1. };
+        }
+        let duration = if self.leaving { EXIT } else { ENTER };
+        let progress =
+            (now.duration_since(self.since).as_secs_f32() / duration.as_secs_f32()).min(1.);
+        let eased = ease_out_quint()(progress);
+
+        if self.leaving {
+            self.from * (1. - eased)
+        } else {
+            self.from + (1. - self.from) * eased
+        }
+    }
+
+    fn turn(&mut self, leaving: bool, now: Instant, reduce: bool) {
+        if self.leaving != leaving {
+            self.from = self.level(now, reduce);
+            self.since = now;
+            self.leaving = leaving;
+        }
+    }
+
+    fn gone(&self, now: Instant, reduce: bool) -> bool {
+        self.leaving && (reduce || now.duration_since(self.since) >= EXIT)
+    }
+}
+
+struct Track<K, T> {
+    primed: bool,
+    entries: Vec<Entry<K, T>>,
+}
+
+impl<K, T> Default for Track<K, T> {
+    fn default() -> Self {
+        Self {
+            primed: false,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<K, T: Clone> Track<K, T> {
+    fn arrival(&mut self) -> f32 {
+        if std::mem::replace(&mut self.primed, true) {
+            0.
+        } else {
+            1.
+        }
+    }
+
+    fn phases(&mut self, now: Instant, reduce: bool, crossfade: bool) -> Vec<Phase<T>> {
+        self.entries.retain(|entry| !entry.gone(now, reduce));
+        let shown = self.entries.iter().any(|entry| !entry.leaving);
+        let leaving = self.entries.iter().any(|entry| entry.leaving);
+
+        self.entries
+            .iter()
+            .map(|entry| Phase {
+                value: entry.value.clone(),
+                level: entry.level(now, reduce),
+                leaving: entry.leaving,
+                overlay: crossfade && entry.leaving && shown,
+                alone: !crossfade || if entry.leaving { !shown } else { !leaving },
+                serial: entry.serial,
+            })
+            .collect()
+    }
+}
+
+pub fn level(since: Instant, leaving: bool, now: Instant, reduce: bool) -> f32 {
+    let entry = Entry {
+        key: (),
+        value: (),
+        since,
+        from: if leaving { 1. } else { 0. },
+        leaving,
+        serial: 0,
+    };
+
+    entry.level(now, reduce)
+}
+
+fn animate<T>(phases: &[Phase<T>], window: &Window) {
+    if phases.iter().any(|phase| phase.leaving || phase.level < 1.) {
+        window.request_animation_frame();
+    }
+}
+
+pub fn presence_by<K: PartialEq + 'static, T: Clone + 'static>(
+    id: impl Into<ElementId>,
+    current: Option<(K, T)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<Phase<T>> {
+    let reduce = cx.reduce_motion();
+    let now = Instant::now();
+    let track = window.use_keyed_state(id, cx, |_, _| Track::<K, T>::default());
+    let phases = track.update(cx, |track, _| {
+        let from = track.arrival();
+        let (key, value) = match current {
+            Some((key, value)) => (Some(key), Some(value)),
+            None => (None, None),
+        };
+        for entry in &mut track.entries {
+            let leaving = key.as_ref() != Some(&entry.key);
+            entry.turn(leaving, now, reduce);
+        }
+        if let (Some(key), Some(value)) = (key, value) {
+            match track.entries.iter_mut().find(|entry| entry.key == key) {
+                Some(entry) => entry.value = value,
+                None => track.entries.push(Entry::new(key, value, now, from)),
+            }
+        }
+        track.entries.sort_by_key(|entry| !entry.leaving);
+
+        track.phases(now, reduce, true)
+    });
+    animate(&phases, window);
+
+    phases
+}
+
+pub fn presence<T: Clone + PartialEq + 'static>(
+    id: impl Into<ElementId>,
+    value: Option<T>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<Phase<T>> {
+    presence_by(id, value.map(|value| (value.clone(), value)), window, cx)
+}
+
+pub fn presence_list<K: Hash + Eq + Clone + 'static, T: Clone + 'static>(
+    id: impl Into<ElementId>,
+    items: Vec<(K, T)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<Phase<T>> {
+    let reduce = cx.reduce_motion();
+    let now = Instant::now();
+    let track = window.use_keyed_state(id, cx, |_, _| Track::<K, T>::default());
+    let phases = track.update(cx, |track, _| {
+        let from = track.arrival();
+        let wanted: HashSet<K> = items.iter().map(|(key, _)| key.clone()).collect();
+        let mut known = HashMap::new();
+        let mut gone = Vec::new();
+        for (index, mut entry) in std::mem::take(&mut track.entries).into_iter().enumerate() {
+            if wanted.contains(&entry.key) {
+                known.insert(entry.key.clone(), entry);
+            } else {
+                entry.turn(true, now, reduce);
+                gone.push((index, entry));
+            }
+        }
+
+        let mut merged: Vec<_> = items
+            .into_iter()
+            .map(|(key, value)| match known.remove(&key) {
+                Some(mut entry) => {
+                    entry.turn(false, now, reduce);
+                    entry.value = value;
+                    entry
+                }
+                None => Entry::new(key, value, now, from),
+            })
+            .collect();
+        for (index, entry) in gone {
+            merged.insert(index.min(merged.len()), entry);
+        }
+        track.entries = merged;
+
+        track.phases(now, reduce, false)
+    });
+    animate(&phases, window);
+
+    phases
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    Inline,
+    Wide,
+    Fill,
+}
+
+fn shell<T>(phase: &Phase<T>, element: impl IntoElement, fit: Fit) -> Stateful<Div> {
+    let shell = div()
+        .id(("presence", phase.serial))
+        .opacity(phase.level)
+        .when(fit == Fit::Wide, |shell| shell.w_full())
+        .when(fit == Fit::Fill, |shell| shell.size_full())
+        .child(element)
+        .when(phase.leaving, |shell| {
+            shell.child(div().absolute().inset_0().occlude())
+        });
+
+    if phase.overlay {
+        shell.absolute().top_0().left_0()
+    } else if phase.leaving {
+        shell
+    } else {
+        shell.relative().top(px(LIFT * (1. - phase.level)))
+    }
+}
+
+fn unfold<T>(phase: &Phase<T>, shell: Stateful<Div>) -> AnyElement {
+    if phase.alone && phase.level < 1. {
+        MotionReveal::new(
+            ("reveal", phase.serial),
+            phase.level,
+            shell.into_any_element(),
+        )
+        .into_any_element()
+    } else {
+        shell.into_any_element()
+    }
+}
+
+pub fn show<T>(phase: &Phase<T>, element: impl IntoElement) -> Stateful<Div> {
+    shell(phase, element, Fit::Inline)
+}
+
+pub fn row<T>(phase: &Phase<T>, element: impl IntoElement) -> AnyElement {
+    unfold(phase, shell(phase, element, Fit::Wide))
+}
+
+pub fn slot<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    div().relative().children(
+        phases
+            .iter()
+            .map(|phase| shell(phase, render(&phase.value), Fit::Inline)),
+    )
+}
+
+pub fn band<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    div().relative().w_full().children(
+        phases
+            .iter()
+            .map(|phase| unfold(phase, shell(phase, render(&phase.value), Fit::Wide))),
+    )
+}
+
+pub fn dock<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .children(phases.iter().map(|phase| {
+            let shell = shell(phase, render(&phase.value), Fit::Wide);
+            let shell = if phase.overlay {
+                shell.top_auto().bottom_0()
+            } else {
+                shell
+            };
+
+            unfold(phase, shell)
+        }))
+}
+
+pub fn stage<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    div().relative().size_full().children(
+        phases
+            .iter()
+            .map(|phase| shell(phase, render(&phase.value), Fit::Fill)),
+    )
+}
+
+pub fn hovering(
+    id: impl Into<ElementId>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (bool, impl Fn(&bool, &mut Window, &mut App) + 'static) {
+    let state = window.use_keyed_state(id, cx, |_, _| false);
+    let on = *state.read(cx);
+    let track = move |hover: &bool, _: &mut Window, cx: &mut App| {
+        let hover = *hover;
+        state.update(cx, |on, cx| {
+            if *on != hover {
+                *on = hover;
+                cx.notify();
+            }
+        });
+    };
+
+    (on, track)
+}
+
+pub fn hovered<E: StatefulInteractiveElement + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    element: E,
+    window: &mut Window,
+    cx: &mut App,
+    animator: impl Fn(E, f32) -> E + 'static,
+) -> SpringAnimationElement<E> {
+    let id = id.into();
+    let (on, track) = hovering(id.clone(), window, cx);
+
+    element
+        .on_hover(track)
+        .with_spring(id, spring(on), move |element, phase| {
+            animator(element, phase.0.clamp(0., 1.))
+        })
+}
+
+pub fn mix(from: Hsla, to: Hsla, amount: f32) -> Hsla {
+    from.blend(to.opacity(amount.clamp(0., 1.)))
+}
+
+pub struct Edge<E> {
+    element: E,
+}
+
+pub fn edge<E: Element + Styled>(element: E) -> Edge<E> {
+    Edge { element }
+}
+
+impl<E: Element + Styled> IntoElement for Edge<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: Element + Styled> Element for Edge<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.element.id()
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        self.element.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.element.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.element
+            .prepaint(id, inspector_id, bounds, layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let level = crate::smooth::fade(bounds, window.content_mask().bounds);
+        if level < 1. {
+            let style = self.element.style();
+            style.opacity = Some(style.opacity.unwrap_or(1.) * level);
+        }
+        self.element
+            .paint(id, inspector_id, bounds, layout, prepaint, window, cx);
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        self.element.a11y_role()
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        self.element.write_a11y_info(node)
+    }
+}
+
+impl<E: Element + Styled> Styled for Edge<E> {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.element.style()
+    }
+}
+
+impl<E: Element + Styled + ParentElement> ParentElement for Edge<E> {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.element.extend(elements)
+    }
+}
+
+impl<E: Element + Styled + InteractiveElement> InteractiveElement for Edge<E> {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.element.interactivity()
+    }
+}
+
+impl<E: Element + Styled + StatefulInteractiveElement> StatefulInteractiveElement for Edge<E> {}
+
+pub fn pressed<E: InteractiveElement + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    element: E,
+    window: &mut Window,
+    cx: &mut App,
+    animator: impl Fn(E, f32) -> E + 'static,
+) -> SpringAnimationElement<E> {
+    let id = id.into();
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| false);
+    let on = *state.read(cx);
+    let hold = move |held: bool| {
+        let state = state.clone();
+        move |cx: &mut App| {
+            state.update(cx, |on, cx| {
+                if *on != held {
+                    *on = held;
+                    cx.notify();
+                }
+            })
+        }
+    };
+    let (down, up, out) = (hold(true), hold(false), hold(false));
+
+    element
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| down(cx))
+        .on_mouse_up(gpui_kit::MouseButton::Left, move |_, _, cx| up(cx))
+        .on_mouse_up_out(gpui_kit::MouseButton::Left, move |_, _, cx| out(cx))
+        .with_spring(id, spring(on), move |element, phase| {
+            animator(element, phase.0.clamp(0., 1.))
         })
 }

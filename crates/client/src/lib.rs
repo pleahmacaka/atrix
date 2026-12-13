@@ -12,7 +12,7 @@ use iroh::EndpointId;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, Message, http::StatusCode};
 
 pub use acp_room;
 
@@ -73,6 +73,13 @@ async fn fetch(url: String) -> anyhow::Result<String> {
     }
 
     anyhow::bail!("the device closed without an answer")
+}
+
+fn missing(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Http(response)) if response.status() == StatusCode::NOT_FOUND
+    )
 }
 
 fn fields(link: &str) -> Option<(EndpointId, impl Fn(&str) -> Option<String>)> {
@@ -195,6 +202,10 @@ pub struct Agent {
     pub email: Option<String>,
     pub plan: Option<String>,
     pub limits: Vec<Limit>,
+    #[serde(default)]
+    pub update: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -403,12 +414,28 @@ impl Remote {
         Ok(())
     }
 
+    pub async fn version(&self) -> anyhow::Result<Option<String>> {
+        match self.ask("version", &[]).await {
+            Ok(version) => Ok(Some(version)),
+            Err(error) if missing(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn harnesses(&self) -> anyhow::Result<Vec<String>> {
         Ok(serde_json::from_str(&self.ask("harnesses", &[]).await?)?)
     }
 
     pub async fn agents(&self) -> anyhow::Result<Vec<Agent>> {
         Ok(serde_json::from_str(&self.ask("agents", &[]).await?)?)
+    }
+
+    pub async fn upgrade(&self, harness: &str) -> anyhow::Result<()> {
+        self.command("upgrade", &[("harness", harness)]).await
+    }
+
+    pub async fn restart(&self, harness: &str) -> anyhow::Result<()> {
+        self.command("restart", &[("harness", harness)]).await
     }
 
     pub async fn create(

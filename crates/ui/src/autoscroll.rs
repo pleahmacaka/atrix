@@ -4,13 +4,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, CursorStyle, DispatchPhase, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, ScrollEvent, ScrollHandle, WeakEntity, anchored, canvas, deferred, point, px,
+    AnyElement, App, CursorStyle, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseUpEvent,
+    Pixels, Point, ScrollEvent, ScrollHandle, WeakEntity, Window, anchored, canvas, deferred,
+    point, px,
 };
 
+use crate::motion;
 use crate::style::Palette;
 
 const DEADZONE: f32 = 12.;
+
+pub type Slot<V> = fn(&mut V) -> &mut Option<Autoscroll>;
 
 pub struct Autoscroll {
     origin: Point<Pixels>,
@@ -29,16 +33,17 @@ impl Autoscroll {
         }
     }
 
-    pub fn step(&mut self, pointer: Point<Pixels>) -> Pixels {
+    pub fn step(&mut self, window: &mut Window) -> Pixels {
         let now = Instant::now();
         let elapsed = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
 
-        let distance = f32::from(pointer.y - self.origin.y);
+        let distance = f32::from(window.mouse_position().y - self.origin.y);
         let excess = (distance.abs() - DEADZONE).max(0.);
         if self.held && excess > 0. {
             self.dragged = true;
         }
+        window.request_animation_frame();
 
         px(distance.signum() * excess.powf(1.5) * 0.6 * elapsed)
     }
@@ -47,84 +52,94 @@ impl Autoscroll {
         self.held = false;
         self.dragged
     }
+}
 
-    pub fn render<V: 'static>(
-        &self,
-        view: WeakEntity<V>,
-        slot: fn(&mut V) -> &mut Option<Autoscroll>,
-        palette: &Palette,
-    ) -> AnyElement {
-        let released = view.clone();
-        let stopped = view.clone();
-        let wheeled = view;
-        let listen = canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                window.set_window_cursor_style(CursorStyle::ResizeUpDown);
+pub fn overlay<V: 'static>(
+    state: Option<&Autoscroll>,
+    view: WeakEntity<V>,
+    slot: Slot<V>,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let marks = motion::presence("autoscroll", state.map(|state| state.origin), window, cx);
 
-                let view = released.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Middle {
-                        return;
-                    }
-                    let _ = view.update(cx, |this, cx| {
-                        let state = slot(this);
-                        if state.as_mut().is_some_and(Autoscroll::release) {
-                            *state = None;
-                        }
-                        cx.notify();
-                    });
-                });
-
-                let view = stopped.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let _ = view.update(cx, |this, cx| {
-                        *slot(this) = None;
-                        cx.notify();
-                    });
-                });
-
-                let view = wheeled.clone();
-                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let _ = view.update(cx, |this, cx| {
-                        *slot(this) = None;
-                        cx.notify();
-                    });
-                });
-            },
-        )
-        .absolute()
-        .size_0();
-
-        let mark = v_flex()
-            .size_7()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.raised)
-            .shadow_md()
-            .text_color(palette.text)
-            .child(Icon::new(IconName::ChevronUp).size_3())
-            .child(Icon::new(IconName::ChevronDown).size_3());
-
-        gpui_kit::div()
-            .child(listen)
-            .child(deferred(
+    state
+        .map(|_| listener(view, slot))
+        .into_iter()
+        .chain(marks.into_iter().map(|mark| {
+            deferred(
                 anchored()
-                    .position(self.origin - point(px(14.), px(14.)))
-                    .child(mark),
-            ))
+                    .position(mark.value - point(px(14.), px(14.)))
+                    .child(dial(palette).opacity(mark.level)),
+            )
             .into_any_element()
-    }
+        }))
+        .collect()
+}
+
+fn listener<V: 'static>(view: WeakEntity<V>, slot: Slot<V>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.set_window_cursor_style(CursorStyle::ResizeUpDown);
+
+            let released = view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Middle {
+                    return;
+                }
+                let _ = released.update(cx, |this, cx| {
+                    let state = slot(this);
+                    if state.as_mut().is_some_and(Autoscroll::release) {
+                        *state = None;
+                    }
+                    cx.notify();
+                });
+            });
+
+            let stopped = view.clone();
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                cx.stop_propagation();
+                let _ = stopped.update(cx, |this, cx| {
+                    *slot(this) = None;
+                    cx.notify();
+                });
+            });
+
+            let wheeled = view.clone();
+            window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = wheeled.update(cx, |this, cx| {
+                    *slot(this) = None;
+                    cx.notify();
+                });
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
+}
+
+fn dial(palette: &Palette) -> Div {
+    v_flex()
+        .size_7()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.raised)
+        .shadow_md()
+        .text_color(palette.text)
+        .child(Icon::new(IconName::ChevronUp).size_3())
+        .child(Icon::new(IconName::ChevronDown).size_3())
 }
 
 pub fn scroll(handle: &ScrollHandle, delta: Pixels) {

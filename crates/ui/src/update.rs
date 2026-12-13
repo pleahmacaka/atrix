@@ -1,7 +1,5 @@
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop {
-    use std::process::Command;
-
     use self_update::backends::github::Update;
 
     fn updater() -> anyhow::Result<Update> {
@@ -25,15 +23,13 @@ mod desktop {
             .map(|release| release.version().to_owned()))
     }
 
-    pub fn install() -> anyhow::Result<()> {
-        updater()?.update()?;
-        Command::new(std::env::current_exe()?).spawn()?;
-        std::process::exit(0);
+    pub fn download() -> anyhow::Result<String> {
+        Ok(updater()?.update()?.version().to_owned())
     }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use desktop::{install, latest};
+pub use desktop::{download, latest};
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn latest() -> anyhow::Result<Option<String>> {
@@ -41,6 +37,6 @@ pub fn latest() -> anyhow::Result<Option<String>> {
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn install() -> anyhow::Result<()> {
+pub fn download() -> anyhow::Result<String> {
     anyhow::bail!("updates come from the app store")
 }

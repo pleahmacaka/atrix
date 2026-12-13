@@ -1,0 +1,277 @@
+use std::rc::Rc;
+
+use atrix_client::{Agent, Remote};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::shimmer::ShimmerText;
+use gpui_kit::component::{Icon, Sizable, h_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, App, ClickEvent, Context, SharedString, WeakEntity, Window, div, px};
+
+use super::Workspace;
+use crate::settings::Settings;
+use crate::style::Palette;
+use crate::{motion, spawn};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Upkeep {
+    Updating,
+    Restarting,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Update,
+    Restart,
+}
+
+#[derive(Clone, PartialEq)]
+enum Offer {
+    Update,
+    Restart,
+    Retry,
+    Busy(Upkeep),
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Row {
+    harness: String,
+    update: Option<String>,
+    upkeep: Option<Upkeep>,
+}
+
+impl Row {
+    fn offer(&self) -> Offer {
+        match (self.upkeep, &self.update) {
+            (Some(Upkeep::Failed), _) => Offer::Retry,
+            (Some(busy), _) => Offer::Busy(busy),
+            (None, Some(_)) => Offer::Update,
+            (None, None) => Offer::Restart,
+        }
+    }
+
+    fn job(&self) -> Job {
+        if self.update.is_some() {
+            Job::Update
+        } else {
+            Job::Restart
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn outdated_rows(&self, cx: &App) -> Vec<Row> {
+        let skipped = &Settings::get(cx).skipped;
+
+        self.agents
+            .iter()
+            .filter_map(|agent: &Agent| {
+                let upkeep = self.upkeep.get(&agent.harness).copied();
+                let update = agent
+                    .update
+                    .clone()
+                    .filter(|update| skipped.get(&agent.harness) != Some(update));
+                (update.is_some() || agent.stale || upkeep.is_some()).then(|| Row {
+                    harness: agent.harness.clone(),
+                    update,
+                    upkeep,
+                })
+            })
+            .collect()
+    }
+
+    fn run(&mut self, job: Job, harnesses: Vec<String>, cx: &mut Context<Self>) {
+        let Some(remote) = self.devices.first().map(|device| device.remote.clone()) else {
+            return;
+        };
+
+        for harness in harnesses {
+            let busy = match job {
+                Job::Update => Upkeep::Updating,
+                Job::Restart => Upkeep::Restarting,
+            };
+            self.upkeep.insert(harness.clone(), busy);
+            let done = spawn(cx, perform(remote.clone(), job, harness.clone()));
+            cx.spawn(async move |this, cx| {
+                let Ok(done) = done.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match done {
+                        Ok(agents) => {
+                            this.agents = Rc::new(agents);
+                            this.upkeep.remove(&harness);
+                        }
+                        Err(error) => {
+                            log::warn!("cannot refresh {harness}: {error:#}");
+                            this.upkeep.insert(harness, Upkeep::Failed);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+}
+
+async fn perform(remote: Remote, job: Job, harness: String) -> anyhow::Result<Vec<Agent>> {
+    match job {
+        Job::Update => remote.upgrade(&harness).await?,
+        Job::Restart => remote.restart(&harness).await?,
+    }
+
+    remote.agents().await
+}
+
+fn icon(id: SharedString, name: IconName, tip: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(name))
+        .tooltip(tip)
+        .cursor_pointer()
+}
+
+pub(super) fn dot(
+    pending: bool,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let dots = motion::presence("outdated-dot", pending.then_some(()), window, cx);
+
+    motion::slot(dots, |()| {
+        div()
+            .absolute()
+            .top(px(4.))
+            .right(px(4.))
+            .size(px(6.))
+            .rounded_full()
+            .bg(palette.unread)
+            .into_any_element()
+    })
+    .into_any_element()
+}
+
+pub(super) fn tools(
+    rows: &[Row],
+    view: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let updatable: Vec<String> = rows
+        .iter()
+        .filter(|row| row.offer() == Offer::Update)
+        .map(|row| row.harness.clone())
+        .collect();
+    let all = motion::presence(
+        "update-all",
+        (updatable.len() > 1).then_some(updatable),
+        window,
+        cx,
+    );
+    let refresh = view.clone();
+    let update = view.clone();
+
+    h_flex()
+        .justify_end()
+        .gap_0p5()
+        .child(motion::slot(all, move |updatable| {
+            let update = update.clone();
+            let updatable = updatable.clone();
+            icon("update-all".into(), IconName::ArrowUp, "Update all")
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        update.update(cx, |this, cx| this.run(Job::Update, updatable.clone(), cx));
+                })
+                .into_any_element()
+        }))
+        .child(
+            icon("agents-refresh".into(), IconName::RefreshCw, "Refresh").on_click(
+                move |_, _, cx| {
+                    let _ = refresh.update(cx, |this, cx| this.load_agents(cx));
+                },
+            ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn side(
+    rows: &[Row],
+    agent: &Agent,
+    view: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let row = rows
+        .iter()
+        .find(|row| row.harness == agent.harness)
+        .cloned();
+    let phases = motion::presence(
+        SharedString::from(format!("upkeep/{}", agent.harness)),
+        row.as_ref().map(Row::offer),
+        window,
+        cx,
+    );
+    if phases.is_empty() {
+        return None;
+    }
+    let palette = Palette::of(cx);
+    let harness = agent.harness.clone();
+    let skipped = view.clone();
+    let view = view.clone();
+    let act = move |job: Job| {
+        let view = view.clone();
+        let harness = harness.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.run(job, vec![harness.clone()], cx));
+        }
+    };
+    let skip = row.as_ref().and_then(|row| row.update.clone());
+    let job = row.as_ref().map_or(Job::Restart, Row::job);
+    let id = |name: &str| SharedString::from(format!("{name}/{}", agent.harness));
+    let harness = agent.harness.clone();
+
+    Some(
+        motion::slot(phases, move |offer| match offer {
+            Offer::Busy(busy) => div()
+                .text_xs()
+                .text_color(palette.muted)
+                .child(ShimmerText::new(match busy {
+                    Upkeep::Restarting => "Restarting",
+                    _ => "Updating",
+                }))
+                .into_any_element(),
+            Offer::Update => {
+                let harness = harness.clone();
+                let version = skip.clone().unwrap_or_default();
+                h_flex()
+                    .gap_0p5()
+                    .child(icon(id("skip"), IconName::CircleX, "Skip").on_click({
+                        let skipped = skipped.clone();
+                        move |_, _, cx| {
+                            Settings::skip(&harness, &version, cx);
+                            let _ = skipped.update(cx, |_, cx| cx.notify());
+                        }
+                    }))
+                    .child(
+                        icon(id("update"), IconName::ArrowUp, "Update").on_click(act(Job::Update)),
+                    )
+                    .into_any_element()
+            }
+            Offer::Restart => icon(id("restart"), IconName::RotateCw, "Restart")
+                .on_click(act(Job::Restart))
+                .into_any_element(),
+            Offer::Retry => h_flex()
+                .gap_1()
+                .items_center()
+                .child(div().text_xs().text_color(palette.danger).child("Failed"))
+                .child(icon(id("retry"), IconName::RotateCw, "Retry").on_click(act(job)))
+                .into_any_element(),
+        })
+        .into_any_element(),
+    )
+}
