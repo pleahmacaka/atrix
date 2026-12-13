@@ -33,6 +33,23 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - run: rustup update stable --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/cache@v6.1.0
+        id: sherpa
+        with:
+          path: sherpa-lib
+          key: sherpa-onnx-bac966d-win-x64-static-mt
+      # sherpa-onnx 2.0.4 cannot run Cohere Transcribe 2; drop this once a release ships bac966d
+      - if: steps.sherpa.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone --filter=blob:none https://github.com/k2-fsa/sherpa-onnx sherpa-src
+          git -C sherpa-src checkout bac966d783e45b7661235bae406a0a38232cb3c4
+          cmake -S sherpa-src -B sherpa-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSHERPA_ONNX_USE_STATIC_CRT=ON -DSHERPA_ONNX_ENABLE_C_API=ON -DSHERPA_ONNX_ENABLE_TTS=OFF -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF -DSHERPA_ONNX_ENABLE_BINARY=OFF -DSHERPA_ONNX_ENABLE_TESTS=OFF -DSHERPA_ONNX_ENABLE_PYTHON=OFF -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_BUILD_C_API_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=sherpa-install
+          cmake --build sherpa-build --config Release --target install --parallel
+          New-Item -ItemType Directory sherpa-lib
+          Copy-Item sherpa-install/lib/*.lib sherpa-lib
+      - shell: pwsh
+        run: Add-Content $env:GITHUB_ENV "SHERPA_ONNX_LIB_DIR=$env:GITHUB_WORKSPACE\sherpa-lib"
       - run: cargo build --release --locked -p atrix
       - if: env.TAGGED == 'true'
         shell: pwsh

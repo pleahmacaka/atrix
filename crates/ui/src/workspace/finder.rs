@@ -1,32 +1,32 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::menu::Dropdown;
 use atrix_client::{SessionEntry, find_all};
-use gpui_kit::Anchor;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText,
-    Subscription, Window, div, hsla,
+    Anchor, AnyElement, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText,
+    Subscription, Window, div, hsla, px, rems,
 };
 
 use super::devices::Listing;
 use super::sessions::live_icon;
+use super::sidebar::nav_item;
 use super::{Page, Workspace, header};
+use crate::menu::Dropdown;
 use crate::style::Palette;
-use crate::{motion, smooth};
+use crate::{agents, menu, motion, smooth};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
 const SHOWN: usize = 200;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Since {
     Any,
     Day,
@@ -43,6 +43,15 @@ impl Since {
             Self::Day => "Past day",
             Self::Week => "Past 7 days",
             Self::Month => "Past 30 days",
+        }
+    }
+
+    const fn icon(self) -> IconName {
+        match self {
+            Self::Any => IconName::Infinity,
+            Self::Day => IconName::Clock,
+            Self::Week => IconName::CalendarDays,
+            Self::Month => IconName::Calendar,
         }
     }
 
@@ -71,8 +80,7 @@ pub(super) struct Finder {
 
 impl Finder {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> (Self, Subscription) {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions and messages"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subscription = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
             if let InputEvent::Change = event {
                 this.query_changed(cx);
@@ -224,7 +232,12 @@ impl Workspace {
         found
     }
 
-    pub(super) fn render_finder(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_finder(
+        &self,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = Palette::of(cx);
         let found = self.found();
         let query = self.finder.query.clone();
@@ -242,13 +255,11 @@ impl Workspace {
             |status| div().child(status.clone()).into_any_element(),
         );
 
-        let filters = h_flex()
-            .gap_2()
-            .child(self.device_filter(window, cx))
-            .child(self.harness_filter(window, cx))
-            .child(self.since_filter(window, cx))
-            .child(div().flex_1())
-            .child(div().text_sm().text_color(palette.muted).child(status));
+        let status = h_flex()
+            .justify_end()
+            .text_sm()
+            .text_color(palette.muted)
+            .child(status);
 
         let items = found
             .into_iter()
@@ -281,17 +292,39 @@ impl Workspace {
 
         v_flex()
             .size_full()
-            .child(header(div().font_semibold().child("Search")))
+            .child(header(
+                h_flex()
+                    .flex_1()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .when(back, |row| {
+                                row.child(
+                                    Button::new("back")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(IconName::ArrowLeft))
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.show(Page::Home, cx)),
+                                        ),
+                                )
+                            })
+                            .child(div().font_semibold().child("Search")),
+                    )
+                    .when(back, |row| row.child(self.facets_menu(cx))),
+            ))
             .child(
                 v_flex()
                     .px_5()
                     .gap_3()
-                    .child(
-                        Input::new(&self.finder.input)
+                    .child(menu::input(&self.finder.input, window, cx, |input| {
+                        input
                             .prefix(Icon::new(IconName::Search).text_color(palette.muted))
-                            .cleanable(true),
-                    )
-                    .child(filters),
+                            .cleanable(true)
+                    }))
+                    .child(status),
             )
             .child(found)
             .into_any_element()
@@ -305,6 +338,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::of(cx);
+        let wide = window.viewport_size().width >= px(super::WIDE);
         let device = found.device;
         let entry = found.entry.clone();
         let key = format!("{device}/{}/{}", entry.harness, entry.id);
@@ -344,7 +378,7 @@ impl Workspace {
                     .text_xs()
                     .text_color(palette.muted)
                     .child(SharedString::from(entry.folder()))
-                    .child(SharedString::from(place))
+                    .when(wide, |meta| meta.child(SharedString::from(place)))
                     .child(SharedString::from(date)),
             );
 
@@ -367,6 +401,7 @@ impl Workspace {
                         .text_sm()
                         .text_color(palette.muted)
                         .line_clamp(2)
+                        .text_ellipsis()
                         .child(marked(snippet, query, &palette))
                         .into_any_element()
                 }))
@@ -383,50 +418,178 @@ impl Workspace {
         .into_any_element()
     }
 
-    fn device_filter(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = self
-            .finder
-            .device
-            .and_then(|index| self.devices.get(index))
-            .map_or_else(
-                || "All devices".to_owned(),
-                |known| known.remote.name.clone(),
-            );
-        let choices: Vec<(Option<usize>, String)> =
-            std::iter::once((None, "All devices".to_owned()))
-                .chain(
-                    self.devices
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| self.visible(*index))
-                        .map(|(index, known)| (Some(index), known.remote.name.clone())),
-                )
-                .collect();
-        let current = self.finder.device;
-        let view = cx.entity().downgrade();
+    fn facet_items(&self) -> Vec<Item> {
+        let mut items = vec![Item::Group("Devices"), Item::Facet(Facet::Device(None))];
+        items.extend(
+            (0..self.devices.len())
+                .filter(|index| self.visible(*index))
+                .map(|index| Item::Facet(Facet::Device(Some(index)))),
+        );
+        items.push(Item::Group("Harnesses"));
+        items.push(Item::Facet(Facet::Harness(None)));
+        items.extend(
+            self.harnesses()
+                .into_iter()
+                .map(|harness| Item::Facet(Facet::Harness(Some(harness)))),
+        );
+        items.push(Item::Group("Time"));
+        items.extend(Since::ALL.map(|since| Item::Facet(Facet::Since(since))));
 
-        filter_button("device-filter", label, current.is_some(), window, cx).dropdown(
-            Anchor::TopLeft,
-            move |menu, _, _| {
-                choices.iter().fold(menu, |menu, (choice, name)| {
-                    let view = view.clone();
-                    let choice = *choice;
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(choice == current)
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.finder.device = choice;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                })
-            },
-        )
+        items
     }
 
-    fn harness_filter(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn facet_label(&self, facet: &Facet) -> String {
+        match facet {
+            Facet::Device(None) => "All devices".to_owned(),
+            Facet::Device(Some(index)) => self
+                .devices
+                .get(*index)
+                .map(|known| known.remote.name.clone())
+                .unwrap_or_default(),
+            Facet::Harness(None) => "All harnesses".to_owned(),
+            Facet::Harness(Some(harness)) => agents::name(harness),
+            Facet::Since(since) => since.label().to_owned(),
+        }
+    }
+
+    fn facet_active(&self, facet: &Facet) -> bool {
+        match facet {
+            Facet::Device(device) => self.finder.device == *device,
+            Facet::Harness(harness) => self.finder.harness == *harness,
+            Facet::Since(since) => self.finder.since == *since,
+        }
+    }
+
+    fn pick_facet(&mut self, facet: Facet, cx: &mut Context<Self>) {
+        match facet {
+            Facet::Device(device) => self.finder.device = device,
+            Facet::Harness(harness) => self.finder.harness = harness,
+            Facet::Since(since) => self.finder.since = since,
+        }
+        cx.notify();
+    }
+
+    fn facets_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let filtered = self.finder.device.is_some()
+            || self.finder.harness.is_some()
+            || self.finder.since != Since::Any;
+        let entries: Vec<(Item, String, bool)> = self
+            .facet_items()
+            .into_iter()
+            .map(|item| match &item {
+                Item::Group(title) => (item.clone(), (*title).to_owned(), false),
+                Item::Facet(facet) => {
+                    let (label, active) = (self.facet_label(facet), self.facet_active(facet));
+                    (item, label, active)
+                }
+            })
+            .collect();
+
+        Button::new("facets")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::ListFilter))
+            .selected(filtered)
+            .cursor_pointer()
+            .dropdown(Anchor::TopRight, move |menu, _, _| {
+                entries
+                    .iter()
+                    .fold(menu, |menu, (item, label, active)| match item {
+                        Item::Group(_) => menu.label(label.clone()),
+                        Item::Facet(facet) => {
+                            let (view, facet) = (view.clone(), facet.clone());
+                            menu.item(PopupMenuItem::new(label.clone()).checked(*active).on_click(
+                                move |_, _, cx| {
+                                    let facet = facet.clone();
+                                    let _ = view.update(cx, |this, cx| this.pick_facet(facet, cx));
+                                },
+                            ))
+                        }
+                    })
+            })
+    }
+
+    pub(super) fn render_facets(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let items = self
+            .facet_items()
+            .into_iter()
+            .map(|item| (item.clone(), item))
+            .collect();
+        let rows: Vec<AnyElement> = motion::presence_list("facets", items, window, cx)
+            .iter()
+            .map(|phase| {
+                let row = match &phase.value {
+                    Item::Group(title) => div()
+                        .px_2()
+                        .pt_3()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(*title)
+                        .into_any_element(),
+                    Item::Facet(facet) => self.render_facet(facet, palette, window, cx),
+                };
+                motion::row(phase, row)
+            })
+            .collect();
+        let list = div()
+            .id("facets")
+            .size_full()
+            .px_2()
+            .pb_3()
+            .overflow_y_scroll()
+            .children(rows);
+
+        smooth::region("facets-scroll", list, window, cx).into_any_element()
+    }
+
+    fn render_facet(
+        &self,
+        facet: &Facet,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let glyph = |icon: IconName| {
+            Icon::new(icon)
+                .size_4()
+                .text_color(palette.muted)
+                .into_any_element()
+        };
+        let (key, icon) = match facet {
+            Facet::Device(None) => ("device".to_owned(), glyph(IconName::MonitorSmartphone)),
+            Facet::Device(Some(index)) => (format!("device/{index}"), glyph(IconName::Monitor)),
+            Facet::Harness(None) => ("harness".to_owned(), glyph(IconName::Bot)),
+            Facet::Harness(Some(harness)) => (
+                format!("harness/{harness}"),
+                agents::avatar(harness, rems(1.), palette).into_any_element(),
+            ),
+            Facet::Since(since) => (format!("since/{}", since.label()), glyph(since.icon())),
+        };
+        let label = self.facet_label(facet);
+        let active = self.facet_active(facet);
+        let facet = facet.clone();
+        let click = cx.listener(move |this, _, _, cx| this.pick_facet(facet.clone(), cx));
+
+        nav_item(
+            format!("facet/{key}"),
+            icon,
+            label,
+            active,
+            window,
+            cx,
+            click,
+        )
+        .into_any_element()
+    }
+
+    fn harnesses(&self) -> Vec<String> {
         let mut harnesses: Vec<String> = Vec::new();
         for device in &self.devices {
             if let Listing::Ready(sessions) = &device.listing {
@@ -439,95 +602,21 @@ impl Workspace {
         }
         harnesses.sort();
 
-        let current = self.finder.harness.clone();
-        let label = current
-            .clone()
-            .unwrap_or_else(|| "All harnesses".to_owned());
-        let view = cx.entity().downgrade();
-        let choices: Vec<Option<String>> = std::iter::once(None)
-            .chain(harnesses.into_iter().map(Some))
-            .collect();
-
-        filter_button("harness-filter", label, current.is_some(), window, cx).dropdown(
-            Anchor::TopLeft,
-            move |menu, _, _| {
-                choices.iter().fold(menu, |menu, choice| {
-                    let view = view.clone();
-                    let picked = choice.clone();
-                    let name = choice.clone().unwrap_or_else(|| "All harnesses".to_owned());
-                    menu.item(
-                        PopupMenuItem::new(name)
-                            .checked(*choice == current)
-                            .on_click(move |_, _, cx| {
-                                let picked = picked.clone();
-                                let _ = view.update(cx, |this, cx| {
-                                    this.finder.harness = picked;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                })
-            },
-        )
-    }
-
-    fn since_filter(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.finder.since;
-        let view = cx.entity().downgrade();
-
-        filter_button(
-            "since-filter",
-            current.label().to_owned(),
-            current != Since::Any,
-            window,
-            cx,
-        )
-        .dropdown(Anchor::TopLeft, move |menu, _, _| {
-            Since::ALL.iter().fold(menu, |menu, &choice| {
-                let view = view.clone();
-                menu.item(
-                    PopupMenuItem::new(choice.label())
-                        .checked(choice == current)
-                        .on_click(move |_, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.finder.since = choice;
-                                cx.notify();
-                            });
-                        }),
-                )
-            })
-        })
+        harnesses
     }
 }
 
-fn filter_button(
-    id: &'static str,
-    label: String,
-    active: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> Button {
-    let label = SharedString::from(label);
-    let labels = motion::presence(
-        SharedString::from(format!("label/{id}")),
-        Some(label.clone()),
-        window,
-        cx,
-    );
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Facet {
+    Device(Option<usize>),
+    Harness(Option<String>),
+    Since(Since),
+}
 
-    Button::new(id)
-        .small()
-        .outline()
-        .selected(active)
-        .accessibility_label(label)
-        .child(motion::slot(labels, |label| {
-            div()
-                .whitespace_nowrap()
-                .child(label.clone())
-                .into_any_element()
-        }))
-        .dropdown_caret(true)
-        .cursor_pointer()
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Item {
+    Group(&'static str),
+    Facet(Facet),
 }
 
 fn marked(text: &str, query: &str, palette: &Palette) -> StyledText {

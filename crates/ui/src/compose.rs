@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
+use crate::voice::mic::Mic;
 use crate::workspace::header;
 use crate::{agents, draft, menu, motion, options, spawn};
 
@@ -50,6 +51,7 @@ pub struct Compose {
     folder: Option<String>,
     input: Entity<InputState>,
     path: Entity<InputState>,
+    mic: Entity<Mic>,
     typing_path: bool,
     chosen: BTreeMap<(String, String), String>,
     busy: bool,
@@ -76,7 +78,9 @@ impl Compose {
             input
         });
         let path = cx.new(|cx| menu::field("Folder path", window, cx));
+        let mic = cx.new(|cx| Mic::new(input.clone(), cx));
         let subscriptions = vec![
+            cx.observe(&mic, |_, _, cx| cx.notify()),
             cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.start(cx),
                 InputEvent::Change => {
@@ -106,6 +110,7 @@ impl Compose {
             folder: None,
             input,
             path,
+            mic,
             typing_path: false,
             chosen: BTreeMap::new(),
             busy: false,
@@ -281,12 +286,13 @@ impl Compose {
         let remote = place.remote.clone();
         let place = self.place;
         let config = options::chosen(&self.options(cx));
+        let mcp = Settings::get(cx).atrix_mcp;
         self.busy = true;
         self.note = None;
         cx.notify();
 
         let created = spawn(cx, async move {
-            remote.create(&harness, &folder, &config).await
+            remote.create(&harness, &folder, &config, mcp).await
         });
         cx.spawn(async move |this, cx| {
             let Ok(created) = created.await else {
@@ -579,7 +585,13 @@ impl Render for Compose {
                                 .into_any_element()
                             })),
                     )
-                    .child(send),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(self.mic.clone())
+                            .child(send),
+                    ),
             );
 
         let typing = motion::presence("compose-folder", Some(self.typing_path), window, cx);
@@ -587,7 +599,7 @@ impl Render for Compose {
             if *typing {
                 div()
                     .w(rems(18.))
-                    .child(Input::new(&self.path).xsmall())
+                    .child(menu::input(&self.path, window, cx, |input| input.xsmall()))
                     .into_any_element()
             } else {
                 self.folder_picker(window, cx).into_any_element()
@@ -605,10 +617,13 @@ impl Render for Compose {
             )
             .child(folder);
 
-        let message = self.note.clone().map(|note| (true, note)).or_else(|| {
-            matches!(self.harnesses, Harnesses::Failed)
-                .then(|| (false, SharedString::from(UNREACHABLE)))
-        });
+        let message = (self.note.clone())
+            .or_else(|| self.mic.read(cx).error())
+            .map(|note| (true, note))
+            .or_else(|| {
+                matches!(self.harnesses, Harnesses::Failed)
+                    .then(|| (false, SharedString::from(UNREACHABLE)))
+            });
         let notes = motion::slot(
             motion::presence("compose-note", message, window, cx),
             |(danger, text)| {

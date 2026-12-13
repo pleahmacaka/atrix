@@ -13,10 +13,13 @@ use gpui_kit::{Bounds, px, size};
 
 #[cfg(windows)]
 mod instance;
+mod mcp;
 #[cfg(windows)]
 mod tray;
 
 const HOST_FLAG: &str = "--host";
+
+const MCP_FLAG: &str = "--mcp";
 
 const QUIT: &str = "quit";
 
@@ -38,12 +41,14 @@ fn main() -> anyhow::Result<()> {
     let me = whoami();
     let token = token(&dir)?;
 
-    if std::env::args().nth(1).as_deref() == Some(HOST_FLAG) {
-        return runtime.block_on(serve(dir, token, me));
+    match std::env::args().nth(1).as_deref() {
+        Some(HOST_FLAG) => return runtime.block_on(serve(dir, token, me)),
+        Some(MCP_FLAG) => return runtime.block_on(mcp::serve(port(), token, dir)),
+        _ => {}
     }
 
     #[cfg(windows)]
-    if !instance::claim() {
+    if !probe() && !instance::claim() {
         instance::raise();
         return Ok(());
     }
@@ -57,7 +62,7 @@ fn main() -> anyhow::Result<()> {
     let local = runtime.block_on(connect(&dir, &token))?;
     let stopping = Arc::new(AtomicBool::new(false));
     let watcher = runtime.spawn(keep_host(dir.clone(), token.clone(), stopping.clone()));
-    atrix_client::route_through(PORT, token);
+    atrix_client::route_through(port(), token);
     let pairing = Some(local.link());
     let handle = runtime.handle().clone();
     let host = local.clone();
@@ -100,9 +105,13 @@ fn main() -> anyhow::Result<()> {
             );
 
             let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
-            if let Err(error) = atrix_ui::open(cx, Some(local), Some(bounds)) {
+            if let Err(error) = atrix_ui::open(cx, Some(local), Some(bounds), !probe()) {
                 eprintln!("cannot open the window: {error:#}");
                 cx.quit();
+            }
+            #[cfg(windows)]
+            if probe() {
+                instance::park();
             }
         });
 
@@ -111,13 +120,15 @@ fn main() -> anyhow::Result<()> {
 
 async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()> {
     #[cfg(windows)]
-    let tray = tray::spawn(
-        tokio::runtime::Handle::current(),
-        token.clone(),
-        dir.clone(),
-    );
+    let tray = (!probe()).then(|| {
+        tray::spawn(
+            tokio::runtime::Handle::current(),
+            token.clone(),
+            dir.clone(),
+        )
+    });
     let host = atrix_host::start(atrix_host::Config {
-        port: PORT,
+        port: port(),
         token,
         owner,
         name: gethostname::gethostname().to_string_lossy().into_owned(),
@@ -127,13 +138,15 @@ async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()>
     .await?;
     host.stopped().await;
     #[cfg(windows)]
-    tray.close();
+    if let Some(tray) = tray {
+        tray.close();
+    }
 
     Ok(())
 }
 
 async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
-    if let Ok((host, version)) = atrix_client::local(PORT, token).await {
+    if let Ok((host, version)) = atrix_client::local(port(), token).await {
         let busy = host
             .sessions()
             .await
@@ -143,17 +156,17 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
         }
 
         host.quit().await?;
-        wait(|| async { atrix_client::local(PORT, token).await.is_err() }).await?;
+        wait(|| async { atrix_client::local(port(), token).await.is_err() }).await?;
     }
 
     launch(dir)?;
-    wait(|| async { atrix_client::local(PORT, token).await.is_ok() }).await?;
+    wait(|| async { atrix_client::local(port(), token).await.is_ok() }).await?;
 
-    Ok(atrix_client::local(PORT, token).await?.0)
+    Ok(atrix_client::local(port(), token).await?.0)
 }
 
 async fn keep_host(dir: PathBuf, token: String, stopping: Arc<AtomicBool>) {
-    let up = || async { atrix_client::local(PORT, &token).await.is_ok() };
+    let up = || async { atrix_client::local(port(), &token).await.is_ok() };
     loop {
         tokio::time::sleep(HOST_WATCH).await;
         if stopping.load(Ordering::Relaxed) || up().await || stopping.load(Ordering::Relaxed) {
@@ -225,7 +238,21 @@ fn launch(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn port() -> u16 {
+    std::env::var("ATRIX_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(PORT)
+}
+
+fn probe() -> bool {
+    std::env::var_os("ATRIX_PROBE").is_some()
+}
+
 fn home() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("ATRIX_HOME") {
+        return Ok(PathBuf::from(dir));
+    }
     Ok(dirs::home_dir()
         .context("no home directory")?
         .join(".atrix"))

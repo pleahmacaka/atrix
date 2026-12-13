@@ -131,12 +131,18 @@ impl RenderOnce for Pop {
             let state = state.read(cx);
             (state.open, state.trigger.clone(), state.focus.clone())
         };
+        let live = shown.map(|stored| measured.get().map_or(stored, |bounds| (self.place)(bounds)));
         let phases = motion::presence_by(
             SharedString::from(format!("{id}/shown")),
-            shown.map(|place| ((), place)),
+            live.map(|place| ((), place)),
             window,
             cx,
         );
+        let showing = shown.is_some();
+        let margin = cx
+            .try_global::<crate::SafeArea>()
+            .map_or_else(|| window.insets().safe_area, |area| (area.0)())
+            .map(|inset| *inset + px(MARGIN));
         let close: Close = {
             let state = state.clone();
             Rc::new(move |window, cx| self::close(&state, window, cx))
@@ -146,7 +152,11 @@ impl RenderOnce for Pop {
             .trigger
             .child(
                 canvas(
-                    move |bounds, _, _| measured.set(Some(bounds)),
+                    move |bounds, window, _| {
+                        if measured.replace(Some(bounds)) != Some(bounds) && showing {
+                            window.request_animation_frame();
+                        }
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -206,7 +216,7 @@ impl RenderOnce for Pop {
                     anchored()
                         .anchor(anchor)
                         .position(position)
-                        .snap_to_window_with_margin(px(MARGIN))
+                        .snap_to_window_with_margin(margin)
                         .child(motion::show(phase, surface)),
                 )
                 .with_priority(1)

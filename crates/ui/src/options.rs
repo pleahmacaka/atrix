@@ -189,6 +189,6 @@ pub fn render(
                     pick(option.clone(), value, default, window, cx)
                 }),
             )
-            .hint(HINT)
+            .hint((!crate::workspace::MOBILE).then_some(HINT))
         }))
 }

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use acp_room::event::{Down, Event, Participant};
 use acp_room::link::{self, RoomSender};
 use anyhow::Context;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use iroh::EndpointId;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -61,10 +61,17 @@ pub async fn local(port: u16, token: &str) -> anyhow::Result<(Remote, String)> {
 }
 
 async fn fetch(url: String) -> anyhow::Result<String> {
+    post(url, None).await
+}
+
+async fn post(url: String, body: Option<String>) -> anyhow::Result<String> {
     let connect = tokio_tungstenite::connect_async(url);
     let (mut socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
         .await
         .context("the device did not answer in time")??;
+    if let Some(body) = body {
+        socket.send(Message::text(body)).await?;
+    }
 
     while let Some(message) = socket.next().await {
         if let Message::Text(text) = message? {
@@ -214,6 +221,29 @@ pub struct Limit {
     pub used: f32,
     pub resets_at: Option<i64>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigFormat {
+    Json,
+    Jsonc,
+    Toml,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigFile {
+    pub path: String,
+    pub format: ConfigFormat,
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSave {
+    pub base: Option<String>,
+    pub content: String,
+}
+
+pub const FAILED: &str = "error: ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEntry {
@@ -370,6 +400,12 @@ impl Remote {
         Ok(serde_json::from_str(&self.ask("sessions", &[]).await?)?)
     }
 
+    pub async fn room(&self, room: &str) -> anyhow::Result<Option<(String, String)>> {
+        Ok(serde_json::from_str(
+            &self.ask("room", &[("room", room)]).await?,
+        )?)
+    }
+
     pub async fn devices(&self) -> anyhow::Result<Vec<Member>> {
         Ok(serde_json::from_str(&self.ask("devices", &[]).await?)?)
     }
@@ -438,19 +474,54 @@ impl Remote {
         self.command("restart", &[("harness", harness)]).await
     }
 
+    pub async fn configs(&self, harness: &str) -> anyhow::Result<Vec<ConfigFile>> {
+        let answer = self.ask("config", &[("harness", harness)]).await?;
+
+        Ok(serde_json::from_str(self.answered(&answer)?)?)
+    }
+
+    pub async fn save_config(
+        &self,
+        harness: &str,
+        path: &str,
+        base: Option<&str>,
+        content: &str,
+    ) -> anyhow::Result<()> {
+        let url = self
+            .url("config_save", &[("harness", harness), ("path", path)])
+            .await?;
+        let body = serde_json::to_string(&ConfigSave {
+            base: base.map(str::to_owned),
+            content: content.to_owned(),
+        })?;
+        let answer = post(url, Some(body)).await?;
+        self.answered(&answer)?;
+
+        Ok(())
+    }
+
+    fn answered<'a>(&self, answer: &'a str) -> anyhow::Result<&'a str> {
+        anyhow::ensure!(answer != DENIED, "{} refused the request", self.name);
+        if let Some(error) = answer.strip_prefix(FAILED) {
+            anyhow::bail!("{error}");
+        }
+
+        Ok(answer)
+    }
+
     pub async fn create(
         &self,
         harness: &str,
         cwd: &str,
         config: &[(String, String)],
+        mcp: bool,
     ) -> anyhow::Result<SessionEntry> {
         let config = serde_json::to_string(config)?;
-        let answer = self
-            .ask(
-                "new",
-                &[("harness", harness), ("cwd", cwd), ("config", &config)],
-            )
-            .await?;
+        let mut params = vec![("harness", harness), ("cwd", cwd), ("config", &config)];
+        if mcp {
+            params.push(("mcp", "1"));
+        }
+        let answer = self.ask("new", &params).await?;
 
         Ok(serde_json::from_str(&answer)?)
     }
@@ -467,32 +538,50 @@ impl Remote {
         Ok(())
     }
 
+    pub async fn cancel(&self, entry: &SessionEntry) -> anyhow::Result<()> {
+        self.command("cancel", &[("harness", &entry.harness), ("id", &entry.id)])
+            .await
+    }
+
     pub async fn retitle(&self, entry: &SessionEntry, title: &str) -> anyhow::Result<()> {
-        self.ask(
-            "retitle",
-            &[
-                ("harness", &entry.harness),
-                ("id", &entry.id),
-                ("title", title),
-            ],
-        )
-        .await?;
+        let answer = self
+            .ask(
+                "retitle",
+                &[
+                    ("harness", &entry.harness),
+                    ("id", &entry.id),
+                    ("title", title),
+                ],
+            )
+            .await?;
+        self.answered(&answer)?;
 
         Ok(())
+    }
+
+    pub async fn watch(
+        &self,
+        entry: &SessionEntry,
+        mcp: Option<bool>,
+    ) -> anyhow::Result<(RoomSender, UnboundedReceiver<Down>)> {
+        let mut params = vec![("harness", entry.harness.as_str()), ("id", &entry.id)];
+        if let Some(mcp) = mcp {
+            params.push(("mcp", if mcp { "1" } else { "0" }));
+        }
+        let url = self.url("session", &params).await?;
+
+        link::open(&url, Some(0))
+            .await
+            .context("cannot reach the session")
     }
 
     pub async fn open(
         &self,
         entry: &SessionEntry,
         me: &str,
+        mcp: Option<bool>,
     ) -> anyhow::Result<(RoomSender, UnboundedReceiver<Down>)> {
-        let url = self
-            .url("session", &[("harness", &entry.harness), ("id", &entry.id)])
-            .await?;
-        let (room, down) = link::open(&url, Some(0))
-            .await
-            .context("cannot reach the session")?;
-
+        let (room, down) = self.watch(entry, mcp).await?;
         room.send(Event::Join {
             who: Participant::Human(me.to_owned()),
         });

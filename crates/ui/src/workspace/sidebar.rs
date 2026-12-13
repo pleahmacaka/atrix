@@ -5,7 +5,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, Hsla, SharedString, SpringAnimationElement, Stateful, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, SpringAnimationElement,
+    Stateful, Window, div, px,
 };
 
 use super::{MOBILE, Page, Section, Workspace};
@@ -27,6 +28,20 @@ impl Workspace {
         if full {
             let pinned = self.render_pinned(surface, window, cx);
             let list = self.render_list(true, surface, window, cx);
+            let knowledge = motion::presence(
+                "knowledge-open",
+                crate::Settings::get(cx).knowledge.then_some(()),
+                window,
+                cx,
+            );
+            let knowledge = motion::slot(knowledge, |_| {
+                Button::new("knowledge")
+                    .ghost()
+                    .icon(Icon::new(IconName::Library))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_knowledge(cx)))
+                    .into_any_element()
+            });
 
             return v_flex()
                 .size_full()
@@ -43,6 +58,10 @@ impl Workspace {
                         .child(
                             h_flex()
                                 .gap_1()
+                                .when(MOBILE, |row| {
+                                    row.child(self.render_inbox_button(window, cx))
+                                })
+                                .child(knowledge)
                                 .child(self.filter_menu("filter", false, cx))
                                 .child(
                                     Button::new("refresh")
@@ -112,17 +131,22 @@ impl Workspace {
                 .text_color(palette.muted)
                 .child(keys)
         };
-        let settings = match self.page {
-            Page::Settings(section) => Some(section),
-            _ => None,
+        let mode = match self.page {
+            Page::Settings(section) => Mode::Settings(section),
+            Page::Search => Mode::Search,
+            _ if self.chatting(cx) => Mode::Chat,
+            _ => Mode::Sessions,
         };
         let modes = motion::presence_by(
             "sidebar-mode",
-            Some((settings.is_some(), settings)),
+            Some((std::mem::discriminant(&mode), mode)),
             window,
             cx,
         );
-        let mut sessions = modes.iter().any(|phase| phase.value.is_none()).then(|| {
+        let listed = modes
+            .iter()
+            .any(|phase| matches!(phase.value, Mode::Sessions));
+        let mut sessions = listed.then(|| {
             let pinned = self.render_pinned(surface, window, cx);
             v_flex()
                 .size_full()
@@ -131,11 +155,13 @@ impl Workspace {
                 .child(self.render_list(false, surface, window, cx))
                 .into_any_element()
         });
-        let middle = motion::stage(modes, |section| match section {
-            Some(section) => self
+        let middle = motion::stage(modes, |mode| match mode {
+            Mode::Settings(section) => self
                 .render_settings_nav(*section, &palette, window, cx)
                 .into_any_element(),
-            None => sessions.take().unwrap_or_else(|| div().into_any_element()),
+            Mode::Search => self.render_facets(&palette, window, cx).into_any_element(),
+            Mode::Chat => self.render_channels(window, cx).into_any_element(),
+            Mode::Sessions => sessions.take().unwrap_or_else(|| div().into_any_element()),
         });
         let new = self
             .nav(
@@ -158,11 +184,59 @@ impl Workspace {
             )
             .child(shortcut("Ctrl Shift F"));
 
+        let switch = motion::presence(
+            "mode-switch",
+            self.chat_enabled(cx).then_some(()),
+            window,
+            cx,
+        );
+        let switch = motion::band(switch, |_| {
+            self.render_mode_switch(window, cx).into_any_element()
+        });
+        let navs = motion::presence(
+            "sessions-nav",
+            (!matches!(mode, Mode::Chat)).then_some(()),
+            window,
+            cx,
+        );
+        let knowledge = motion::presence(
+            "knowledge-nav",
+            crate::Settings::get(cx).knowledge.then_some(()),
+            window,
+            cx,
+        );
+        let knowledge = motion::band(knowledge, |_| {
+            self.nav(
+                IconName::Library,
+                "Knowledge",
+                matches!(self.page, Page::Knowledge(_)),
+                window,
+                cx,
+                |this, _, cx| this.open_knowledge(cx),
+            )
+            .into_any_element()
+        });
+        let mut navs_content = Some(
+            v_flex()
+                .px_2()
+                .child(new)
+                .child(search)
+                .child(knowledge)
+                .children(MOBILE.then(|| self.inbox_nav(window, cx)))
+                .into_any_element(),
+        );
+        let navs = motion::band(navs, |_| {
+            navs_content
+                .take()
+                .unwrap_or_else(|| div().into_any_element())
+        });
+
         v_flex()
             .h_full()
             .w(px(self.sidebar_width))
             .flex_none()
-            .child(v_flex().px_2().child(new).child(search))
+            .child(switch)
+            .child(navs)
             .child(div().flex_1().min_h_0().child(middle))
             .child(self.render_footer(window, cx))
             .into_any_element()
@@ -177,28 +251,17 @@ impl Workspace {
         cx: &mut Context<Self>,
         click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> SpringAnimationElement<Stateful<Div>> {
-        let palette = Palette::of(cx);
-        let row = h_flex()
-            .id(label)
-            .gap_2p5()
-            .px_2()
-            .h_8()
-            .relative()
-            .rounded_lg()
-            .text_sm()
-            .text_color(palette.text)
-            .child(motion::highlight("selection", active, palette.selected))
-            .child(Icon::new(icon).size_4().text_color(palette.muted))
-            .child(div().flex_1().child(label))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)));
+        let muted = Palette::of(cx).muted;
+        let click = cx.listener(move |this, _, window, cx| click(this, window, cx));
 
-        motion::hovered(
-            SharedString::from(format!("nav/{label}")),
-            row,
+        nav_item(
+            label,
+            Icon::new(icon).size_4().text_color(muted),
+            label,
+            active,
             window,
             cx,
-            move |row, t| row.bg(palette.hover.opacity(t)),
+            click,
         )
     }
 
@@ -276,6 +339,29 @@ impl Workspace {
             ))
     }
 
+    fn open_knowledge(&mut self, cx: &mut Context<Self>) {
+        let knowledge = match self.knowledge.clone() {
+            Some(knowledge) => knowledge,
+            None => {
+                let knowledge = cx.new(crate::knowledge::Knowledge::new);
+                self._subscriptions.push(
+                    cx.subscribe(&knowledge, |this, _, _: &crate::knowledge::Leave, cx| {
+                        this.show(Page::Home, cx)
+                    }),
+                );
+                self.knowledge = Some(knowledge.clone());
+                knowledge
+            }
+        };
+        let device = self
+            .devices
+            .first()
+            .map(|device| device.remote.name.clone())
+            .unwrap_or_default();
+        knowledge.update(cx, |knowledge, _| knowledge.set_device(device));
+        self.show(Page::Knowledge(knowledge), cx);
+    }
+
     pub(super) fn hover_toggle(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.sidebar {
             return;
@@ -297,4 +383,47 @@ impl Workspace {
         })
         .detach();
     }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Sessions,
+    Chat,
+    Settings(Section),
+    Search,
+}
+
+pub(super) fn nav_item(
+    key: impl Into<SharedString>,
+    icon: impl IntoElement,
+    label: impl Into<SharedString>,
+    active: bool,
+    window: &mut Window,
+    cx: &mut App,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> SpringAnimationElement<Stateful<Div>> {
+    let palette = Palette::of(cx);
+    let key = key.into();
+    let row = h_flex()
+        .id(key.clone())
+        .gap_2p5()
+        .px_2()
+        .h_8()
+        .relative()
+        .rounded_lg()
+        .text_sm()
+        .text_color(palette.text)
+        .child(motion::highlight("selection", active, palette.selected))
+        .child(icon)
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .cursor_pointer()
+        .on_click(click);
+
+    motion::hovered(
+        SharedString::from(format!("nav/{key}")),
+        row,
+        window,
+        cx,
+        move |row, t| row.bg(palette.hover.opacity(t)),
+    )
 }

@@ -1,0 +1,223 @@
+use std::ops::Range;
+
+use markdown::mdast::Node;
+
+const PARAGRAPH: &str = "\n\n";
+
+pub(super) const ITEM: &str = "\n";
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Block {
+    pub id: u64,
+    pub text: String,
+    pub gap: String,
+}
+
+#[derive(Default)]
+pub(super) struct Body {
+    lead: String,
+    tail: String,
+    pub blocks: Vec<Block>,
+    next: u64,
+}
+
+impl Body {
+    pub fn parse(text: &str) -> Self {
+        let mut body = Self::default();
+        body.adopt(text);
+
+        body
+    }
+
+    pub fn adopt(&mut self, text: &str) {
+        let (lead, parts, tail) = split(text);
+        let mut old = std::mem::take(&mut self.blocks);
+        let mut blocks = Vec::with_capacity(parts.len());
+
+        for (text, gap) in parts {
+            let id = match old.iter().position(|block| block.text == text) {
+                Some(at) => old.remove(at).id,
+                None => self.fresh(),
+            };
+            blocks.push(Block { id, text, gap });
+        }
+
+        self.lead = lead;
+        self.tail = tail;
+        self.blocks = blocks;
+        self.ensure();
+    }
+
+    pub fn ensure(&mut self) {
+        if self.blocks.is_empty() {
+            let id = self.fresh();
+            self.blocks.push(Block {
+                id,
+                text: String::new(),
+                gap: String::new(),
+            });
+        }
+    }
+
+    pub fn fresh(&mut self) -> u64 {
+        self.next += 1;
+
+        self.next
+    }
+
+    pub fn index(&self, id: u64) -> Option<usize> {
+        self.blocks.iter().position(|block| block.id == id)
+    }
+
+    pub fn text(&self) -> String {
+        let kept: Vec<&Block> = self
+            .blocks
+            .iter()
+            .filter(|block| !block.text.trim().is_empty())
+            .collect();
+        let mut out = self.lead.clone();
+
+        for (index, block) in kept.iter().enumerate() {
+            out.push_str(&block.text);
+            if index + 1 < kept.len() {
+                out.push_str(if block.gap.is_empty() {
+                    PARAGRAPH
+                } else {
+                    &block.gap
+                });
+            }
+        }
+        out.push_str(&self.tail);
+
+        out
+    }
+
+    pub fn insert_after(&mut self, index: usize, text: String, gap: &str) -> u64 {
+        let id = self.fresh();
+        let moved = std::mem::replace(&mut self.blocks[index].gap, gap.to_owned());
+        self.blocks.insert(
+            index + 1,
+            Block {
+                id,
+                text,
+                gap: moved,
+            },
+        );
+
+        id
+    }
+
+    pub fn merge_up(&mut self, index: usize) -> Option<(u64, usize)> {
+        if index == 0 || index >= self.blocks.len() {
+            return None;
+        }
+        let removed = self.blocks.remove(index);
+        let previous = &mut self.blocks[index - 1];
+        let at = previous.text.len();
+        previous.text.push_str(&removed.text);
+        previous.gap = removed.gap;
+
+        Some((previous.id, at))
+    }
+}
+
+fn split(text: &str) -> (String, Vec<(String, String)>, String) {
+    let spans = spans(text);
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        return (text.to_owned(), Vec::new(), String::new());
+    };
+    let lead = text[..first.start].to_owned();
+    let tail = text[last.end..].to_owned();
+    let parts = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| {
+            let gap = spans
+                .get(index + 1)
+                .map_or("", |next| &text[span.end..next.start]);
+            (text[span.clone()].to_owned(), gap.to_owned())
+        })
+        .collect();
+
+    (lead, parts, tail)
+}
+
+fn spans(text: &str) -> Vec<Range<usize>> {
+    let whole = || {
+        if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(0..text.len()).collect()
+        }
+    };
+    let Ok(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
+        return whole();
+    };
+    let span = |node: &Node| {
+        let at = node.position()?;
+        let end = text.get(at.start.offset..at.end.offset)?.trim_end().len();
+
+        Some(at.start.offset..at.start.offset + end)
+    };
+    let mut spans = Vec::new();
+
+    for node in root.children().map(Vec::as_slice).unwrap_or_default() {
+        match node {
+            Node::List(list) => spans.extend(list.children.iter().filter_map(span)),
+            node => spans.extend(span(node)),
+        }
+    }
+
+    let sound = spans.iter().all(|span| {
+        span.start <= span.end
+            && span.end <= text.len()
+            && text.is_char_boundary(span.start)
+            && text.is_char_boundary(span.end)
+    }) && spans.windows(2).all(|pair| pair[0].end <= pair[1].start);
+
+    if sound { spans } else { whole() }
+}
+
+pub(super) fn heading(text: &str) -> Option<usize> {
+    let level = text.chars().take_while(|c| *c == '#').count();
+    let spaced = text[level..].is_empty() || text[level..].starts_with(' ');
+
+    ((1..=6).contains(&level) && spaced).then_some(level)
+}
+
+pub(super) fn fence(text: &str) -> bool {
+    let text = text.trim_start();
+
+    text.starts_with("```") || text.starts_with("~~~")
+}
+
+pub(super) fn marker(text: &str) -> Option<(usize, String)> {
+    let indent = text.len() - text.trim_start_matches(' ').len();
+    let (pad, rest) = text.split_at(indent);
+
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(after) = rest.strip_prefix(bullet) {
+            let task = ["[ ] ", "[x] ", "[X] "]
+                .iter()
+                .any(|task| after.starts_with(task));
+            return Some(if task {
+                (indent + bullet.len() + 4, format!("{pad}{bullet}[ ] "))
+            } else {
+                (indent + bullet.len(), format!("{pad}{bullet}"))
+            });
+        }
+    }
+
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let delimiter = rest[digits..].chars().next()?;
+    let spaced = rest[digits + delimiter.len_utf8()..].starts_with(' ');
+    if !(1..10).contains(&digits) || !matches!(delimiter, '.' | ')') || !spaced {
+        return None;
+    }
+    let number: u64 = rest[..digits].parse().ok()?;
+
+    Some((
+        indent + digits + 2,
+        format!("{pad}{}{delimiter} ", number + 1),
+    ))
+}

@@ -23,6 +23,7 @@ logos!(
     "claude-code",
     "cline",
     "codex",
+    "cohere",
     "copilot",
     "cortex",
     "crow-cli",

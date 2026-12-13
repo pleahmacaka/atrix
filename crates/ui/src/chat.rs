@@ -44,6 +44,7 @@ use crate::autoscroll::{self, Autoscroll};
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::transcript::Transcript;
+use crate::voice::mic::Mic;
 use crate::workspace::header;
 use crate::{Profile, compose, spawn};
 use crate::{menu, motion, options, smooth};
@@ -61,6 +62,7 @@ const TICK: Duration = Duration::from_secs(1);
 type Frames = mpsc::UnboundedReceiver<Down>;
 
 pub enum ChatEvent {
+    Failed,
     Back,
     Closed,
     Renamed,
@@ -68,6 +70,7 @@ pub enum ChatEvent {
 
 pub struct Chat {
     remote: Remote,
+    mcp: bool,
     entry: SessionEntry,
     room: Option<RoomSender>,
     failed: Option<SharedString>,
@@ -103,9 +106,11 @@ pub struct Chat {
     title_failed: Option<SharedString>,
     find: Option<Find>,
     anchor: FocusHandle,
+    mic: Entity<Mic>,
     kept: Task<()>,
     _subscription: Subscription,
     _intercept: Subscription,
+    _mic: Subscription,
 }
 
 impl EventEmitter<ChatEvent> for Chat {}
@@ -114,6 +119,7 @@ impl Chat {
     pub fn new(
         remote: Remote,
         entry: SessionEntry,
+        mcp: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -129,13 +135,16 @@ impl Chat {
                 }
                 _ => cx.notify(),
             });
+        let mic = cx.new(|cx| Mic::new(input.clone(), cx));
+        let heard_mic = cx.observe(&mic, |_, _, cx| cx.notify());
         let chat = cx.entity().downgrade();
         let intercept = cx.intercept_keystrokes(move |event, window, cx| {
             let _ = chat.update(cx, |this, cx| this.intercept(event, window, cx));
         });
 
         let me = cx.global::<Profile>().me.clone();
-        let opened = spawn(cx, open(remote.clone(), entry.clone(), me));
+        let attach = mcp || Settings::get(cx).atrix_mcp;
+        let opened = spawn(cx, open(remote.clone(), entry.clone(), me, attach));
 
         cx.spawn(async move |this, cx| {
             let frames = match opened.await {
@@ -156,6 +165,7 @@ impl Chat {
                         this.failed = Some(
                             "Cannot open this session. Make sure its harness is installed.".into(),
                         );
+                        cx.emit(ChatEvent::Failed);
                         cx.notify();
                     });
                     return;
@@ -170,6 +180,7 @@ impl Chat {
 
         let mut chat = Self {
             remote,
+            mcp,
             entry,
             room: None,
             failed: None,
@@ -209,9 +220,11 @@ impl Chat {
             title_failed: None,
             find: None,
             anchor: cx.focus_handle(),
+            mic,
             kept: Task::ready(()),
             _subscription: subscription,
             _intercept: intercept,
+            _mic: heard_mic,
         };
         chat.restore(window, cx);
 
@@ -362,9 +375,10 @@ impl Chat {
         let remote = self.remote.clone();
         let entry = self.entry.clone();
         let me = self.me(cx);
+        let mcp = self.mcp || Settings::get(cx).atrix_mcp;
         let opened = spawn(cx, async move {
             remote.close(&entry).await?;
-            open(remote, entry, me).await
+            open(remote, entry, me, mcp).await
         });
 
         cx.spawn(async move |this, cx| {
@@ -613,6 +627,8 @@ impl Chat {
 
         let status = if let Some(failed) = &self.failed {
             Some((true, failed.clone()))
+        } else if let Some(error) = self.mic.read(cx).error() {
+            Some((true, error))
         } else if !ready {
             Some((false, SharedString::from("Opening session")))
         } else {
@@ -708,7 +724,13 @@ impl Chat {
                             .child(pickers)
                             .child(status),
                     )
-                    .child(action),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(self.mic.clone())
+                            .child(action),
+                    ),
             )
             .into_any_element()
     }
@@ -757,7 +779,16 @@ impl Render for Chat {
             }))
             .child(div().absolute().size_0().track_focus(&self.anchor))
             .children(autoscroll)
-            .child(header(title.flex_1()).h_10())
+            .child(header(title.flex_1()).h_10().when(self.back, |row| {
+                row.child(
+                    Button::new("find-open")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Search))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+                )
+            }))
             .child(
                 div()
                     .id("transcript")
@@ -812,8 +843,9 @@ async fn open(
     remote: Remote,
     entry: SessionEntry,
     me: String,
+    mcp: bool,
 ) -> anyhow::Result<(RoomSender, Frames)> {
-    let (room, mut down) = remote.open(&entry, &me).await?;
+    let (room, mut down) = remote.open(&entry, &me, Some(mcp)).await?;
     let (tx, rx) = mpsc::unbounded();
     tokio::spawn(async move {
         while let Some(frame) = down.recv().await {

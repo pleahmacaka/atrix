@@ -144,10 +144,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
         let remote = self.devices.get(device)?.remote.clone();
-        let chat = cx.new(|cx| Chat::new(remote, entry, window, cx));
+        let chat = cx.new(|cx| Chat::new(remote, entry, false, window, cx));
         let subscription =
             cx.subscribe_in(&chat, window, |this, chat, event, window, cx| match event {
                 ChatEvent::Renamed => this.refresh(cx),
+                ChatEvent::Failed => {}
                 ChatEvent::Back => this.remove_pane(chat.entity_id(), window, cx),
                 ChatEvent::Closed => {
                     this.remove_pane(chat.entity_id(), window, cx);
@@ -585,7 +586,7 @@ impl Workspace {
         )
     }
 
-    fn pane_chat(&self, id: EntityId) -> Option<Entity<Chat>> {
+    pub(super) fn pane_chat(&self, id: EntityId) -> Option<Entity<Chat>> {
         self.find_pane(id)
             .map(|(column, row)| self.panes[column][row].chat.clone())
     }

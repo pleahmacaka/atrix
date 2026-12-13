@@ -3,8 +3,10 @@ mod assets;
 mod autoscroll;
 mod chat;
 mod compose;
+mod config_tree;
 mod draft;
 mod invite;
+mod knowledge;
 mod menu;
 mod motion;
 mod onboarding;
@@ -104,6 +106,7 @@ const NEW_KEYS: &str = "cmd-n";
 const NEW_KEYS: &str = "ctrl-n";
 
 pub use assets::Assets;
+pub use knowledge::store as notes;
 pub use settings::Settings;
 pub use workspace::Workspace;
 
@@ -176,9 +179,40 @@ pub fn open(
     cx: &mut App,
     remote: Option<Remote>,
     bounds: Option<Bounds<Pixels>>,
+    focus: bool,
 ) -> anyhow::Result<()> {
+    if workspace::MOBILE || remote.is_none() || Settings::get(cx).onboarded {
+        return open_main(cx, remote, bounds, focus);
+    }
+
+    let main = remote.clone();
+    onboarding::open(
+        cx,
+        remote,
+        focus,
+        Some(Box::new(move |cx| open_main(cx, main, bounds, focus))),
+    )
+}
+
+fn open_main(
+    cx: &mut App,
+    remote: Option<Remote>,
+    bounds: Option<Bounds<Pixels>>,
+    focus: bool,
+) -> anyhow::Result<()> {
+    cx.open_window(window_options(cx, bounds, focus), |window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(remote, window, cx));
+        let frame = cx.new(|_| Frame(workspace));
+        cx.new(|cx| Root::new(frame, window, cx))
+    })?;
+
+    Ok(())
+}
+
+fn window_options(cx: &App, bounds: Option<Bounds<Pixels>>, focus: bool) -> WindowOptions {
     let mut options = WindowOptions {
         window_bounds: bounds.map(WindowBounds::Windowed),
+        focus,
         window_background: Settings::get(cx).background(),
         ..TitleBar::window_options()
     };
@@ -186,13 +220,7 @@ pub fn open(
         titlebar.title = Some(TITLE.into());
     }
 
-    cx.open_window(options, |window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(remote, window, cx));
-        let frame = cx.new(|_| Frame(workspace));
-        cx.new(|cx| Root::new(frame, window, cx))
-    })?;
-
-    Ok(())
+    options
 }
 
 struct Frame(Entity<Workspace>);

@@ -7,7 +7,7 @@ use agent_client_protocol::v1::schema::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Window, div};
@@ -255,7 +255,12 @@ impl Chat {
 
             if field.choices.is_empty() {
                 if let Some(note) = self.answers.notes.get(&slot) {
-                    form = form.child(menu::editable(note).child(Input::new(note).small()));
+                    form = form.child(menu::editable(note).child(menu::input(
+                        note,
+                        window,
+                        cx,
+                        |input| input.small(),
+                    )));
                 }
                 continue;
             }

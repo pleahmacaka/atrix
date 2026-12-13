@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::ToolCallStatus;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
@@ -193,7 +194,10 @@ impl Chat {
                                 bubble.child(h_flex().flex_wrap().gap_1p5().children(chips))
                             })
                             .when(!body.is_empty(), |bubble| {
-                                bubble.child(div().w_full().child(SharedString::from(body.clone())))
+                                bubble.child(div().w_full().child(SelectableText::new(
+                                    ("user-text", index),
+                                    SharedString::from(body.clone()),
+                                )))
                             }),
                     )
                     .into_any_element()

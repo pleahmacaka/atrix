@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -8,7 +8,7 @@ use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Hsla, SharedString,
 
 use super::Workspace;
 use super::devices::{Listing, Manage};
-use super::preferences::{Filter, label, row};
+use super::preferences::{Filter, group, label, row};
 use crate::style::Palette;
 use crate::{Profile, Scanner};
 use crate::{menu, motion};
@@ -79,11 +79,11 @@ impl Workspace {
 
                 (id, row)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let open = !rows.is_empty() || self.device_note.is_some();
         let rows = motion::presence_list("devices", rows, window, cx);
         let note = motion::presence("device-note", self.device_note.clone(), window, cx);
-
-        v_flex()
+        let list = v_flex()
             .children(rows.iter().map(|phase| {
                 motion::edge(div().child(motion::row(
                     phase,
@@ -97,8 +97,9 @@ impl Workspace {
                     .text_color(palette.muted)
                     .child(note.clone())
                     .into_any_element()
-            }))
-            .into_any_element()
+            }));
+
+        group("devices", open, palette, list, window, cx)
     }
 
     pub(super) fn render_sync(
@@ -112,89 +113,82 @@ impl Workspace {
             && self.remote.is_some()
             && filter.admits("Pair a device");
         let scanner = cx.has_global::<Scanner>();
-        let invite = motion::presence("pairing-row", pairing.then_some(()), window, cx);
         let note = motion::presence("pairing-note", self.pairing_note.clone(), window, cx);
+        let invite = row("Pair a device").child(
+            Button::new("pairing")
+                .small()
+                .outline()
+                .icon(Icon::new(IconName::QrCode))
+                .label("Show QR code")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.show_invite(window, cx))),
+        );
 
         v_flex()
-            .child(motion::band(invite, |_| {
-                row("Pair a device")
+            .child(group("sync-pair", pairing, palette, invite, window, cx))
+            .child(group(
+                "sync-add",
+                filter.admits("Add device"),
+                palette,
+                v_flex()
+                    .gap_3()
+                    .py_3()
+                    .child(label("Add device"))
                     .child(
-                        Button::new("pairing")
-                            .small()
-                            .outline()
-                            .icon(Icon::new(IconName::QrCode))
-                            .label("Show QR code")
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.show_invite(window, cx)),
-                            ),
-                    )
-                    .into_any_element()
-            }))
-            .child(
-                self.keep(
-                    filter,
-                    "Add device",
-                    v_flex()
-                        .gap_3()
-                        .py_3()
-                        .child(label("Add device"))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .when(super::MOBILE, |row| row.flex_wrap())
-                                .child(
-                                    menu::editable(&self.device_link)
-                                        .flex_1()
-                                        .when(super::MOBILE, |field| field.min_w_full())
-                                        .child(Input::new(&self.device_link).with_size(
-                                            if super::MOBILE {
-                                                Size::Medium
-                                            } else {
-                                                Size::Small
-                                            },
-                                        )),
-                                )
-                                .when(scanner, |row| {
-                                    row.child(
-                                        Button::new("scan-device")
-                                            .small()
-                                            .when(super::MOBILE, |button| button.h_10().flex_1())
-                                            .outline()
-                                            .icon(Icon::new(IconName::ScanQrCode))
-                                            .label("Scan")
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.scan(false, window, cx)
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("add-device")
+                        h_flex()
+                            .gap_2()
+                            .when(super::MOBILE, |row| row.flex_wrap())
+                            .child(
+                                menu::editable(&self.device_link)
+                                    .flex_1()
+                                    .when(super::MOBILE, |field| field.min_w_full())
+                                    .child(menu::input(&self.device_link, window, cx, |input| {
+                                        input.with_size(if super::MOBILE {
+                                            Size::Medium
+                                        } else {
+                                            Size::Small
+                                        })
+                                    })),
+                            )
+                            .when(scanner, |row| {
+                                row.child(
+                                    Button::new("scan-device")
                                         .small()
                                         .when(super::MOBILE, |button| button.h_10().flex_1())
                                         .outline()
-                                        .icon(Icon::new(IconName::Plus))
-                                        .label("Add")
+                                        .icon(Icon::new(IconName::ScanQrCode))
+                                        .label("Scan")
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.add_device(window, cx)
+                                            this.scan(false, window, cx)
                                         })),
-                                ),
-                        )
-                        .when(!note.is_empty(), |column| {
-                            column.child(motion::band(note, |note| {
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.muted)
-                                    .child(note.clone())
-                                    .into_any_element()
-                            }))
-                        }),
-                    window,
-                    cx,
-                ),
-            )
+                                )
+                            })
+                            .child(
+                                Button::new("add-device")
+                                    .small()
+                                    .when(super::MOBILE, |button| button.h_10().flex_1())
+                                    .outline()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label("Add")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_device(window, cx)
+                                    })),
+                            ),
+                    )
+                    .when(!note.is_empty(), |column| {
+                        column.child(motion::band(note, |note| {
+                            div()
+                                .text_sm()
+                                .text_color(palette.muted)
+                                .child(note.clone())
+                                .into_any_element()
+                        }))
+                    }),
+                window,
+                cx,
+            ))
             .into_any_element()
     }
 }
@@ -244,7 +238,7 @@ fn device(
                 .flex_1()
                 .min_w_0()
                 .child(motion::band(name, |(name, renaming)| match renaming {
-                    Some(input) => rename(input, cx),
+                    Some(input) => rename(input, window, cx),
                     None => div()
                         .truncate()
                         .child(SharedString::from(name.clone()))
@@ -311,13 +305,13 @@ fn device(
         .into_any_element()
 }
 
-fn rename(input: &Entity<InputState>, cx: &mut Context<Workspace>) -> AnyElement {
+fn rename(input: &Entity<InputState>, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
     h_flex()
         .gap_2()
         .child(
             menu::editable(input)
                 .flex_1()
-                .child(Input::new(input).small()),
+                .child(menu::input(input, window, cx, |input| input.small())),
         )
         .child(
             Button::new("save")

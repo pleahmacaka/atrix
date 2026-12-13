@@ -66,12 +66,12 @@ impl Workspace {
 
     fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let nav = !MOBILE && window.viewport_size().width >= px(WIDE);
-        if window.has_active_dialog(cx) {
+        if window.has_active_dialog(cx) || super::searching(window, cx) {
             return;
         }
 
         match self.page {
-            Page::Chat(_) if !self.focus.is_focused(window) => cx.propagate(),
+            Page::Chat(_) | Page::Channel(_) if !self.focus.is_focused(window) => cx.propagate(),
             Page::Settings(_) if nav => {
                 self.settings_filter
                     .update(cx, |input, cx| input.focus(window, cx));
@@ -121,7 +121,14 @@ impl Workspace {
         }
         let filtering = self.settings_filter.focus_handle(cx).is_focused(window);
         if window.has_focused_input(cx) && !filtering {
-            return false;
+            if MOBILE {
+                self.focus.focus(window, cx);
+            }
+            return MOBILE;
+        }
+        if self.agent_config.take().is_some() {
+            cx.notify();
+            return true;
         }
 
         let filtered = !self.settings_filter.read(cx).value().is_empty();
@@ -137,7 +144,12 @@ impl Workspace {
                 true
             }
             Page::Home => false,
-            Page::Chat(_) if !MOBILE => false,
+            Page::Knowledge(ref knowledge)
+                if knowledge.update(cx, |knowledge, cx| knowledge.step_back(cx)) =>
+            {
+                true
+            }
+            Page::Chat(_) | Page::Channel(_) if !MOBILE => false,
             _ => {
                 self.show(Page::Home, cx);
                 true

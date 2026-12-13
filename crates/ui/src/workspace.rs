@@ -1,3 +1,5 @@
+mod agent_config;
+mod channels;
 mod commands;
 mod devices;
 mod finder;
@@ -23,13 +25,11 @@ use atrix_client::{Agent, Member, Remote};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
-use gpui_kit::component::command::CommandState;
-use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::resizable::HandleEdge;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{
-    Colorize, Icon, InteractiveElementExt, Sizable, StyledExt, WindowExt, h_flex, v_flex,
+    ActiveTheme, Colorize, Icon, InteractiveElementExt, Sizable, StyledExt, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -38,6 +38,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, div, img, px,
 };
 
+use self::commands::Commands;
 use self::devices::Device;
 use self::finder::Finder;
 use self::panes::{Closing, Pane, SIDEBAR_RANGE, SidebarEdge, Zone};
@@ -46,12 +47,13 @@ use self::upgrade::Upgrade;
 use crate::autoscroll::{self, Autoscroll};
 use crate::chat::Chat;
 use crate::compose::{Compose, ComposeEvent};
-use crate::onboarding::{Onboarding, OnboardingEvent};
+use crate::knowledge::Knowledge;
 use crate::seen::Seen;
 use crate::settings::{MAX_SCALE, MIN_SCALE, Settings};
 use crate::style::Palette;
 use crate::{FindSessions, NewSession, Profile, SearchSessions, menu, motion, spawn};
 
+pub(crate) use commands::searching;
 pub(crate) use preferences::ACCENTS;
 pub use preferences::Section;
 
@@ -70,6 +72,9 @@ enum Page {
     New(Entity<Compose>),
     Settings(Section),
     Search,
+    Channel(String),
+    Knowledge(Entity<Knowledge>),
+    Inbox,
 }
 
 pub struct Workspace {
@@ -86,7 +91,7 @@ pub struct Workspace {
     finder: Finder,
     sidebar_width: f32,
     focus: FocusHandle,
-    search: Entity<CommandState>,
+    commands: Commands,
     link: Entity<InputState>,
     device_link: Entity<InputState>,
     list: UniformListScrollHandle,
@@ -113,16 +118,20 @@ pub struct Workspace {
     compose: Option<Entity<Compose>>,
     compose_subscription: Option<Subscription>,
     agents: Rc<Vec<Agent>>,
+    agent_config: Option<Entity<agent_config::AgentConfig>>,
     upkeep: HashMap<String, outdated::Upkeep>,
+    chatting: bool,
+    channels: channels::Channels,
+    knowledge: Option<Entity<Knowledge>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(remote: Option<Remote>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| CommandState::new(window, cx));
+        let (commands, commanding) = Commands::new(window, cx);
         let link = cx.new(|cx| menu::field("atrix://...", window, cx));
         let device_link = cx.new(|cx| menu::field("atrix://...", window, cx));
-        let settings_filter = cx.new(|cx| menu::field("Filter", window, cx));
+        let settings_filter = cx.new(|cx| menu::field("Search", window, cx));
         let settings = Settings::get(cx).clone();
         let opacity = cx.new(|_| {
             SliderState::new()
@@ -138,16 +147,12 @@ impl Workspace {
         });
         let ui_scale = cx.new(|_| scale_slider(settings.ui_scale()));
         let text_scale = cx.new(|_| scale_slider(settings.text_scale()));
-        let accent = cx.new(|cx| {
-            let state = ColorPickerState::new(window, cx);
-            match settings.accent() {
-                Some(color) => state.default_value(color),
-                None => state,
-            }
-        });
+        let shown = settings.accent().unwrap_or(cx.theme().primary);
+        let accent = cx.new(|cx| ColorPickerState::new(window, cx).default_value(shown));
         let (finder, finding) = Finder::new(window, cx);
         let subscriptions = vec![
             finding,
+            commanding,
             cx.subscribe_in(&opacity, window, |this, _, event, window, cx| {
                 let (SliderEvent::Change(SliderValue::Single(value))
                 | SliderEvent::Release(SliderValue::Single(value))) = *event
@@ -164,20 +169,40 @@ impl Workspace {
                 };
                 this.change(window, cx, |settings| settings.grain = value / 100.);
             }),
-            cx.subscribe_in(&ui_scale, window, |this, _, event, window, cx| {
-                if let SliderEvent::Release(SliderValue::Single(value)) = *event {
-                    this.change(window, cx, |settings| settings.ui_scale = value / 100.);
-                }
-            }),
-            cx.subscribe_in(&text_scale, window, |this, _, event, window, cx| {
-                if let SliderEvent::Release(SliderValue::Single(value)) = *event {
-                    this.change(window, cx, |settings| settings.text_scale = value / 100.);
-                }
-            }),
+            cx.subscribe_in(
+                &ui_scale,
+                window,
+                |this, _, event, window, cx| match *event {
+                    SliderEvent::Release(SliderValue::Single(value)) => {
+                        this.change(window, cx, |settings| settings.ui_scale = value / 100.);
+                    }
+                    _ => cx.notify(),
+                },
+            ),
+            cx.subscribe_in(
+                &text_scale,
+                window,
+                |this, _, event, window, cx| match *event {
+                    SliderEvent::Release(SliderValue::Single(value)) => {
+                        this.change(window, cx, |settings| settings.text_scale = value / 100.);
+                    }
+                    _ => cx.notify(),
+                },
+            ),
             cx.subscribe_in(&accent, window, |this, _, event, window, cx| {
                 let ColorPickerEvent::Change(color) = event;
                 let hex = color.map(|color| color.to_hex());
                 this.change(window, cx, |settings| settings.accent = hex);
+            }),
+            cx.observe_global_in::<Settings>(window, |this, window, cx| {
+                let effective = Settings::get(cx).accent().unwrap_or(cx.theme().primary);
+                let shown = this.accent.read(cx).value().map(|color| color.to_hex());
+                if shown == Some(effective.to_hex()) {
+                    return;
+                }
+
+                this.accent
+                    .update(cx, |state, cx| state.set_value(effective, window, cx));
             }),
             cx.subscribe_in(&link, window, |this, _, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -213,7 +238,7 @@ impl Workspace {
             finder,
             sidebar_width: settings.sidebar,
             focus,
-            search,
+            commands,
             link,
             device_link,
             list: UniformListScrollHandle::new(),
@@ -240,7 +265,11 @@ impl Workspace {
             compose: None,
             compose_subscription: None,
             agents: Rc::new(Vec::new()),
+            agent_config: None,
             upkeep: HashMap::new(),
+            chatting: false,
+            channels: channels::Channels::load(cx),
+            knowledge: None,
             _subscriptions: subscriptions,
         };
         workspace.refresh(cx);
@@ -253,12 +282,6 @@ impl Workspace {
             }
         })
         .detach();
-        if !MOBILE && workspace.remote.is_some() && !Settings::get(cx).onboarded {
-            let view = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                let _ = view.update(cx, |this, cx| this.onboard(window, cx));
-            });
-        }
         Self::check_updates(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -329,35 +352,6 @@ impl Workspace {
         .detach();
     }
 
-    fn onboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.entity().downgrade();
-        let onboarding = cx.new(|_| Onboarding::new(view));
-        cx.subscribe_in(
-            &onboarding,
-            window,
-            |this, _, _: &OnboardingEvent, window, cx| {
-                this.change(window, cx, |settings| settings.onboarded = true);
-                window.close_dialog(cx);
-            },
-        )
-        .detach();
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .w(px(560.))
-                .p_0()
-                .entrance(DialogEntrance::FadeSlide)
-                .bg(Palette::new(None).panel)
-                .close_button(false)
-                .overlay_closable(false)
-                .keyboard(false)
-                .child(onboarding.clone())
-        });
-    }
-
-    pub(crate) fn agents(&self) -> Rc<Vec<Agent>> {
-        self.agents.clone()
-    }
-
     fn ensure_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Compose> {
         if let Some(compose) = &self.compose {
             return compose.clone();
@@ -426,6 +420,7 @@ impl Workspace {
             self.active = Some(chat.entity_id());
         }
         self.page = page;
+        self.agent_config = None;
         cx.notify();
     }
 
@@ -465,7 +460,13 @@ impl Workspace {
             Page::Settings(section) => self
                 .render_settings(*section, back, window, cx)
                 .into_any_element(),
-            Page::Search => self.render_finder(window, cx),
+            Page::Search => self.render_finder(back, window, cx),
+            Page::Channel(id) => self.render_channel_page(id, back, window, cx),
+            Page::Knowledge(knowledge) => {
+                knowledge.update(cx, |knowledge, _| knowledge.set_back(back));
+                knowledge.clone().into_any_element()
+            }
+            Page::Inbox => self.render_inbox_page(back, window, cx),
             Page::Home if let Some(compose) = self.compose.clone() => {
                 compose.update(cx, |compose, _| compose.set_back(false));
                 compose.into_any_element()
@@ -531,6 +532,10 @@ impl Workspace {
         let safe_area = cx
             .try_global::<crate::SafeArea>()
             .map_or_else(|| window.insets().safe_area, |area| (area.0)());
+
+        if MOBILE && window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
 
         let root = v_flex()
             .track_focus(&self.focus)
@@ -767,6 +772,7 @@ impl Render for Workspace {
                     .object_fit(ObjectFit::Cover)
                     .opacity(grain * 0.35)
             }))
+            .children(self.render_search(window, cx))
     }
 }
 

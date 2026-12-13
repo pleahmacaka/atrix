@@ -5,17 +5,41 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{self, InputState};
+use gpui_kit::component::input::{self, Input, InputState};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, Animation, AnimationExt, App, Bounds, ClipboardItem, Context, DismissEvent, Div,
-    ElementId, Entity, Focusable, Pixels, SharedString, Window, anchored, canvas, deferred, div,
-    ease_out_quint, px,
+    ElementId, Entity, Focusable, Pixels, SharedString, SpringAnimationElement, Window, anchored,
+    canvas, deferred, div, ease_out_quint, px,
 };
 
 use crate::motion;
+use crate::style::Palette;
+
+pub fn input(
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &App,
+    build: impl FnOnce(Input) -> Input,
+) -> SpringAnimationElement<Input> {
+    let palette = Palette::of(cx);
+    let focused = state.focus_handle(cx).is_focused(window);
+    let id = ElementId::NamedInteger("input-focus".into(), state.entity_id().as_u64());
+
+    build(Input::new(state).focus_bordered(false)).with_spring(
+        id,
+        motion::spring(focused),
+        move |input, phase| {
+            input.border_color(motion::mix(
+                palette.border,
+                palette.text,
+                0.35 * phase.0.clamp(0., 1.),
+            ))
+        },
+    )
+}
 
 pub fn field(
     placeholder: &'static str,

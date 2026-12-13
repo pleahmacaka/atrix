@@ -130,7 +130,10 @@ impl Workspace {
                 continue;
             }
             let id = device.remote.id.to_string();
-            for entry in sessions.iter() {
+            for entry in sessions
+                .iter()
+                .filter(|entry| !super::channels::is_channel(entry, cx))
+            {
                 let text = key_text(&(id.clone(), entry.harness.clone(), entry.id.clone()));
                 match pinned.iter().position(|key| *key == text) {
                     Some(at) => tops.push((at, session(index, device, entry))),

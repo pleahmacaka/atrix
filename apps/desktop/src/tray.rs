@@ -5,7 +5,6 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use atrix_client::PORT;
 use tokio::runtime::Handle;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -74,7 +73,7 @@ fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<u32>) -> anyh
                 log::warn!("cannot mark the quit: {error:#}");
             }
             runtime.spawn(async move {
-                if let Ok((host, _)) = atrix_client::local(PORT, &token).await
+                if let Ok((host, _)) = atrix_client::local(crate::port(), &token).await
                     && let Err(error) = host.quit().await
                 {
                     log::warn!("cannot stop the host: {error:#}");

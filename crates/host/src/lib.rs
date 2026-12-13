@@ -1,29 +1,29 @@
 mod agents;
+mod chosen;
+mod configs;
+mod harness;
+mod live;
+mod proxy;
 mod roster;
+mod search;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, TryLockError};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use acp_room::attach;
 use acp_room::link;
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    Implementation, InitializeRequest, ListSessionsRequest, SessionConfigId,
-    SessionConfigOptionValue, SessionId, SessionInfo, SetSessionTitleRequest,
+    EnvVariable, McpServer, McpServerStdio, SessionConfigId, SessionConfigOptionValue, SessionId,
 };
-use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use anyhow::Context;
 use atrix_client::{
-    ALPN, Agent as Installed, DENIED, Hit, INVITE_LIFETIME, Member, Remote, SessionEntry, find_all,
+    ALPN, Agent as Installed, DENIED, Hit, INVITE_LIFETIME, Member, Remote, SessionEntry,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointId};
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -64,12 +64,16 @@ pub struct Host {
     rooms: String,
     catalog: Mutex<HashMap<Key, SessionEntry>>,
     attached: Mutex<HashMap<Key, (String, JoinHandle<()>)>>,
+    cancels: Mutex<HashMap<String, Arc<Notify>>>,
     roster: Mutex<Roster>,
     invites: Mutex<HashMap<String, Instant>>,
     redeemed: Mutex<HashSet<String>>,
     transcripts: Mutex<HashMap<String, PathBuf>>,
     upgraded: Mutex<HashSet<String>>,
     installing: tokio::sync::Mutex<()>,
+    channels: Mutex<HashSet<Key>>,
+    chosen: Mutex<chosen::Chosen>,
+    dir: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -83,8 +87,10 @@ enum Target {
     Session {
         key: Key,
         since: Option<u64>,
+        mcp: Option<bool>,
     },
     Close(Key),
+    Cancel(Key),
     Stamp(Key),
     Retitle(Key, String),
     Devices,
@@ -102,12 +108,16 @@ enum Target {
     Agents,
     Upgrade(String),
     Restart(String),
+    Config(String),
+    ConfigSave(String, String),
     New {
         harness: String,
         cwd: PathBuf,
         config: Vec<(String, String)>,
+        mcp: bool,
     },
     Me,
+    Room(String),
     Version,
     Search(String),
     Tunnel(EndpointId),
@@ -127,7 +137,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         .await
         .with_context(|| format!("cannot listen on port {}", config.port))?;
     let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(secret(&config.dir)?)
+        .secret_key(roster::secret(&config.dir)?)
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await?;
@@ -148,11 +158,15 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         rooms,
         catalog: Mutex::new(HashMap::new()),
         attached: Mutex::new(HashMap::new()),
+        cancels: Mutex::new(HashMap::new()),
         invites: Mutex::new(HashMap::new()),
         redeemed: Mutex::new(HashSet::new()),
         transcripts: Mutex::new(HashMap::new()),
         upgraded: Mutex::new(HashSet::new()),
         installing: tokio::sync::Mutex::new(()),
+        channels: Mutex::new(HashSet::new()),
+        chosen: Mutex::new(chosen::Chosen::load(&config.dir)),
+        dir: config.dir.clone(),
     });
 
     let peers = host.clone();
@@ -221,11 +235,13 @@ impl Host {
                 Ok(response)
             })
             .await?;
+        let local = matches!(caller, Caller::Local);
 
         let answer = match target {
-            Some(Target::Session { key, since }) => {
-                let room = self.attach(&key).await?;
-                return proxy(ws, &self.rooms, &room, since).await;
+            Some(Target::Session { key, since, mcp }) => {
+                let room = self.attach(&key, mcp.filter(|_| local)).await?;
+                let observe = |frame: &str| lock(&self.chosen).observe(&key.0, &key.1, frame);
+                return proxy::proxy(ws, &self.rooms, &room, since, observe).await;
             }
             Some(Target::Sessions) => serde_json::to_string(&self.refresh().await)?,
             Some(Target::Devices) => serde_json::to_string(&lock(&self.roster).present())?,
@@ -261,10 +277,13 @@ impl Host {
                 self.close(&key);
                 "ok".to_owned()
             }
+            Some(Target::Cancel(key)) => self.cancel(caller, &key),
             Some(Target::Stamp((_, id))) => self.stamp(&id),
             Some(Target::Retitle((harness, id), title)) => {
-                retitle(&harness, &id, &title).await?;
-                "ok".to_owned()
+                match harness::retitle(&harness, &id, &title).await {
+                    Ok(()) => "ok".to_owned(),
+                    Err(error) => format!("{}{error:#}", atrix_client::FAILED),
+                }
             }
             Some(Target::Harnesses) => serde_json::to_string(&agents::harnesses())?,
             Some(Target::Agents) => {
@@ -285,17 +304,27 @@ impl Host {
                 }
                 Caller::Peer(_) => DENIED.to_owned(),
             },
+            Some(Target::Config(harness)) if local => configs::list(harness).await?,
+            Some(Target::ConfigSave(harness, path)) if local => {
+                configs::save(&mut ws, harness, path).await?
+            }
+            Some(Target::Config(_) | Target::ConfigSave(..)) => DENIED.to_owned(),
             Some(Target::New {
                 harness,
                 cwd,
                 config,
-            }) => serde_json::to_string(&self.create(harness, cwd, config).await?)?,
+                mcp,
+            }) => serde_json::to_string(&self.create(harness, cwd, config, mcp && local).await?)?,
             Some(Target::Search(query)) => serde_json::to_string(&self.search(query).await)?,
             Some(Target::Me) => match caller {
                 Caller::Local => {
                     serde_json::json!({ "link": self.me().link(), "version": self.version })
                         .to_string()
                 }
+                Caller::Peer(_) => DENIED.to_owned(),
+            },
+            Some(Target::Room(room)) => match caller {
+                Caller::Local => serde_json::to_string(&self.room(&room))?,
                 Caller::Peer(_) => DENIED.to_owned(),
             },
             Some(Target::Version) => self.version.clone(),
@@ -371,6 +400,7 @@ impl Host {
                 .and_then(|id| id.parse().ok())
                 .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "device is required"))
         };
+        let mcp = params.get("mcp").map(|value| value == "1");
 
         match path {
             "sessions" => Ok(Target::Sessions),
@@ -388,6 +418,11 @@ impl Host {
             "agents" => Ok(Target::Agents),
             "upgrade" => Ok(Target::Upgrade(harness()?)),
             "restart" => Ok(Target::Restart(harness()?)),
+            "config" => Ok(Target::Config(harness()?)),
+            "config_save" => match params.get("path") {
+                Some(path) => Ok(Target::ConfigSave(harness()?, path.clone())),
+                None => Err(reject(StatusCode::BAD_REQUEST, "path is required")),
+            },
             "new" => match (params.get("harness"), params.get("cwd")) {
                 (Some(harness), Some(cwd)) => Ok(Target::New {
                     harness: harness.clone(),
@@ -396,6 +431,7 @@ impl Host {
                         .get("config")
                         .and_then(|config| serde_json::from_str(config).ok())
                         .unwrap_or_default(),
+                    mcp: mcp == Some(true),
                 }),
                 _ => Err(reject(
                     StatusCode::BAD_REQUEST,
@@ -403,7 +439,12 @@ impl Host {
                 )),
             },
             "close" => Ok(Target::Close(key()?)),
+            "cancel" => Ok(Target::Cancel(key()?)),
             "me" => Ok(Target::Me),
+            "room" => params
+                .get("room")
+                .map(|room| Target::Room(room.clone()))
+                .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "room is required")),
             "version" => Ok(Target::Version),
             "search" => match params.get("q").map(|query| query.trim()) {
                 Some(query) if !query.is_empty() => Ok(Target::Search(query.to_owned())),
@@ -431,6 +472,7 @@ impl Host {
             "session" => Ok(Target::Session {
                 key: key()?,
                 since: params.get("since").and_then(|value| value.parse().ok()),
+                mcp,
             }),
             _ => Err(reject(StatusCode::NOT_FOUND, "no such path")),
         }
@@ -620,40 +662,9 @@ impl Host {
         }
         let entries: Vec<SessionEntry> = lock(&self.catalog).values().cloned().collect();
 
-        tokio::task::spawn_blocking(move || {
-            let files = transcripts();
-            let threads = std::thread::available_parallelism().map_or(4, usize::from);
-            let chunk = entries.len().div_ceil(threads).max(1);
-            let mut hits: Vec<Hit> = std::thread::scope(|scope| {
-                let workers: Vec<_> = entries
-                    .chunks(chunk)
-                    .map(|part| {
-                        let files = &files;
-                        let query = &query;
-                        scope.spawn(move || {
-                            part.iter()
-                                .filter_map(|entry| {
-                                    Some(Hit {
-                                        snippet: snippet(files.get(&entry.id)?, query)?,
-                                        harness: entry.harness.clone(),
-                                        id: entry.id.clone(),
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .flat_map(|worker| worker.join().unwrap_or_default())
-                    .collect()
-            });
-            hits.truncate(SEARCH_LIMIT);
-
-            hits
-        })
-        .await
-        .unwrap_or_default()
+        tokio::task::spawn_blocking(move || search::hits(&entries, &query))
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn stopped(&self) {
@@ -674,13 +685,28 @@ impl Host {
         };
 
         // on Windows the protocol crate kills only the launcher, so npx leaves the real agent running
-        end_agent(&key.1);
+        live::end_agent(&key.1);
         task.abort();
+    }
+
+    fn cancel(&self, caller: Caller, key: &Key) -> String {
+        if !lock(&self.roster).trusted(self.caller_id(caller)) {
+            return DENIED.to_owned();
+        }
+        let room = lock(&self.attached)
+            .get(key)
+            .filter(|(_, task)| !task.is_finished())
+            .map(|(room, _)| room.clone());
+        if let Some(cancel) = room.and_then(|room| lock(&self.cancels).get(&room).cloned()) {
+            cancel.notify_one();
+        }
+
+        "ok".to_owned()
     }
 
     fn stamp(&self, id: &str) -> String {
         let known = lock(&self.transcripts).get(id).cloned();
-        let Some(path) = known.or_else(|| transcript(id)) else {
+        let Some(path) = known.or_else(|| search::transcript(id)) else {
             return String::new();
         };
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -694,8 +720,8 @@ impl Host {
     }
 
     async fn refresh(&self) -> Vec<SessionEntry> {
-        let mut sessions = list_all().await;
-        let live = live_sessions();
+        let mut sessions = harness::list_all().await;
+        let live = live::live_sessions();
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
         {
@@ -716,7 +742,12 @@ impl Host {
         sessions
     }
 
-    async fn attach(&self, key: &Key) -> anyhow::Result<String> {
+    async fn attach(&self, key: &Key, mcp: Option<bool>) -> anyhow::Result<String> {
+        match mcp {
+            Some(true) => lock(&self.channels).insert(key.clone()),
+            Some(false) => lock(&self.channels).remove(key),
+            None => false,
+        };
         let room = match lock(&self.attached).get(key) {
             Some((room, task)) if !task.is_finished() => return Ok(room.clone()),
             Some((room, _)) => room.clone(),
@@ -739,20 +770,44 @@ impl Host {
             }
         };
 
+        let mcp = lock(&self.channels).contains(key);
+        let session = Some(SessionId::new(entry.id));
+        let config = lock(&self.chosen).get(&key.0, &key.1);
+        let options = self.options(&room, &entry.harness, entry.cwd, session, config, mcp);
         let task = self
-            .launch(
-                &room,
-                entry.harness,
-                entry.cwd,
-                Some(SessionId::new(entry.id)),
-                Vec::new(),
-                oneshot::channel().0,
-            )
+            .launch(entry.harness, options, oneshot::channel().0)
             .await?;
 
         lock(&self.attached).insert(key.clone(), (room.clone(), task));
 
         Ok(room)
+    }
+
+    fn room(&self, room: &str) -> Option<Key> {
+        lock(&self.attached)
+            .iter()
+            .find(|(_, (attached, _))| attached == room)
+            .map(|(key, _)| key.clone())
+    }
+
+    fn servers(&self, mcp: bool, harness: &str, room: &str) -> Vec<McpServer> {
+        let Some(exe) = mcp.then(std::env::current_exe).and_then(Result::ok) else {
+            return Vec::new();
+        };
+        let home = std::path::absolute(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let port = self.me.local.unwrap_or(atrix_client::PORT);
+        let env = vec![
+            EnvVariable::new("ATRIX_HOME", home.to_string_lossy()),
+            EnvVariable::new("ATRIX_PORT", port.to_string()),
+            EnvVariable::new("ATRIX_HARNESS", harness),
+            EnvVariable::new("ATRIX_ROOM", room),
+        ];
+
+        vec![McpServer::Stdio(
+            McpServerStdio::new("atrix", exe)
+                .args(vec!["--mcp".to_owned()])
+                .env(env),
+        )]
     }
 
     fn running(&self, harness: &str) -> bool {
@@ -795,7 +850,7 @@ impl Host {
         };
 
         for (key, room, task) in running {
-            end_agent(&key.1);
+            live::end_agent(&key.1);
             task.abort();
             let _ = task.await;
             self.resume(&key, room).await?;
@@ -810,21 +865,14 @@ impl Host {
         harness: String,
         cwd: PathBuf,
         config: Vec<(String, String)>,
+        mcp: bool,
     ) -> anyhow::Result<SessionEntry> {
         anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
 
         let room = uuid();
         let (started_tx, started) = oneshot::channel();
-        let task = self
-            .launch(
-                &room,
-                harness.clone(),
-                cwd.clone(),
-                None,
-                config,
-                started_tx,
-            )
-            .await?;
+        let options = self.options(&room, &harness, cwd.clone(), None, config, mcp);
+        let task = self.launch(harness.clone(), options, started_tx).await?;
         let Ok(Ok(id)) = tokio::time::timeout(START_TIMEOUT, started).await else {
             task.abort();
             anyhow::bail!("{harness} did not start a session");
@@ -840,22 +888,25 @@ impl Host {
             live: false,
         };
         let key = (entry.harness.clone(), entry.id.clone());
+        if mcp {
+            lock(&self.channels).insert(key.clone());
+        }
         lock(&self.catalog).insert(key.clone(), entry.clone());
         lock(&self.attached).insert(key, (room, task));
 
         Ok(entry)
     }
 
-    async fn launch(
+    fn options(
         &self,
         room: &str,
-        harness: String,
+        harness: &str,
         cwd: PathBuf,
         session: Option<SessionId>,
         config: Vec<(String, String)>,
-        started: oneshot::Sender<SessionId>,
-    ) -> anyhow::Result<JoinHandle<()>> {
-        let options = attach::Options {
+        mcp: bool,
+    ) -> attach::Options {
+        attach::Options {
             url: link::room_url(&self.rooms, room),
             owner: Some(self.owner.clone()),
             cwd,
@@ -870,7 +921,20 @@ impl Host {
                     )
                 })
                 .collect(),
-        };
+            mcp_servers: self.servers(mcp, harness, room),
+            cancel: lock(&self.cancels)
+                .entry(room.to_owned())
+                .or_default()
+                .clone(),
+        }
+    }
+
+    async fn launch(
+        &self,
+        harness: String,
+        options: attach::Options,
+        started: oneshot::Sender<SessionId>,
+    ) -> anyhow::Result<JoinHandle<()>> {
         let (created, _) = tokio_tungstenite::connect_async(&options.url).await?;
         drop(created);
 
@@ -882,166 +946,6 @@ impl Host {
             }
         }))
     }
-}
-
-fn secret(dir: &Path) -> anyhow::Result<SecretKey> {
-    let path = dir.join("key");
-
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice())
-    {
-        return Ok(SecretKey::from_bytes(&bytes));
-    }
-
-    let key = SecretKey::generate();
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(&path, key.to_bytes())?;
-
-    Ok(key)
-}
-
-async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(
-    client: tokio_tungstenite::WebSocketStream<S>,
-    rooms: &str,
-    room: &str,
-    since: Option<u64>,
-) -> anyhow::Result<()> {
-    let mut url = link::room_url(rooms, room);
-    if let Some(seq) = since {
-        url.push_str(&format!("?since={seq}"));
-    }
-
-    let (upstream, _) = tokio_tungstenite::connect_async(url).await?;
-    let (mut client_tx, mut client_rx) = client.split();
-    let (mut room_tx, mut room_rx) = upstream.split();
-
-    loop {
-        tokio::select! {
-            message = client_rx.next() => match message {
-                Some(Ok(message @ Message::Text(_))) => room_tx.send(message).await?,
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
-            message = room_rx.next() => match message {
-                Some(Ok(message @ Message::Text(_))) => client_tx.send(message).await?,
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
-        }
-    }
-
-    let _ = room_tx.close().await;
-    let _ = client_tx.close().await;
-
-    Ok(())
-}
-
-async fn list_all() -> Vec<SessionEntry> {
-    let mut seen = Vec::new();
-    let mut lists = Vec::new();
-
-    for detected in tackroom::scan(tackroom::HARNESSES.iter()) {
-        let id = detected.install.harness.id;
-        if seen.contains(&id) || detected.acp_command().is_none() {
-            continue;
-        }
-        seen.push(id);
-
-        let Ok(transport) = attach::spawnable(&detected) else {
-            continue;
-        };
-        lists.push(async move {
-            match list(transport).await {
-                Ok(sessions) => sessions.into_iter().map(|info| entry(id, info)).collect(),
-                Err(error) => {
-                    log::warn!("cannot list {id} sessions: {error:#}");
-                    Vec::new()
-                }
-            }
-        });
-    }
-
-    futures_util::future::join_all(lists)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
-}
-
-fn entry(harness: &str, info: SessionInfo) -> SessionEntry {
-    SessionEntry {
-        harness: harness.to_owned(),
-        id: info.session_id.0.to_string(),
-        cwd: info.cwd,
-        title: info.title,
-        updated_at: info.updated_at,
-        open: false,
-        live: false,
-    }
-}
-
-async fn retitle(harness: &str, id: &str, title: &str) -> anyhow::Result<()> {
-    let transport = attach::spawnable(&attach::find(harness)?)?;
-    let request = SetSessionTitleRequest::new(SessionId::new(id), title);
-
-    Client
-        .v1()
-        .name("atrix")
-        .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let init = cx
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1)
-                        .client_info(Implementation::new("atrix", env!("CARGO_PKG_VERSION"))),
-                )
-                .block_task()
-                .await?;
-            if init.agent_capabilities.session_capabilities.title.is_none() {
-                return Err(Error::invalid_request().data("this harness cannot rename sessions"));
-            }
-            cx.send_request(request).block_task().await?;
-
-            Ok(())
-        })
-        .await?;
-
-    Ok(())
-}
-
-async fn list(transport: DynConnectTo<Client>) -> anyhow::Result<Vec<SessionInfo>> {
-    let sessions = Client
-        .v1()
-        .name("atrix")
-        .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let init = cx
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1)
-                        .client_info(Implementation::new("atrix", env!("CARGO_PKG_VERSION"))),
-                )
-                .block_task()
-                .await?;
-            if init.agent_capabilities.session_capabilities.list.is_none() {
-                return Err(Error::invalid_request().data("this harness cannot list its sessions"));
-            }
-
-            let mut sessions = Vec::new();
-            let mut cursor = None;
-            loop {
-                let page = cx
-                    .send_request(ListSessionsRequest::new().cursor(cursor))
-                    .block_task()
-                    .await?;
-                sessions.extend(page.sessions);
-                match page.next_cursor {
-                    Some(next) => cursor = Some(next),
-                    None => break,
-                }
-            }
-
-            Ok(sessions)
-        })
-        .await?;
-
-    Ok(sessions)
 }
 
 fn uuid() -> String {
@@ -1057,249 +961,4 @@ fn reject(status: StatusCode, reason: &str) -> ErrorResponse {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn transcripts() -> HashMap<String, PathBuf> {
-    let mut files = HashMap::new();
-    let Some(home) = std::env::home_dir() else {
-        return files;
-    };
-
-    collect(&home.join(".claude").join("projects"), 1, &mut files);
-    collect(&home.join(".codex").join("sessions"), 3, &mut files);
-
-    files
-}
-
-fn collect(dir: &Path, depth: usize, files: &mut HashMap<String, PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path.is_dir() {
-            if depth > 0 {
-                collect(&path, depth - 1, files);
-            }
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        if path.extension().is_some_and(|ext| ext == "jsonl") {
-            let id = stem.rsplit_once("rollout-").map_or(stem, |(_, rest)| rest);
-            let id = id.get(id.len().saturating_sub(36)..).unwrap_or(id);
-            files.insert(id.to_owned(), path.clone());
-        }
-    }
-}
-
-fn snippet(path: &Path, query: &str) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let lowered = query.to_ascii_lowercase();
-    let holds = |text: &str| text.contains(query) || text.to_ascii_lowercase().contains(&lowered);
-    if !holds(&text) {
-        return None;
-    }
-
-    text.lines()
-        .filter(|line| holds(line))
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|value| quote(&value, query))
-}
-
-fn quote(value: &serde_json::Value, query: &str) -> Option<String> {
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.get("type").and_then(|kind| kind.as_str()) == Some("tool_result") {
-                return None;
-            }
-            map.iter().find_map(|(key, value)| match value {
-                serde_json::Value::String(text) if key == "text" || key == "content" => {
-                    around(text, query)
-                }
-                _ => quote(value, query),
-            })
-        }
-        serde_json::Value::Array(items) => items.iter().find_map(|item| quote(item, query)),
-        _ => None,
-    }
-}
-
-fn around(text: &str, query: &str) -> Option<String> {
-    let found = find_all(text, query).into_iter().next()?;
-    let start = text[..found.start]
-        .char_indices()
-        .rev()
-        .nth(SNIPPET_BEFORE)
-        .map_or(0, |(at, _)| at);
-    let end = text[found.end..]
-        .char_indices()
-        .nth(SNIPPET_AFTER)
-        .map_or(text.len(), |(at, _)| found.end + at);
-    let window = text[start..end].replace("\\n", " ");
-    let mut words: Vec<&str> = window.split_whitespace().collect();
-    let partial = |word: &str| find_all(word, query).is_empty();
-    if start > 0 && words.len() > 1 && partial(words[0]) {
-        words[0] = "…";
-    }
-    let last = words.len().saturating_sub(1);
-    if end < text.len() && last > 0 && partial(words[last]) {
-        words[last] = "…";
-    }
-
-    Some(words.join(" "))
-}
-
-fn transcript(id: &str) -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
-    let name = format!("{id}.jsonl");
-
-    find(&home.join(".claude").join("projects"), &name, 1)
-        .or_else(|| find(&home.join(".codex").join("sessions"), &name, 3))
-}
-
-fn find(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
-
-    entries
-        .iter()
-        .find(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|file| file.to_str())
-                    .is_some_and(|file| file.ends_with(name))
-        })
-        .cloned()
-        .or_else(|| {
-            (depth > 0)
-                .then(|| {
-                    entries
-                        .iter()
-                        .filter(|path| path.is_dir())
-                        .find_map(|path| find(path, name, depth - 1))
-                })
-                .flatten()
-        })
-}
-
-fn live_sessions() -> HashSet<String> {
-    let Some(home) = std::env::home_dir() else {
-        return HashSet::new();
-    };
-
-    let mut live = claude_live(&home.join(".claude").join("sessions"));
-    live.extend(codex_live(&home.join(".codex").join("thread-writer-locks")));
-
-    live
-}
-
-fn claude_records(dir: &Path) -> Vec<(sysinfo::Pid, String)> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| std::fs::read(path).ok())
-        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .filter_map(|record| {
-            let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
-            let id = record["sessionId"].as_str()?.to_owned();
-
-            Some((sysinfo::Pid::from_u32(pid), id))
-        })
-        .collect()
-}
-
-fn claude_live(dir: &Path) -> HashSet<String> {
-    let records = claude_records(dir);
-    let pids: Vec<sysinfo::Pid> = records.iter().map(|(pid, _)| *pid).collect();
-    let Ok(mut system) = sysinfo::System::new() else {
-        return HashSet::new();
-    };
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&pids),
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-
-    records
-        .into_iter()
-        .filter(|(pid, _)| system.process(*pid).is_some())
-        .map(|(_, id)| id)
-        .collect()
-}
-
-fn end_agent(session: &str) {
-    let Some(home) = std::env::home_dir() else {
-        return;
-    };
-    let agents: Vec<sysinfo::Pid> = claude_records(&home.join(".claude").join("sessions"))
-        .into_iter()
-        .filter(|(_, id)| id == session)
-        .map(|(pid, _)| pid)
-        .collect();
-    if agents.is_empty() {
-        return;
-    }
-
-    let Ok(mut system) = sysinfo::System::new() else {
-        return;
-    };
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-
-    let me = sysinfo::Pid::from_u32(std::process::id());
-    for agent in agents {
-        let Some(root) = ancestors(&system, agent)
-            .take_while(|pid| *pid != me)
-            .last()
-        else {
-            continue;
-        };
-        if !ancestors(&system, root).any(|pid| pid == me) {
-            continue;
-        }
-
-        for process in system.processes().values() {
-            if ancestors(&system, process.pid()).any(|pid| pid == root) {
-                process.kill();
-            }
-        }
-    }
-}
-
-fn ancestors(system: &sysinfo::System, pid: sysinfo::Pid) -> impl Iterator<Item = sysinfo::Pid> {
-    std::iter::successors(Some(pid), |pid| system.process(*pid)?.parent()).take(32)
-}
-
-fn codex_live(dir: &Path) -> HashSet<String> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| held(path))
-        .filter_map(|path| {
-            let id = path.file_name()?.to_str()?.strip_suffix(".lock")?;
-
-            (!id.starts_with('.')).then(|| id.to_owned())
-        })
-        .collect()
-}
-
-fn held(path: &Path) -> bool {
-    match File::options().read(true).write(true).open(path) {
-        Ok(file) => matches!(file.try_lock(), Err(TryLockError::WouldBlock)),
-        Err(error) => error.kind() != ErrorKind::NotFound,
-    }
 }

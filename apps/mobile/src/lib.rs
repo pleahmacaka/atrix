@@ -56,7 +56,7 @@ pub fn start(cx: &mut App) {
     #[cfg(target_os = "ios")]
     cx.set_global(atrix_ui::SafeArea(ios_safe_area));
 
-    if let Err(error) = atrix_ui::open(cx, remote, None) {
+    if let Err(error) = atrix_ui::open(cx, remote, None, true) {
         log::error!("cannot open the window: {error:#}");
     }
     cx.activate(true);

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema::SessionConfigOption;
 use gpui_kit::component::Colorize;
-use gpui_kit::{App, Global, Hsla, WindowBackgroundAppearance};
+use gpui_kit::{App, Global, Hsla, Window, WindowBackgroundAppearance};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_SCALE: f32 = 0.75;
@@ -29,14 +29,19 @@ pub struct Settings {
     pub defaults: BTreeMap<String, BTreeMap<String, String>>,
     pub auto_update: bool,
     pub background: bool,
+    pub atrix_mcp: bool,
     pub skipped: BTreeMap<String, String>,
+    pub bot: bool,
+    pub bot_harness: String,
+    pub knowledge: bool,
+    pub voice: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             acrylic: cfg!(not(any(target_os = "android", target_os = "ios"))),
-            opacity: 0.2,
+            opacity: 0.75,
             motion: true,
             accent: None,
             noise: true,
@@ -52,7 +57,12 @@ impl Default for Settings {
             defaults: BTreeMap::new(),
             auto_update: true,
             background: true,
+            atrix_mcp: true,
             skipped: BTreeMap::new(),
+            bot: false,
+            bot_harness: "claude-code".to_owned(),
+            knowledge: false,
+            voice: false,
         }
     }
 }
@@ -118,6 +128,25 @@ impl Settings {
 
     pub fn get(cx: &App) -> &Self {
         cx.global::<Self>()
+    }
+
+    pub fn change(window: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Self)) {
+        let settings = cx.global_mut::<Self>();
+        edit(settings);
+        let settings = settings.clone();
+
+        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+        crate::style::apply_theme(&settings, cx);
+        cx.set_reduce_motion(!settings.motion);
+
+        let background = settings.background();
+        window.set_background_appearance(background);
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.set_background_appearance(background);
+            });
+        }
+        cx.refresh_windows();
     }
 
     pub fn remember(harness: &str, options: &[SessionConfigOption], cx: &mut App) {

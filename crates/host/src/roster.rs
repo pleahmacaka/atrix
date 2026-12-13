@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use atrix_client::{Member, Remote, now};
-use iroh::EndpointId;
+use iroh::{EndpointId, SecretKey};
 
 pub struct Roster {
     me: EndpointId,
@@ -225,4 +225,20 @@ fn legacy(dir: &Path) -> Vec<Member> {
             removed: None,
         })
         .collect()
+}
+
+pub fn secret(dir: &Path) -> anyhow::Result<SecretKey> {
+    let path = dir.join("key");
+
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        return Ok(SecretKey::from_bytes(&bytes));
+    }
+
+    let key = SecretKey::generate();
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, key.to_bytes())?;
+
+    Ok(key)
 }

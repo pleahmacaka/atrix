@@ -87,8 +87,8 @@ impl Picker {
         }
     }
 
-    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
-        self.menu.hint = Some(hint.into());
+    pub fn hint(mut self, hint: Option<&'static str>) -> Self {
+        self.menu.hint = hint.map(SharedString::from);
         self
     }
 }

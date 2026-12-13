@@ -4,7 +4,7 @@ use std::time::Duration;
 use atrix_client::{Member, Remote, SessionEntry};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent};
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, SharedString, Window, div, px};
@@ -97,6 +97,7 @@ impl Workspace {
                     this.remote = Some(remote);
                     this.devices.clear();
                     this.refresh(cx);
+                    this.load_agents(cx);
                 }
                 Err(error) => {
                     log::warn!("cannot connect: {error:#}");
@@ -522,11 +523,12 @@ impl Workspace {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                menu::editable(&self.link)
-                                    .flex_1()
-                                    .child(Input::new(&self.link).large()),
-                            )
+                            .child(menu::editable(&self.link).flex_1().child(menu::input(
+                                &self.link,
+                                window,
+                                cx,
+                                |input| input.large(),
+                            )))
                             .child(
                                 Button::new("connect")
                                     .outline()

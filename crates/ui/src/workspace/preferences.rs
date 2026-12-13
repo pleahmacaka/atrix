@@ -2,20 +2,25 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::dialog::DialogEntrance;
-use gpui_kit::component::input::Input;
-use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::slider::{Slider, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Colorize, Icon, Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px, rems, rgb, rgba};
+use gpui_kit::{
+    Anchor, AnyElement, App, Context, Entity, SharedString, Window, div, px, rems, rgb, rgba,
+};
 
-use super::outdated;
 use super::{Page, Workspace, header};
+use super::{agent_config, outdated};
 use crate::Profile;
 use crate::invite::{Invite, Paired};
+use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::{menu, motion, smooth};
+
+const SETTLE: f32 = 0.55;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -25,15 +30,21 @@ pub enum Section {
     Sync,
     Appearance,
     Voice,
+    Experimental,
 }
 
-pub(super) const SECTIONS: [(Section, IconName, &str); 6] = [
+pub(super) const SECTIONS: [(Section, IconName, &str); 7] = [
     (Section::General, IconName::Settings, "General"),
     (Section::Devices, IconName::Monitor, "Devices"),
     (Section::Agents, IconName::Bot, "Agents"),
     (Section::Sync, IconName::ArrowLeftRight, "Sync"),
     (Section::Appearance, IconName::Palette, "Appearance"),
     (Section::Voice, IconName::Mic, "Voice"),
+    (
+        Section::Experimental,
+        IconName::FlaskConical,
+        "Experimental",
+    ),
 ];
 
 impl Workspace {
@@ -43,30 +54,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Settings),
     ) {
-        let settings = cx.global_mut::<Settings>();
-        edit(settings);
-        let settings = settings.clone();
-
-        settings.save(cx.global::<Profile>().data_dir.as_ref());
-        crate::style::apply_theme(&settings, cx);
-        cx.set_reduce_motion(!settings.motion);
-        window.set_background_appearance(settings.background());
-        cx.refresh_windows();
-    }
-
-    pub(crate) fn set_accent(
-        &mut self,
-        color: Option<gpui_kit::Hsla>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.accent.update(cx, |state, cx| match color {
-            Some(color) => state.set_value(color, window, cx),
-            None => state.clear_value(window, cx),
-        });
-        self.change(window, cx, |settings| {
-            settings.accent = color.map(|color| color.to_hex());
-        });
+        Settings::change(window, cx, edit);
     }
 
     pub(super) fn show_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -89,7 +77,7 @@ impl Workspace {
         });
     }
 
-    pub(super) fn render_settings(
+    pub(super) fn render_settings_pages(
         &self,
         section: Section,
         back: bool,
@@ -117,6 +105,11 @@ impl Workspace {
     fn render_settings_list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
         let hover = palette.hover;
+        let sections: Vec<_> = SECTIONS
+            .iter()
+            .filter(|(id, ..)| self.admits(*id, cx))
+            .copied()
+            .collect();
 
         v_flex()
             .size_full()
@@ -133,39 +126,36 @@ impl Workspace {
                     )
                     .child(div().font_semibold().child("Settings")),
             ))
-            .child(
-                v_flex()
-                    .px_2()
-                    .gap_0p5()
-                    .children(SECTIONS.iter().map(|&(id, icon, label)| {
-                        let row = h_flex()
-                            .id(label)
-                            .gap_3()
-                            .px_3()
-                            .h_12()
-                            .rounded_lg()
-                            .child(Icon::new(icon).size_5().text_color(palette.muted))
-                            .child(div().flex_1().child(label))
-                            .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .size_4()
-                                    .text_color(palette.muted),
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.section_open = true;
-                                this.show(Page::Settings(id), cx);
-                            }));
-
-                        motion::pressed(
-                            SharedString::from(format!("settings-press/{label}")),
-                            row,
-                            window,
-                            cx,
-                            move |row, t| row.bg(hover.opacity(t)),
+            .child(v_flex().px_2().gap_0p5().children(sections.into_iter().map(
+                |(id, icon, label)| {
+                    let row = h_flex()
+                        .id(label)
+                        .gap_3()
+                        .px_3()
+                        .h_12()
+                        .rounded_lg()
+                        .child(Icon::new(icon).size_5().text_color(palette.muted))
+                        .child(div().flex_1().child(label))
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .size_4()
+                                .text_color(palette.muted),
                         )
-                    })),
-            )
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.section_open = true;
+                            this.show(Page::Settings(id), cx);
+                        }));
+
+                    motion::pressed(
+                        SharedString::from(format!("settings-press/{label}")),
+                        row,
+                        window,
+                        cx,
+                        move |row, t| row.bg(hover.opacity(t)),
+                    )
+                },
+            )))
             .into_any_element()
     }
 
@@ -181,32 +171,18 @@ impl Workspace {
             self.render_section(section, back, &palette, window, cx)
         } else {
             let shown = motion::presence("settings-section", Some(section), window, cx);
-            let wait = shown
-                .iter()
-                .filter(|phase| phase.leaving)
-                .map(|phase| phase.level)
-                .fold(0., f32::max);
 
             div()
-                .relative()
                 .w_full()
-                .children(shown.iter().map(|phase| {
-                    let body = div()
+                .children(shown.iter().filter(|phase| !phase.leaving).map(|phase| {
+                    div()
                         .id(SharedString::from(format!(
                             "section/{}",
                             title(phase.value)
                         )))
                         .w_full()
-                        .child(self.render_section(phase.value, back, &palette, window, cx));
-                    if phase.leaving {
-                        body.absolute()
-                            .top_0()
-                            .left_0()
-                            .opacity(phase.level)
-                            .child(div().absolute().inset_0().occlude())
-                    } else {
-                        body.opacity(phase.level * (1. - wait))
-                    }
+                        .opacity(SETTLE + (1. - SETTLE) * phase.level)
+                        .child(self.render_section(phase.value, back, &palette, window, cx))
                 }))
                 .into_any_element()
         };
@@ -266,20 +242,9 @@ impl Workspace {
             Section::Sync => self.render_sync(&filter, palette, window, cx),
             Section::Appearance => self.render_appearance(&filter, palette, window, cx),
             Section::Voice => self.render_voice(&filter, palette, window, cx),
+            Section::Experimental => self.render_experimental(&filter, palette, window, cx),
         };
-        let body = if section == Section::Agents {
-            div().mt_2().child(body)
-        } else {
-            div()
-                .mt_2()
-                .px_4()
-                .rounded_xl()
-                .border_1()
-                .border_color(palette.selected)
-                .bg(palette.hover)
-                .overflow_hidden()
-                .child(div().mt(px(-1.)).child(body))
-        };
+        let body = div().mt_2().child(body);
 
         v_flex()
             .w_full()
@@ -312,7 +277,15 @@ impl Workspace {
             .collect();
         let tools = outdated::tools(&rows, &view, window, cx);
         let side = |agent: &atrix_client::Agent, window: &mut Window, cx: &mut App| {
-            outdated::side(&rows, agent, &view, window, cx)
+            let upkeep = outdated::side(&rows, agent, &view, window, cx);
+            let gear = (!super::MOBILE).then(|| agent_config::gear(&agent.harness, &view));
+            let side = h_flex()
+                .gap_0p5()
+                .items_center()
+                .children(upkeep)
+                .children(gear);
+
+            Some(side.into_any_element())
         };
         let cards = crate::agents::cards("settings-agent-cards", &list, palette, &side, window, cx);
         let empty = motion::presence("agents-empty", list.is_empty().then_some(()), window, cx);
@@ -341,6 +314,9 @@ impl Workspace {
     }
 
     fn admits(&self, section: Section, cx: &App) -> bool {
+        if super::MOBILE && section == Section::Voice {
+            return false;
+        }
         let filter = self.filter(section, cx);
 
         filter.0.is_none()
@@ -371,14 +347,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let id = SharedString::from(format!("keep/{title}"));
-        let shown = motion::presence(id, filter.admits(title).then_some(()), window, cx);
-        let mut element = Some(element.into_any_element());
-
-        motion::band(shown, |_| {
-            element.take().unwrap_or_else(|| div().into_any_element())
-        })
-        .into_any_element()
+        keep_if(title, filter.admits(title), element, window, cx)
     }
 
     fn titles(&self, section: Section) -> Vec<String> {
@@ -387,8 +356,10 @@ impl Workspace {
                 "Version",
                 "Device",
                 "User",
+                "Setup",
                 "Update automatically",
                 "Keep running in background",
+                "Atrix MCP",
             ],
             Section::Sync => &["Pair a device", "Add device"],
             Section::Appearance => &[
@@ -402,6 +373,7 @@ impl Workspace {
                 "Noise level",
                 "Animations",
             ],
+            Section::Experimental => &["Bot", "Bot harness", "Knowledge"],
             Section::Devices | Section::Agents | Section::Voice => &[],
         };
         let dynamic: Vec<String> = match section {
@@ -450,22 +422,28 @@ impl Workspace {
                 motion::row(phase, nav)
             })
             .collect();
-        let field = menu::editable(&self.settings_filter).child(
-            Input::new(&self.settings_filter)
-                .small()
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .size_3p5()
-                        .text_color(palette.muted),
-                )
-                .cleanable(true),
-        );
+        let field = menu::editable(&self.settings_filter).child(menu::input(
+            &self.settings_filter,
+            window,
+            cx,
+            |input| {
+                input
+                    .rounded_lg()
+                    .px_2()
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size_4()
+                            .text_color(palette.muted),
+                    )
+                    .cleanable(true)
+            },
+        ));
 
         v_flex()
             .flex_1()
             .min_h_0()
             .px_2()
-            .child(div().px_1().pt_3().pb_1().child(field))
+            .child(div().pt_3().pb_1().child(field))
             .children(rows)
     }
 
@@ -482,8 +460,7 @@ impl Workspace {
             .map(|remote| remote.name.clone())
             .unwrap_or_default();
         let user = cx.global::<Profile>().me.clone();
-
-        v_flex()
+        let about = v_flex()
             .child(self.keep(
                 filter,
                 "Version",
@@ -504,10 +481,25 @@ impl Workspace {
                 row("User").child(value(palette, user)),
                 window,
                 cx,
-            ))
+            ));
+        let about = group(
+            "general-about",
+            filter.any(&["Version", "Device", "User"]),
+            palette,
+            about,
+            window,
+            cx,
+        );
+
+        v_flex()
+            .child(about)
             .when(!super::MOBILE, |column| {
                 let settings = Settings::get(cx);
-                let (auto_update, background) = (settings.auto_update, settings.background);
+                let (auto_update, background, atrix_mcp) = (
+                    settings.auto_update,
+                    settings.background,
+                    settings.atrix_mcp,
+                );
                 let update = row("Update automatically").child(
                     Switch::new("auto-update")
                         .checked(auto_update)
@@ -524,12 +516,56 @@ impl Workspace {
                             this.change(window, cx, |settings| settings.background = *checked);
                         })),
                 );
-                column
+                let mcp = row("Atrix MCP").child(
+                    Switch::new("atrix-mcp")
+                        .checked(atrix_mcp)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.change(window, cx, |settings| settings.atrix_mcp = *checked);
+                        })),
+                );
+                let setup = row("Setup").child(
+                    Button::new("setup")
+                        .small()
+                        .label("Run again")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let remote = this.remote.clone();
+                            if let Err(error) = crate::onboarding::open(cx, remote, true, None) {
+                                log::warn!("cannot open setup: {error:#}");
+                            }
+                        })),
+                );
+                let lifecycle = v_flex()
                     .child(self.keep(filter, "Update automatically", update, window, cx))
                     .child(self.keep(
                         filter,
                         "Keep running in background",
                         keep_running,
+                        window,
+                        cx,
+                    ))
+                    .child(self.keep(filter, "Atrix MCP", mcp, window, cx));
+                let lifecycle_open = filter.any(&[
+                    "Update automatically",
+                    "Keep running in background",
+                    "Atrix MCP",
+                ]);
+
+                column
+                    .child(group(
+                        "general-setup",
+                        filter.admits("Setup"),
+                        palette,
+                        setup,
+                        window,
+                        cx,
+                    ))
+                    .child(group(
+                        "general-lifecycle",
+                        lifecycle_open,
+                        palette,
+                        lifecycle,
                         window,
                         cx,
                     ))
@@ -546,21 +582,11 @@ impl Workspace {
     ) -> AnyElement {
         let settings = Settings::get(cx);
         let acrylic = settings.acrylic;
-        let opacity = settings.opacity;
         let motion = settings.motion;
         let noise = settings.noise;
-        let grain = settings.grain;
         let compact = settings.compact;
-        let ui_scale = settings.ui_scale();
-        let text_scale = settings.text_scale();
         let custom = settings.accent.is_some();
         let reset = motion::presence("accent-reset", custom.then_some(()), window, cx);
-        let level = motion::presence(
-            "grain-row",
-            (noise && filter.admits("Noise level")).then_some(()),
-            window,
-            cx,
-        );
         let toggle = |id: &'static str, on: bool, edit: fn(&mut Settings, bool)| {
             Switch::new(id)
                 .checked(on)
@@ -573,7 +599,7 @@ impl Workspace {
         let acrylic =
             row("Acrylic window").child(toggle("acrylic", acrylic, |s, on| s.acrylic = on));
         let compact = row("Compact mode").child(toggle("compact", compact, |s, on| s.compact = on));
-        let noise = row("Noise").child(toggle("noise", noise, |s, on| s.noise = on));
+        let noise_row = row("Noise").child(toggle("noise", noise, |s, on| s.noise = on));
         let animations = row("Animations").child(toggle("motion", motion, |s, on| s.motion = on));
         let accent = row("Primary color").child(
             h_flex()
@@ -586,8 +612,6 @@ impl Workspace {
                             .label("Reset")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.accent
-                                    .update(cx, |state, cx| state.clear_value(window, cx));
                                 this.change(window, cx, |settings| settings.accent = None);
                             }))
                             .into_any_element()
@@ -596,30 +620,173 @@ impl Workspace {
                 .child(
                     ColorPicker::new(&self.accent)
                         .featured_colors(ACCENTS.iter().map(|hex| rgb(*hex).into()).collect())
+                        .p(px(2.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(palette.text.opacity(0.35))
                         .cursor_pointer(),
                 ),
         );
-        let opacity = row("Window opacity").child(slider(palette, &self.opacity, opacity));
-        let ui_scale = row("UI scale").child(slider(palette, &self.ui_scale, ui_scale));
-        let text_scale = row("Text size").child(slider(palette, &self.text_scale, text_scale));
-
-        v_flex()
+        let opacity = row("Window opacity").child(slider(palette, &self.opacity, cx));
+        let ui_scale = row("UI scale").child(slider(palette, &self.ui_scale, cx));
+        let text_scale = row("Text size").child(slider(palette, &self.text_scale, cx));
+        let level = child_row("Noise level")
+            .child(slider(palette, &self.grain, cx))
+            .into_any_element();
+        let window_rows = v_flex()
             .when(!super::MOBILE, |column| {
                 column
                     .child(self.keep(filter, "Acrylic window", acrylic, window, cx))
                     .child(self.keep(filter, "Window opacity", opacity, window, cx))
             })
-            .child(self.keep(filter, "Compact mode", compact, window, cx))
+            .child(self.keep(filter, "Compact mode", compact, window, cx));
+        let window_open = filter.admits("Compact mode")
+            || (!super::MOBILE && filter.any(&["Acrylic window", "Window opacity"]));
+        let scale = v_flex()
             .child(self.keep(filter, "UI scale", ui_scale, window, cx))
-            .child(self.keep(filter, "Text size", text_scale, window, cx))
-            .child(self.keep(filter, "Primary color", accent, window, cx))
-            .child(self.keep(filter, "Noise", noise, window, cx))
-            .child(motion::band(level, |_| {
-                row("Noise level")
-                    .child(slider(palette, &self.grain, grain))
-                    .into_any_element()
-            }))
-            .child(self.keep(filter, "Animations", animations, window, cx))
+            .child(self.keep(filter, "Text size", text_scale, window, cx));
+        let grain = nest(
+            filter,
+            ("Noise", noise_row),
+            noise,
+            vec![("Noise level", level)],
+            palette,
+            window,
+            cx,
+        );
+
+        v_flex()
+            .child(group(
+                "appearance-window",
+                window_open,
+                palette,
+                window_rows,
+                window,
+                cx,
+            ))
+            .child(group(
+                "appearance-scale",
+                filter.any(&["UI scale", "Text size"]),
+                palette,
+                scale,
+                window,
+                cx,
+            ))
+            .child(group(
+                "appearance-color",
+                filter.admits("Primary color"),
+                palette,
+                accent,
+                window,
+                cx,
+            ))
+            .child(group(
+                "appearance-noise",
+                filter.any(&["Noise", "Noise level"]),
+                palette,
+                grain,
+                window,
+                cx,
+            ))
+            .child(group(
+                "appearance-motion",
+                filter.admits("Animations"),
+                palette,
+                animations,
+                window,
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    fn render_experimental(
+        &self,
+        filter: &Filter,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let settings = Settings::get(cx);
+        let (chat, current) = (settings.bot, settings.bot_harness.clone());
+        let toggle = row("Bot").child(Switch::new("bot").checked(chat).cursor_pointer().on_click(
+            cx.listener(|this, checked: &bool, window, cx| {
+                this.change(window, cx, |settings| settings.bot = *checked);
+            }),
+        ));
+        let mut harnesses: Vec<String> = (self.agents.iter())
+            .map(|agent| agent.harness.clone())
+            .collect();
+        if !harnesses.contains(&current) {
+            harnesses.insert(0, current.clone());
+        }
+        let view = cx.entity().downgrade();
+        let knowledge = row("Knowledge").child(
+            Switch::new("knowledge")
+                .checked(Settings::get(cx).knowledge)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                    this.change(window, cx, |settings| settings.knowledge = *checked);
+                })),
+        );
+
+        let label = crate::agents::name(&current);
+        let picker = child_row("Bot harness")
+            .child(
+                Button::new("chat-harness")
+                    .small()
+                    .outline()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .cursor_pointer()
+                    .dropdown(Anchor::TopRight, move |menu, _, _| {
+                        harnesses.iter().fold(menu, |menu, harness| {
+                            let view = view.clone();
+                            let picked = harness.clone();
+                            menu.item(
+                                PopupMenuItem::new(crate::agents::name(harness))
+                                    .checked(*harness == current)
+                                    .on_click(move |_, window, cx| {
+                                        let picked = picked.clone();
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.change(window, cx, |settings| {
+                                                settings.bot_harness = picked;
+                                            });
+                                        });
+                                    }),
+                            )
+                        })
+                    }),
+            )
+            .into_any_element();
+        let bot = nest(
+            filter,
+            ("Bot", toggle),
+            chat,
+            vec![("Bot harness", picker)],
+            palette,
+            window,
+            cx,
+        );
+
+        v_flex()
+            .child(group(
+                "experimental-bot",
+                !super::MOBILE && filter.any(&["Bot", "Bot harness"]),
+                palette,
+                bot,
+                window,
+                cx,
+            ))
+            .child(group(
+                "experimental-knowledge",
+                filter.admits("Knowledge"),
+                palette,
+                knowledge,
+                window,
+                cx,
+            ))
             .into_any_element()
     }
 }
@@ -636,35 +803,43 @@ pub(crate) const ACCENTS: [u32; 10] = [
     0xededed,
 ];
 
-pub(super) fn slider(
-    palette: &Palette,
-    state: &Entity<SliderState>,
-    fraction: f32,
-) -> gpui_kit::Div {
+pub(super) fn slider(palette: &Palette, state: &Entity<SliderState>, cx: &App) -> gpui_kit::Div {
+    let percent = match state.read(cx).value() {
+        SliderValue::Single(value) => value,
+        SliderValue::Range(_, end) => end,
+    };
     h_flex()
         .flex_none()
         .w(rems(14.))
         .gap_3()
         .child(div().flex_1().cursor_pointer().child(Slider::new(state)))
         .child(
-            value(palette, format!("{}%", (fraction * 100.).round()))
+            value(palette, format!("{}%", percent.round()))
                 .w(rems(2.75))
                 .text_right(),
         )
 }
 
-pub(super) fn label(title: &'static str) -> gpui_kit::Div {
-    div().child(title)
+pub(super) fn label(title: impl Into<SharedString>) -> gpui_kit::Div {
+    div().child(title.into())
 }
 
-pub(super) fn row(title: &'static str) -> motion::Edge<gpui_kit::Div> {
-    motion::edge(h_flex())
+pub(super) fn row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
+    line(title)
         .border_t_1()
         .border_color(rgba(0xffffff0d))
+        .py_3()
+}
+
+fn child_row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
+    line(title).text_sm().pt_0p5().pb_3()
+}
+
+fn line(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
+    motion::edge(h_flex())
         .justify_between()
         .items_center()
         .gap_6()
-        .py_3()
         .child(label(title).flex_1().min_w_0())
 }
 
@@ -684,4 +859,105 @@ impl Filter {
             .as_ref()
             .is_none_or(|query| text.to_lowercase().contains(query))
     }
+
+    pub(super) fn any(&self, titles: &[&str]) -> bool {
+        titles.iter().any(|title| self.admits(title))
+    }
+}
+
+pub(super) fn nest(
+    filter: &Filter,
+    parent: (&str, impl IntoElement),
+    on: bool,
+    children: Vec<(&str, AnyElement)>,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (title, element) = parent;
+    let matched = children.iter().any(|(child, _)| filter.admits(child));
+    let id = SharedString::from(format!("nest/{title}"));
+    let shown = motion::presence(id, (on && matched).then_some(()), window, cx);
+    let guide = palette.muted.opacity(0.35);
+    let mut children = Some(children);
+
+    v_flex()
+        .child(keep_if(
+            title,
+            matched || filter.admits(title),
+            element,
+            window,
+            cx,
+        ))
+        .child(motion::band(shown, |_| {
+            let rows = children.take().unwrap_or_default();
+
+            div()
+                .relative()
+                .pl_5()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(7.))
+                        .top_0()
+                        .bottom_3()
+                        .w_px()
+                        .rounded_full()
+                        .bg(guide),
+                )
+                .children(
+                    rows.into_iter()
+                        .map(|(child, row)| keep_if(child, filter.admits(child), row, window, cx)),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+fn keep_if(
+    title: &str,
+    open: bool,
+    element: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let id = SharedString::from(format!("keep/{title}"));
+    let shown = motion::presence(id, open.then_some(()), window, cx);
+    let mut element = Some(element.into_any_element());
+
+    motion::band(shown, |_| {
+        element.take().unwrap_or_else(|| div().into_any_element())
+    })
+    .into_any_element()
+}
+
+pub(super) fn group(
+    key: &str,
+    open: bool,
+    palette: &Palette,
+    body: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let id = SharedString::from(format!("group/{key}"));
+    let shown = motion::presence(id, open.then_some(()), window, cx);
+    let mut body = Some(body.into_any_element());
+
+    motion::band(shown, |_| {
+        let body = body.take().unwrap_or_else(|| div().into_any_element());
+
+        div().pb_4().child(card(palette, body)).into_any_element()
+    })
+    .into_any_element()
+}
+
+pub(super) fn card(palette: &Palette, body: impl IntoElement) -> gpui_kit::Div {
+    div()
+        .px_4()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.selected)
+        .bg(palette.hover)
+        .overflow_hidden()
+        .child(div().mt(px(-1.)).child(body))
 }

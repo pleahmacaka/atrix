@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, Entity, Focusable, SharedString, Subscription, Window, div, rems};
@@ -165,7 +165,7 @@ impl Chat {
                     }
                     Shown::Edit(input) => div()
                         .w(rems(18.))
-                        .child(Input::new(input).xsmall())
+                        .child(menu::input(input, window, cx, |input| input.xsmall()))
                         .into_any_element(),
                 })
                 .min_w_0()

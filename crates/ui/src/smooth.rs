@@ -136,6 +136,23 @@ impl Smooth {
     pub fn glide(&self, top: Pixels) {
         self.pending.set(f32::from(top + self.handle.offset().y));
     }
+
+    pub fn reveal_bounds(&self, bounds: Bounds<Pixels>, margin: Pixels) {
+        let view = self.handle.bounds();
+        let top = bounds.top() - view.top() - self.handle.offset().y;
+
+        self.reveal(top - margin, top + bounds.size.height + margin);
+    }
+
+    pub fn reveal(&self, top: Pixels, bottom: Pixels) {
+        let target = px(self.pending.get()) - self.handle.offset().y;
+        let view = self.handle.bounds().size.height;
+        if top < target {
+            self.glide(top);
+        } else if bottom > target + view {
+            self.glide(bottom - view);
+        }
+    }
 }
 
 pub struct Scroll<E> {

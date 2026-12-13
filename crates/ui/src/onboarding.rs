@@ -1,40 +1,128 @@
+use std::time::{Duration, Instant};
+
+use atrix_client::{Agent, Remote};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Colorize, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Colorize, Root, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, EventEmitter, Hsla, SharedString, WeakEntity, Window, div,
-    px, rems, rgb,
+    AnimationExt, AnyElement, App, Bounds, Context, Hsla, SharedString, Window, div, px, rems, rgb,
+    size,
 };
 
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::workspace::{ACCENTS, Workspace};
-use crate::{agents, motion, smooth};
+use crate::workspace::ACCENTS;
+use crate::{agents, motion, smooth, spawn};
 
-pub struct OnboardingEvent;
+const RETRY: Duration = Duration::from_secs(3);
 
-pub struct Onboarding {
-    workspace: WeakEntity<Workspace>,
-    step: usize,
+pub type Then = Box<dyn FnOnce(&mut App) -> anyhow::Result<()>>;
+
+pub fn open(
+    cx: &mut App,
+    remote: Option<Remote>,
+    focus: bool,
+    then: Option<Then>,
+) -> anyhow::Result<()> {
+    let placed = Bounds::centered(None, size(px(560.), px(600.)), cx);
+
+    cx.open_window(
+        crate::window_options(cx, Some(placed), focus),
+        |window, cx| {
+            let onboarding = cx.new(|cx| Onboarding::new(remote, then, cx));
+            cx.new(|cx| Root::new(onboarding, window, cx))
+        },
+    )?;
+
+    Ok(())
 }
 
-impl EventEmitter<OnboardingEvent> for Onboarding {}
+pub struct Onboarding {
+    remote: Option<Remote>,
+    agents: Vec<Agent>,
+    step: usize,
+    then: Option<Then>,
+    opened: Instant,
+    leaving: Option<Instant>,
+}
 
 impl Onboarding {
-    pub fn new(workspace: WeakEntity<Workspace>) -> Self {
-        Self { workspace, step: 0 }
+    fn new(remote: Option<Remote>, then: Option<Then>, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let waiting = this.update(cx, |this, cx| {
+                    let waiting = this.agents.is_empty();
+                    if waiting {
+                        this.load_agents(cx);
+                    }
+
+                    waiting
+                });
+                if !matches!(waiting, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(RETRY).await;
+            }
+        })
+        .detach();
+
+        Self {
+            remote,
+            agents: Vec::new(),
+            step: 0,
+            then,
+            opened: Instant::now(),
+            leaving: None,
+        }
     }
 
-    fn change(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        edit: impl FnOnce(&mut Settings),
-    ) {
-        let _ = self
-            .workspace
-            .update(cx, |workspace, cx| workspace.change(window, cx, edit));
+    fn load_agents(&self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+
+        let listed = spawn(cx, async move { remote.agents().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(listed) = listed.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match listed {
+                Ok(agents) => {
+                    this.agents = agents;
+                    cx.notify();
+                }
+                Err(error) => log::info!("cannot list agents: {error:#}"),
+            });
+        })
+        .detach();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving.is_some() {
+            return;
+        }
+
+        Settings::change(window, cx, |settings| settings.onboarded = true);
+        self.leaving = Some(Instant::now());
         cx.notify();
+
+        let exit = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            motion::EXIT
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(exit).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(then) = this.then.take()
+                    && let Err(error) = then(cx)
+                {
+                    log::error!("cannot open the window: {error:#}");
+                }
+                window.remove_window();
+            });
+        })
+        .detach();
     }
 
     fn render_look(
@@ -72,12 +160,11 @@ impl Onboarding {
                     .border_2()
                     .cursor_pointer()
                     .child(div().size_full().rounded_full().bg(fill))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let _ = this.workspace.update(cx, |workspace, cx| {
-                            workspace.set_accent(color, window, cx);
+                    .on_click(move |_, window, cx| {
+                        Settings::change(window, cx, |settings| {
+                            settings.accent = color.map(|color| color.to_hex());
                         });
-                        cx.notify();
-                    }))
+                    })
                     .with_spring(
                         ("swatch-ring", n),
                         motion::spring(picked),
@@ -126,9 +213,9 @@ impl Onboarding {
                 palette.selected,
             ))
             .child(name)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.change(window, cx, |settings| settings.acrylic = frosted);
-            }));
+            .on_click(move |_, window, cx| {
+                Settings::change(window, cx, |settings| settings.acrylic = frosted);
+            });
 
         motion::hovered(("window-hover", n), face, window, cx, move |face, t| {
             face.bg(motion::mix(raised, hover, t))
@@ -149,11 +236,7 @@ impl Onboarding {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let list = self
-            .workspace
-            .upgrade()
-            .map(|workspace| workspace.read(cx).agents())
-            .unwrap_or_default();
+        let list = &self.agents;
         let empty = motion::presence("onboarding-agents", Some(list.is_empty()), window, cx);
 
         let body = v_flex()
@@ -175,7 +258,7 @@ impl Onboarding {
                     .gap_2()
                     .children(agents::cards(
                         "onboarding-agent-cards",
-                        &list,
+                        list,
                         palette,
                         &|_, _, _| None,
                         window,
@@ -223,54 +306,79 @@ impl Render for Onboarding {
         let next = if last { "Start" } else { "Next" };
         let label = motion::presence("onboarding-next-label", Some(next), window, cx);
 
-        v_flex().p_6().gap_6().child(content).child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(h_flex().gap_1p5().children((0..STEPS.len()).map(|n| {
-                    div().h_1p5().rounded_full().with_spring(
-                        ("onboarding-dot", n),
-                        motion::spring(n == step),
-                        move |dot, phase| {
-                            dot.w(rems(0.375 + 0.875 * phase.0.max(0.)))
-                                .bg(motion::mix(border, text, phase.0))
-                        },
-                    )
-                })))
-                .child(
+        let reduce = cx.reduce_motion();
+        let now = Instant::now();
+        let level = match self.leaving {
+            Some(since) => motion::level(since, true, now, reduce),
+            None => motion::level(self.opened, false, now, reduce),
+        };
+        if level < 1. || self.leaving.is_some() {
+            window.request_animation_frame();
+        }
+
+        let body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_6()
+            .gap_6()
+            .opacity(level)
+            .child(div().flex_1().min_h_0().child(content));
+
+        v_flex()
+            .size_full()
+            .bg(palette.window)
+            .text_color(palette.text)
+            .child(TitleBar::new())
+            .child(
+                body.child(
                     h_flex()
-                        .gap_2()
-                        .when(!back.is_empty(), |row| {
-                            row.child(motion::slot(back, |_| {
-                                Button::new("onboarding-back")
-                                    .ghost()
-                                    .label("Back")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.step = this.step.saturating_sub(1);
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            }))
-                        })
+                        .justify_between()
+                        .items_center()
+                        .child(h_flex().gap_1p5().children((0..STEPS.len()).map(|n| {
+                            div().h_1p5().rounded_full().with_spring(
+                                ("onboarding-dot", n),
+                                motion::spring(n == step),
+                                move |dot, phase| {
+                                    dot.w(rems(0.375 + 0.875 * phase.0.max(0.)))
+                                        .bg(motion::mix(border, text, phase.0))
+                                },
+                            )
+                        })))
                         .child(
-                            Button::new("onboarding-next")
-                                .primary()
-                                .accessibility_label(next)
-                                .child(motion::slot(label, |label| {
-                                    SharedString::from(*label).into_any_element()
-                                }))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if last {
-                                        cx.emit(OnboardingEvent);
-                                    } else {
-                                        this.step += 1;
-                                        cx.notify();
-                                    }
-                                })),
+                            h_flex()
+                                .gap_2()
+                                .when(!back.is_empty(), |row| {
+                                    row.child(motion::slot(back, |_| {
+                                        Button::new("onboarding-back")
+                                            .ghost()
+                                            .label("Back")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step = this.step.saturating_sub(1);
+                                                cx.notify();
+                                            }))
+                                            .into_any_element()
+                                    }))
+                                })
+                                .child(
+                                    Button::new("onboarding-next")
+                                        .primary()
+                                        .accessibility_label(next)
+                                        .child(motion::slot(label, |label| {
+                                            SharedString::from(*label).into_any_element()
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if last {
+                                                this.start(window, cx);
+                                            } else {
+                                                this.step += 1;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
                         ),
                 ),
-        )
+            )
     }
 }

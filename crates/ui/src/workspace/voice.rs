@@ -4,14 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytesize::ByteSize;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, SharedString, Task, Window, div, px, relative, rems};
+use gpui_kit::{
+    AnyElement, Context, SharedString, Task, Window, div, px, relative, rems, rgba, svg,
+};
 
 use super::Workspace;
-use super::preferences::{Filter, row};
+use super::preferences::{Filter, group, row};
 use crate::motion;
+use crate::settings::Settings;
 use crate::style::Palette;
 use crate::voice::{self, Fetch, MODELS, Model};
 
@@ -28,6 +33,7 @@ enum State {
 pub(super) struct Voice {
     fetches: HashMap<&'static str, Arc<Fetch>>,
     installed: HashSet<&'static str>,
+    leftovers: Vec<(String, u64)>,
     ticker: Task<()>,
 }
 
@@ -44,6 +50,7 @@ impl Voice {
         Self {
             fetches: HashMap::new(),
             installed,
+            leftovers: data.map(voice::leftovers).unwrap_or_default(),
             ticker: Task::ready(()),
         }
     }
@@ -130,6 +137,72 @@ impl Workspace {
         .detach();
     }
 
+    fn discard(&mut self, data: PathBuf, name: String, cx: &mut Context<Self>) {
+        let removed = cx.background_executor().spawn(async move {
+            if let Err(error) = voice::discard(&data, &name) {
+                log::warn!("cannot remove {name}: {error:#}");
+            }
+            voice::leftovers(&data)
+        });
+        cx.spawn(async move |this, cx| {
+            let leftovers = removed.await;
+            let _ = this.update(cx, |this, cx| {
+                this.voice.leftovers = leftovers;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_leftovers(
+        &self,
+        filter: &Filter,
+        data: &Path,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let shown = self
+            .voice
+            .leftovers
+            .iter()
+            .filter(|(name, _)| filter.admits(name))
+            .map(|leftover| (leftover.0.clone(), leftover.clone()))
+            .collect();
+
+        motion::presence_list("voice-leftovers", shown, window, cx)
+            .iter()
+            .map(|phase| {
+                let (name, size) = phase.value.clone();
+                let data = data.to_owned();
+                let line = titled(name.clone(), name.contains("cohere"), palette).child(
+                    h_flex()
+                        .flex_none()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.muted)
+                                .child(ByteSize::b(size).display().si().to_string()),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("remove-leftover/{name}")))
+                                .ghost()
+                                .small()
+                                .label("Remove")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.discard(data.clone(), name.clone(), cx);
+                                })),
+                        ),
+                );
+
+                motion::row(phase, line)
+            })
+            .collect()
+    }
+
     pub(super) fn render_voice(
         &self,
         filter: &Filter,
@@ -141,22 +214,60 @@ impl Workspace {
             return div().into_any_element();
         };
 
-        v_flex()
-            .children(MODELS.iter().map(|model| {
-                let state = self.voice_state(model);
-                let shown = motion::presence_by(
-                    SharedString::from(format!("voice/{}", model.repo)),
-                    Some((discriminant(&state), state)),
-                    window,
-                    cx,
-                );
-                let data = data.clone();
-                let line = row(model.name).child(motion::slot(shown, |state| {
-                    self.render_voice_action(state, model, data.clone(), palette, cx)
-                }));
+        let installed = !self.voice.installed.is_empty();
+        let enable = row("Voice input").child(
+            Switch::new("voice-input")
+                .checked(installed && Settings::get(cx).voice)
+                .disabled(!installed)
+                .when(installed, |switch| switch.cursor_pointer())
+                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                    this.change(window, cx, |settings| settings.voice = *checked);
+                })),
+        );
 
-                self.keep(filter, model.name, line, window, cx)
-            }))
+        let models = v_flex().children(MODELS.iter().map(|model| {
+            let state = self.voice_state(model);
+            let shown = motion::presence_by(
+                SharedString::from(format!("voice/{}", model.repo)),
+                Some((discriminant(&state), state)),
+                window,
+                cx,
+            );
+            let data = data.clone();
+            let line = titled(model.name, true, palette).child(
+                motion::slot(shown, |state| {
+                    self.render_voice_action(state, model, data.clone(), palette, cx)
+                })
+                .flex_none(),
+            );
+
+            self.keep(filter, model.name, line, window, cx)
+        }));
+        let models = models.children(self.render_leftovers(filter, &data, palette, window, cx));
+        let models_open = MODELS.iter().any(|model| filter.admits(model.name))
+            || self
+                .voice
+                .leftovers
+                .iter()
+                .any(|(name, _)| filter.admits(name));
+
+        v_flex()
+            .child(group(
+                "voice-input",
+                filter.admits("Voice input"),
+                palette,
+                enable,
+                window,
+                cx,
+            ))
+            .child(group(
+                "voice-models",
+                models_open,
+                palette,
+                models,
+                window,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -246,7 +357,10 @@ impl Workspace {
                         .small()
                         .label("Remove")
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.voice.installed.len() == 1 {
+                                this.change(window, cx, |settings| settings.voice = false);
+                            }
                             this.uninstall(data.clone(), model, cx)
                         })),
                 )
@@ -256,5 +370,42 @@ impl Workspace {
 }
 
 pub(super) fn names() -> Vec<String> {
-    MODELS.iter().map(|model| model.name.to_owned()).collect()
+    std::iter::once("Voice input")
+        .chain(MODELS.iter().map(|model| model.name))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn titled(
+    name: impl Into<SharedString>,
+    logo: bool,
+    palette: &Palette,
+) -> motion::Edge<gpui_kit::Div> {
+    let name = name.into();
+    let logo = crate::assets::logo("cohere").filter(|_| logo);
+
+    motion::edge(h_flex())
+        .border_t_1()
+        .border_color(rgba(0xffffff0d))
+        .justify_between()
+        .items_center()
+        .gap_6()
+        .py_3()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .when_some(logo, |title, logo| {
+                    title.child(
+                        svg()
+                            .path(logo)
+                            .size_4()
+                            .flex_none()
+                            .text_color(palette.text),
+                    )
+                })
+                .child(div().min_w_0().truncate().child(name)),
+        )
 }

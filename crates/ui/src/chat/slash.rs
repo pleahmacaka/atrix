@@ -111,7 +111,10 @@ impl Chat {
         }
 
         if keystroke.key == "f" && modifiers.secondary(cx) && !modifiers.alt && !modifiers.shift {
-            if window.has_active_dialog(cx) || !self.claim(false, window, cx) {
+            if window.has_active_dialog(cx)
+                || crate::workspace::searching(window, cx)
+                || !self.claim(false, window, cx)
+            {
                 return false;
             }
             self.open_find(window, cx);

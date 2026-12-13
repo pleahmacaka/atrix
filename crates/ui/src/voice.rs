@@ -8,6 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod engine;
+mod listen;
+pub mod mic;
+
 const HUB: &str = "https://huggingface.co";
 
 const DONE: &str = ".complete";
@@ -22,20 +27,25 @@ pub struct Model {
     pub repo: &'static str,
     pub name: &'static str,
     pub size: &'static str,
+    pub encoder: &'static str,
+    pub decoder: &'static str,
+    pub tokens: &'static str,
 }
 
-pub const MODELS: [Model; 2] = [
-    Model {
-        repo: "CohereLabs/cohere-transcribe-2.0",
-        name: "Cohere Transcribe 2",
-        size: "4.3 GB",
-    },
-    Model {
-        repo: "CohereLabs/cohere-transcribe-2.0-nano",
-        name: "Cohere Transcribe 2 Nano",
-        size: "916 MB",
-    },
-];
+impl Model {
+    fn files(&self) -> [&'static str; 3] {
+        [self.encoder, self.decoder, self.tokens]
+    }
+}
+
+pub const MODELS: [Model; 1] = [Model {
+    repo: "csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano-int8",
+    name: "Cohere Transcribe 2 Nano",
+    size: "955 MB",
+    encoder: "cohere-encoder.int8.onnx",
+    decoder: "cohere-decoder.int8.onnx",
+    tokens: "tokens.txt",
+}];
 
 #[derive(Default)]
 pub struct Fetch {
@@ -88,11 +98,62 @@ pub fn installed(data: &Path, model: &Model) -> bool {
     folder(data, model).join(DONE).exists()
 }
 
+pub fn ready(data: &Path) -> Option<(&'static Model, PathBuf)> {
+    MODELS
+        .iter()
+        .find(|model| installed(data, model))
+        .map(|model| (model, folder(data, model)))
+}
+
 pub fn remove(data: &Path, model: &Model) -> anyhow::Result<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    engine::unload();
     match fs::remove_dir_all(folder(data, model)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
+}
+
+pub fn leftovers(data: &Path) -> Vec<(String, u64)> {
+    let known: Vec<PathBuf> = MODELS.iter().map(|model| folder(data, model)).collect();
+    let Ok(entries) = fs::read_dir(data.join("models")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, u64)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| !known.contains(&entry.path()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some((name, weight(&entry.path())))
+        })
+        .collect();
+    found.sort();
+
+    found
+}
+
+pub fn discard(data: &Path, name: &str) -> anyhow::Result<()> {
+    if Path::new(name).file_name() != Some(name.as_ref()) {
+        bail!("{name} is not a model folder");
+    }
+
+    Ok(fs::remove_dir_all(data.join("models").join(name))?)
+}
+
+fn weight(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => weight(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
+            _ => 0,
+        })
+        .sum()
 }
 
 pub fn start(data: &Path, model: &'static Model) -> Arc<Fetch> {
@@ -104,7 +165,7 @@ pub fn start(data: &Path, model: &'static Model) -> Arc<Fetch> {
     let worker = fetch.clone();
 
     std::thread::spawn(move || {
-        if let Err(error) = download(model.repo, &dir, &worker) {
+        if let Err(error) = download(model, &dir, &worker) {
             log::warn!("cannot download {}: {error:#}", model.repo);
             if let Ok(mut failed) = worker.failed.lock() {
                 *failed = Some(error.to_string());
@@ -116,15 +177,8 @@ pub fn start(data: &Path, model: &'static Model) -> Arc<Fetch> {
     fetch
 }
 
-fn wanted(entry: &Entry) -> bool {
-    entry.kind == "file"
-        && !entry.path.starts_with("assets/")
-        && !entry.path.starts_with("tests/")
-        && entry.path != "README.md"
-        && entry.path != ".gitattributes"
-}
-
-fn download(repo: &str, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
+fn download(model: &Model, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
+    let repo = model.repo;
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT))
         .timeout_per_read(Some(STALL))
@@ -137,8 +191,11 @@ fn download(repo: &str, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
         .read_to_string()?;
     let files: Vec<Entry> = serde_json::from_str::<Vec<Entry>>(&listing)?
         .into_iter()
-        .filter(wanted)
+        .filter(|entry| entry.kind == "file" && model.files().contains(&entry.path.as_str()))
         .collect();
+    if files.len() != model.files().len() {
+        bail!("{repo} is missing model files");
+    }
     fetch
         .total
         .store(files.iter().map(|file| file.size).sum(), Ordering::Relaxed);
