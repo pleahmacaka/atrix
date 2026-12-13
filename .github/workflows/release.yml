@@ -2,7 +2,12 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 permissions:
   contents: write
@@ -10,9 +15,11 @@ permissions:
 env:
   GH_TOKEN: ${{ github.token }}
   TAG: ${{ github.ref_name }}
+  TAGGED: ${{ github.ref_type == 'tag' }}
 
 jobs:
   release:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -20,13 +27,15 @@ jobs:
 
   windows:
     needs: release
+    if: ${{ !cancelled() && needs.release.result != 'failure' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - run: rustup update stable --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo build --release --locked -p atrix
-      - shell: pwsh
+      - if: env.TAGGED == 'true'
+        shell: pwsh
         run: |
           $zip = "atrix-$env:TAG-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path target/release/atrix.exe -DestinationPath $zip
@@ -34,6 +43,7 @@ jobs:
 
   android:
     needs: release
+    if: ${{ !cancelled() && needs.release.result != 'failure' }}
     runs-on: windows-latest
     defaults:
       run:
@@ -49,11 +59,14 @@ jobs:
           rustup default stable
           rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@v2.9.3
-      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-ndk@4.1.2
       - run: |
           $env:ANDROID_NDK_HOME = $env:ANDROID_NDK_LATEST_HOME
           cargo ndk -t arm64-v8a -P 26 -o apps/mobile/android/app/src/main/jniLibs build --release --locked -p atrix-mobile
-      - working-directory: apps/mobile/android
+      - if: env.TAGGED == 'true'
+        working-directory: apps/mobile/android
         run: |
           ./gradlew.bat assembleDebug -Pabis=arm64-v8a
           $apk = "atrix-$env:TAG-android-arm64.apk"
