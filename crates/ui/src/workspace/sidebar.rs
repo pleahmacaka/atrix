@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, SharedString, SpringAnimationElement, Stateful, Window, div, px,
+    AnyElement, Context, Div, Hsla, SharedString, SpringAnimationElement, Stateful, Window, div, px,
 };
 
 use super::{MOBILE, Page, Section, Workspace};
@@ -18,14 +18,15 @@ impl Workspace {
     pub(super) fn render_sidebar(
         &self,
         full: bool,
+        surface: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::of(cx);
 
         if full {
-            let pinned = self.render_pinned(window, cx);
-            let list = self.render_list(true, window, cx);
+            let pinned = self.render_pinned(surface, window, cx);
+            let list = self.render_list(true, surface, window, cx);
 
             return v_flex()
                 .size_full()
@@ -122,12 +123,12 @@ impl Workspace {
             cx,
         );
         let mut sessions = modes.iter().any(|phase| phase.value.is_none()).then(|| {
-            let pinned = self.render_pinned(window, cx);
+            let pinned = self.render_pinned(surface, window, cx);
             v_flex()
                 .size_full()
                 .children(pinned.map(|pinned| pinned.pt_3()))
                 .child(self.sessions_header(&palette, cx))
-                .child(self.render_list(false, window, cx))
+                .child(self.render_list(false, surface, window, cx))
                 .into_any_element()
         });
         let middle = motion::stage(modes, |section| match section {
@@ -245,6 +246,9 @@ impl Workspace {
                     .text_sm()
                     .child(SharedString::from(name)),
             )
+            .when(cfg!(debug_assertions), |row| {
+                row.child(crate::agents::plan("dev", &palette, cx))
+            })
             .child(
                 Icon::new(IconName::Settings)
                     .size_4()

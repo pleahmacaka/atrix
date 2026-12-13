@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use acp_room::event::{Down, Event, Participant, text_of};
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema,
@@ -63,6 +65,9 @@ pub struct Transcript {
     pub me: Option<String>,
     pub running: bool,
     message: Option<MessageId>,
+    tools: HashMap<String, usize>,
+    asks: Vec<usize>,
+    dirty: Option<usize>,
 }
 
 impl Transcript {
@@ -104,7 +109,7 @@ impl Transcript {
                 if !names.is_empty() {
                     text.push_str(&format!("\n\nAttached: {}", names.join(", ")));
                 }
-                self.items.push(Item::User(text));
+                self.push(Item::User(text));
             }
             Event::Message {
                 from: Participant::Agent(_),
@@ -117,6 +122,7 @@ impl Transcript {
                     .rposition(|item| matches!(item, Item::User(_)))
                     .map_or(0, |ix| ix + 1);
                 let mut streamed = String::new();
+                self.touch(start);
                 for item in &mut self.items[start..] {
                     if let Item::Agent {
                         text: part,
@@ -130,7 +136,7 @@ impl Transcript {
 
                 let rest = text.strip_prefix(streamed.as_str()).unwrap_or(&text).trim();
                 if !rest.is_empty() {
-                    self.items.push(Item::Agent {
+                    self.push(Item::Agent {
                         text: rest.to_owned(),
                         live: false,
                     });
@@ -144,12 +150,8 @@ impl Transcript {
             Event::AgentUpdate { update, .. } => self.update(update, true),
             Event::TurnEnd { .. } => {
                 self.running = false;
-                for item in &mut self.items {
-                    if let Item::Permission { answered, .. } | Item::Question { answered, .. } =
-                        item
-                    {
-                        *answered = true;
-                    }
+                for ix in std::mem::take(&mut self.asks) {
+                    self.answer(ix);
                 }
             }
             Event::PermissionAsk { id, req, .. } => self.ask(id, req),
@@ -160,16 +162,55 @@ impl Transcript {
             | Event::QuestionAnswer {
                 id: answered_id, ..
             } => {
-                for item in &mut self.items {
-                    if let Item::Permission { id, answered, .. }
-                    | Item::Question { id, answered, .. } = item
-                        && *id == answered_id
-                    {
-                        *answered = true;
-                    }
+                let asked = self.asks.iter().position(|&ix| {
+                    matches!(
+                        &self.items[ix],
+                        Item::Permission { id, .. } | Item::Question { id, .. } if *id == answered_id
+                    )
+                });
+                if let Some(at) = asked {
+                    let ix = self.asks.remove(at);
+                    self.answer(ix);
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> Option<usize> {
+        self.dirty.take()
+    }
+
+    fn touch(&mut self, ix: usize) {
+        self.dirty = Some(self.dirty.map_or(ix, |dirty| dirty.min(ix)));
+    }
+
+    fn push(&mut self, item: Item) {
+        let ix = self.items.len();
+        match &item {
+            Item::Tool { id, .. } => {
+                self.tools.insert(id.clone(), ix);
+            }
+            Item::Permission { .. } | Item::Question { .. } => self.asks.push(ix),
+            _ => {}
+        }
+        self.touch(ix);
+        self.items.push(item);
+    }
+
+    fn last(&mut self) -> Option<&mut Item> {
+        let ix = self.items.len().checked_sub(1)?;
+        self.touch(ix);
+
+        self.items.last_mut()
+    }
+
+    fn answer(&mut self, ix: usize) {
+        self.touch(ix);
+        if let Some(Item::Permission { answered, .. } | Item::Question { answered, .. }) =
+            self.items.get_mut(ix)
+        {
+            *answered = true;
         }
     }
 
@@ -185,7 +226,7 @@ impl Transcript {
 
     fn ask(&mut self, id: String, req: RequestPermissionRequest) {
         let title = req.tool_call.fields.title.clone().unwrap_or_default();
-        self.items.push(Item::Permission {
+        self.push(Item::Permission {
             id,
             title,
             options: req.options,
@@ -203,7 +244,7 @@ impl Transcript {
                 .collect(),
             _ => Vec::new(),
         };
-        self.items.push(Item::Question {
+        self.push(Item::Question {
             id,
             message: req.message,
             fields,
@@ -215,12 +256,12 @@ impl Transcript {
         match update {
             SessionUpdate::UserMessageChunk(chunk) => {
                 let text = block_text(&chunk.content);
-                match (room_prompt(&text), self.items.last_mut()) {
+                match (room_prompt(&text), self.last()) {
                     (None, Some(Item::User(last))) if !live => {
                         last.push('\n');
                         last.push_str(text.trim_end());
                     }
-                    (prompt, _) => self.items.push(Item::User(
+                    (prompt, _) => self.push(Item::User(
                         prompt.unwrap_or_else(|| without_mentions(text.trim_end())),
                     )),
                 }
@@ -228,20 +269,20 @@ impl Transcript {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 let same = self.continues(chunk.message_id);
                 let text = block_text(&chunk.content);
-                match self.items.last_mut() {
+                match self.last() {
                     Some(Item::Agent {
                         text: last,
                         live: was,
                     }) if *was == live && same => last.push_str(&text),
-                    _ => self.items.push(Item::Agent { text, live }),
+                    _ => self.push(Item::Agent { text, live }),
                 }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 let same = self.continues(chunk.message_id);
                 let text = block_text(&chunk.content);
-                match self.items.last_mut() {
+                match self.last() {
                     Some(Item::Thought(last)) if same => last.push_str(&text),
-                    _ => self.items.push(Item::Thought(text)),
+                    _ => self.push(Item::Thought(text)),
                 }
             }
             SessionUpdate::ToolCall(call) => {
@@ -253,7 +294,7 @@ impl Transcript {
                 };
                 match self.tool(&id) {
                     Some(item) => *item = tool,
-                    None => self.items.push(tool),
+                    None => self.push(tool),
                 }
             }
             SessionUpdate::ToolCallUpdate(next) => {
@@ -283,10 +324,10 @@ impl Transcript {
     }
 
     fn tool(&mut self, wanted: &str) -> Option<&mut Item> {
-        self.items
-            .iter_mut()
-            .rev()
-            .find(|item| matches!(item, Item::Tool { id, .. } if id == wanted))
+        let ix = *self.tools.get(wanted)?;
+        self.touch(ix);
+
+        self.items.get_mut(ix)
     }
 }
 

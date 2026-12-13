@@ -1,7 +1,9 @@
 mod commands;
 mod devices;
 mod finder;
+mod keys;
 mod outdated;
+mod pairing;
 mod panes;
 mod preferences;
 mod sessions;
@@ -31,8 +33,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, AnyElement, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Image,
-    ImageFormat, KeyDownEvent, ObjectFit, SharedString, StyleRefinement, Subscription,
+    AnimationExt, AnyElement, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Hsla,
+    Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription,
     UniformListScrollHandle, Window, div, img, px,
 };
 
@@ -91,6 +93,7 @@ pub struct Workspace {
     pairing_note: Option<SharedString>,
     setup_note: Option<SharedString>,
     section_open: bool,
+    settings_filter: Entity<InputState>,
     seen: Seen,
     collapsed: HashSet<String>,
     roster: Vec<Member>,
@@ -106,7 +109,7 @@ pub struct Workspace {
     closing: Vec<Closing>,
     autoscroll: Option<Autoscroll>,
     upgrade: Option<Upgrade>,
-    voice: HashMap<&'static str, Arc<crate::voice::Fetch>>,
+    voice: voice::Voice,
     compose: Option<Entity<Compose>>,
     compose_subscription: Option<Subscription>,
     agents: Rc<Vec<Agent>>,
@@ -119,6 +122,7 @@ impl Workspace {
         let search = cx.new(|cx| CommandState::new(window, cx));
         let link = cx.new(|cx| menu::field("atrix://...", window, cx));
         let device_link = cx.new(|cx| menu::field("atrix://...", window, cx));
+        let settings_filter = cx.new(|cx| menu::field("Filter", window, cx));
         let settings = Settings::get(cx).clone();
         let opacity = cx.new(|_| {
             SliderState::new()
@@ -185,6 +189,12 @@ impl Workspace {
                     this.add_device(window, cx);
                 }
             }),
+            cx.subscribe(&settings_filter, |this, _, event, cx| {
+                if let InputEvent::Change = event {
+                    this.follow_filter(cx);
+                    cx.notify();
+                }
+            }),
         ];
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -210,6 +220,7 @@ impl Workspace {
             pairing_note: None,
             setup_note: None,
             section_open: false,
+            settings_filter,
             seen: Seen::load(cx.global::<Profile>().data_dir.as_ref()),
             collapsed: HashSet::new(),
             roster: Vec::new(),
@@ -225,7 +236,7 @@ impl Workspace {
             closing: Vec::new(),
             autoscroll: None,
             upgrade: None,
-            voice: HashMap::new(),
+            voice: voice::Voice::new(cx.global::<Profile>().data_dir.as_deref()),
             compose: None,
             compose_subscription: None,
             agents: Rc::new(Vec::new()),
@@ -437,7 +448,10 @@ impl Workspace {
                 let chats = motion::presence_by("chat", current, window, cx);
 
                 motion::stage(chats, |chat| {
-                    chat.update(cx, |chat, cx| chat.set_back(back, cx));
+                    chat.update(cx, |chat, cx| {
+                        chat.set_back(back, cx);
+                        chat.set_shared(false, cx);
+                    });
                     chat.clone()
                         .cached(StyleRefinement::default().size_full())
                         .into_any_element()
@@ -535,21 +549,9 @@ impl Workspace {
             .bg(palette.window)
             .text_color(palette.text);
 
+        let root = self.keys(root, cx);
         let root = if MOBILE {
-            root.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key != "escape" || this.remote.is_none() {
-                    return;
-                }
-                match this.page {
-                    Page::Home => return,
-                    Page::Settings(_) if this.section_open => {
-                        this.section_open = false;
-                        cx.notify();
-                    }
-                    _ => this.show(Page::Home, cx),
-                }
-                cx.stop_propagation();
-            }))
+            root
         } else {
             root.child(self.render_title_bar(window, cx))
         };
@@ -579,6 +581,11 @@ impl Workspace {
             }));
 
         self.expire_panes(window, cx.reduce_motion());
+        let filtering = wide && matches!(self.page, Page::Settings(_));
+        if !filtering && !self.settings_filter.read(cx).value().is_empty() {
+            self.settings_filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         let connected = self.remote.is_some();
         if connected && self.compose.is_none() && !self.devices.is_empty() {
             self.ensure_compose(window, cx);
@@ -605,7 +612,7 @@ impl Workspace {
         if !wide {
             return motion::stage(pages, |page| {
                 let body = match page {
-                    Page::Home => self.render_sidebar(true, window, cx),
+                    Page::Home => self.render_sidebar(true, palette.panel, window, cx),
                     _ => self.render_page(page, true, window, cx),
                 };
                 div()
@@ -620,23 +627,29 @@ impl Workspace {
         let page = motion::stage(pages, |page| self.render_stage(page, window, cx));
         let peeking = !self.sidebar && self.peek;
         let peeks = motion::presence("peek", peeking.then_some(()), window, cx);
-        let docked =
-            (self.sidebar || peeks.is_empty()).then(|| self.render_sidebar(false, window, cx));
+        let docked = (self.sidebar || peeks.is_empty())
+            .then(|| self.render_sidebar(false, palette.window, window, cx));
         let width = self.sidebar_width;
+        let solid = Hsla {
+            a: 1.,
+            ..palette.window
+        }
+        .blend(palette.panel);
         let peek = peeks.last().map(|phase| {
+            let shift = (1. - phase.level) * -12.;
             div()
                 .id("peek")
                 .occlude()
                 .absolute()
                 .top_0()
-                .left_1p5()
+                .left(px(6. + shift))
                 .bottom_1p5()
                 .w(px(width))
                 .rounded_xl()
                 .border_1()
                 .border_color(palette.border)
-                .bg(palette.panel)
-                .shadow_lg()
+                .bg(solid)
+                .shadow_2xl()
                 .overflow_hidden()
                 .opacity(phase.level)
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -646,9 +659,7 @@ impl Workspace {
                     }
                     cx.notify();
                 }))
-                .when(!self.sidebar, |peek| {
-                    peek.child(self.render_sidebar(false, window, cx))
-                })
+                .child(self.render_sidebar(false, solid, window, cx))
         });
         let edge = self.sidebar.then(|| {
             gpui_kit::base::resize_handle::<SidebarEdge, SidebarEdge>(
@@ -706,16 +717,29 @@ impl Workspace {
     }
 
     fn render_stage(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let target = match page {
-            Page::Chat(_) if self.paned() => return self.render_panes(window, cx),
-            _ if *page != self.page => return self.render_page(page, false, window, cx),
-            Page::Chat(chat) => Some(chat.entity_id()),
-            _ => None,
-        };
-        let content = self.render_page(page, false, window, cx);
+        let composer = self.render_shared_composer(page, window, cx);
+        let content = match page {
+            Page::Chat(_) if self.paned() => self.render_panes(window, cx),
+            _ => {
+                let target = match page {
+                    Page::Chat(chat) => Some(chat.entity_id()),
+                    _ => None,
+                };
+                let content = self.render_page(page, false, window, cx);
 
-        self.drop_target(target, content, window, cx)
-            .into_any_element()
+                self.drop_target(target, content, window, cx)
+                    .into_any_element()
+            }
+        };
+
+        match composer {
+            Some(composer) => v_flex()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(content))
+                .child(composer)
+                .into_any_element(),
+            None => content,
+        }
     }
 }
 

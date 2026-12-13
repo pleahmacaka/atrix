@@ -184,7 +184,7 @@ impl Onboarding {
                     .into_any_element()
             }));
 
-        smooth::region("onboarding-scroll", body, window, cx)
+        smooth::region("onboarding-scroll", body, window, cx).surface(Palette::new(None).panel)
     }
 }
 

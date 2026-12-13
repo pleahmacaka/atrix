@@ -2,9 +2,12 @@ mod ask;
 mod attach;
 mod blocks;
 mod draft;
+mod find;
+mod outbox;
 mod rail;
 mod seek;
 mod slash;
+mod title;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -13,31 +16,34 @@ use acp_room::event::{Down, Event, Participant};
 use acp_room::link::RoomSender;
 use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigOptionValue, SessionUpdate};
 use atrix_client::{Remote, SessionEntry};
-use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
+use futures::{FutureExt, StreamExt};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AsyncApp, Context, Div, Entity, EventEmitter, ExternalPaths, Focusable, FollowMode,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, SharedString, Subscription, Task,
-    WeakEntity, Window, div, px, rems,
+    AnyElement, App, AsyncApp, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, FollowMode, ListAlignment, ListState, MouseButton, MouseDownEvent, SharedString,
+    Subscription, Task, WeakEntity, Window, div, px, rems,
 };
 
 use self::ask::Answers;
 use self::attach::Attachment;
+use self::find::Find;
+use self::outbox::Outbox;
 use self::rail::Marker;
 use self::seek::Seek;
 use self::slash::Slash;
+use self::title::Naming;
 use crate::autoscroll::{self, Autoscroll};
 use crate::settings::Settings;
-use crate::style::{Palette, badge};
-use crate::transcript::{Item, Transcript};
+use crate::style::Palette;
+use crate::transcript::Transcript;
 use crate::workspace::header;
 use crate::{Profile, compose, spawn};
 use crate::{menu, motion, options, smooth};
@@ -48,11 +54,16 @@ const SETTLE: Duration = Duration::from_millis(400);
 
 const RELOAD_LIMIT: Duration = Duration::from_secs(20);
 
+const BATCH: usize = 4096;
+
+const TICK: Duration = Duration::from_secs(1);
+
 type Frames = mpsc::UnboundedReceiver<Down>;
 
 pub enum ChatEvent {
     Back,
     Closed,
+    Renamed,
 }
 
 pub struct Chat {
@@ -64,7 +75,7 @@ pub struct Chat {
     input: Entity<InputState>,
     list: ListState,
     blocks: Vec<usize>,
-    measured: Vec<Item>,
+    extent: usize,
     markers: Vec<Marker>,
     generation: u64,
     stamp: Option<String>,
@@ -78,11 +89,20 @@ pub struct Chat {
     open: HashSet<usize>,
     answers: Answers,
     back: bool,
+    shared: bool,
     opened: Option<Instant>,
     born: HashMap<usize, Instant>,
     autoscroll: Option<Autoscroll>,
     slash: Slash,
     queued: Option<String>,
+    outbox: Outbox,
+    started: Option<Instant>,
+    ticker: Task<()>,
+    naming: Option<Naming>,
+    retitling: bool,
+    title_failed: Option<SharedString>,
+    find: Option<Find>,
+    anchor: FocusHandle,
     kept: Task<()>,
     _subscription: Subscription,
     _intercept: Subscription,
@@ -101,6 +121,7 @@ impl Chat {
         let subscription =
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::Focus => this.recent(cx),
                 InputEvent::Change => {
                     this.slash.pick = 0;
                     this.keep(cx);
@@ -123,7 +144,7 @@ impl Chat {
                         this.room = Some(room);
                         this.opened = Some(Instant::now());
                         if let Some(text) = this.queued.take() {
-                            this.post(text, cx);
+                            this.post(text, Vec::new(), cx);
                         }
                         cx.notify();
                     });
@@ -160,7 +181,7 @@ impl Chat {
                 list
             },
             blocks: Vec::new(),
-            measured: Vec::new(),
+            extent: 0,
             markers: Vec::new(),
             generation: 0,
             stamp: None,
@@ -174,11 +195,20 @@ impl Chat {
             open: HashSet::new(),
             answers: Answers::default(),
             back: false,
+            shared: false,
             opened: None,
             born: HashMap::new(),
             autoscroll: None,
             slash: Slash::default(),
             queued: None,
+            outbox: Outbox::default(),
+            started: None,
+            ticker: Task::ready(()),
+            naming: None,
+            retitling: false,
+            title_failed: None,
+            find: None,
+            anchor: cx.focus_handle(),
             kept: Task::ready(()),
             _subscription: subscription,
             _intercept: intercept,
@@ -195,31 +225,18 @@ impl Chat {
         cx: &mut AsyncApp,
     ) {
         while let Some(frame) = frames.next().await {
+            let mut batch = vec![frame];
+            while batch.len() < BATCH {
+                match frames.next().now_or_never() {
+                    Some(Some(frame)) => batch.push(frame),
+                    _ => break,
+                }
+            }
             let current = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return false;
                 }
-                this.heard = Instant::now();
-                let ours = this.transcript.running;
-                let configured = matches!(
-                    &frame,
-                    Down::Envelope(envelope) if matches!(
-                        envelope.event,
-                        Event::AgentUpdate {
-                            update: SessionUpdate::ConfigOptionUpdate(_),
-                            ..
-                        }
-                    )
-                );
-                this.transcript.apply(frame);
-                if configured {
-                    Settings::remember(&this.entry.harness, &this.transcript.options, cx);
-                }
-                if ours || this.transcript.running {
-                    this.stamp = None;
-                }
-                this.relist();
-                cx.notify();
+                this.receive(batch, cx);
 
                 true
             });
@@ -227,6 +244,63 @@ impl Chat {
                 break;
             }
         }
+    }
+
+    fn receive(&mut self, batch: Vec<Down>, cx: &mut Context<Self>) {
+        self.heard = Instant::now();
+        let mut configured = false;
+        let mut ended = false;
+
+        for frame in batch {
+            let ours = self.transcript.running;
+            configured |= matches!(
+                &frame,
+                Down::Envelope(envelope) if matches!(
+                    envelope.event,
+                    Event::AgentUpdate {
+                        update: SessionUpdate::ConfigOptionUpdate(_),
+                        ..
+                    }
+                )
+            );
+            self.transcript.apply(frame);
+            let running = self.transcript.running;
+            if ours || running {
+                self.stamp = None;
+            }
+            if running && !ours {
+                self.started = Some(Instant::now());
+                self.tick(cx);
+            }
+            if !running {
+                self.started = None;
+            }
+            ended |= ours && !running;
+        }
+
+        if configured {
+            Settings::remember(&self.entry.harness, &self.transcript.options, cx);
+        }
+        self.relist();
+        if ended {
+            self.flush(cx);
+        }
+        cx.notify();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let running = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.transcript.running
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        });
     }
 
     // a harness CLI in a terminal writes the same session, and only reloading the transcript shows its turns
@@ -326,10 +400,15 @@ impl Chat {
             let swapped = this.update(cx, |this, cx| {
                 this.room = Some(room);
                 this.transcript = staged;
+                this.started = this.transcript.running.then(Instant::now);
+                if this.started.is_some() {
+                    this.tick(cx);
+                }
                 this.relist();
                 this.reloading = false;
                 this.reload_cost = started.elapsed();
                 this.heard = Instant::now();
+                this.flush(cx);
                 cx.notify();
             });
             if swapped.is_ok() {
@@ -373,6 +452,9 @@ impl Chat {
     }
 
     pub fn sync(&mut self, sessions: &[SessionEntry]) {
+        if self.retitling {
+            return;
+        }
         if let Some(entry) = sessions
             .iter()
             .find(|entry| entry.harness == self.entry.harness && entry.id == self.entry.id)
@@ -381,11 +463,43 @@ impl Chat {
         }
     }
 
+    pub fn set_shared(&mut self, shared: bool, cx: &mut Context<Self>) {
+        if self.shared != shared {
+            self.shared = shared;
+            cx.notify();
+        }
+    }
+
+    pub fn composing(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window)
+    }
+
+    pub fn render_shared_composer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::of(cx);
+
+        div()
+            .relative()
+            .w_full()
+            .px_6()
+            .children(self.render_commands(true, &palette, window, cx))
+            .child(self.render_outbox(true, &palette, window, cx))
+            .child(self.render_composer(&palette, window, cx))
+            .into_any_element()
+    }
+
     pub fn set_back(&mut self, back: bool, cx: &mut Context<Self>) {
         if self.back != back {
             self.back = back;
             cx.notify();
         }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn me(&self, cx: &Context<Self>) -> String {
@@ -397,7 +511,7 @@ impl Chat {
 
     pub fn queue(&mut self, text: String, cx: &mut Context<Self>) {
         if self.room.is_some() {
-            self.post(text, cx);
+            self.post(text, Vec::new(), cx);
         } else {
             self.queued = Some(text);
         }
@@ -431,38 +545,42 @@ impl Chat {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        if self.post(text, cx) {
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.keep(cx);
+        if self.room.is_none() || (text.is_empty() && self.attachments.is_empty()) {
+            return;
         }
+
+        let attachments = std::mem::take(&mut self.attachments);
+        if self.transcript.running || !self.outbox.is_empty() {
+            self.outbox.push(text, attachments);
+            self.flush(cx);
+        } else {
+            self.post(text, attachments, cx);
+            self.numbered = 0;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.keep(cx);
+        cx.notify();
     }
 
-    fn post(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+    fn post(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         let Some(room) = &self.room else {
-            return false;
+            return;
         };
-        if (text.is_empty() && self.attachments.is_empty()) || self.transcript.running {
-            return false;
+        if text.is_empty() && attachments.is_empty() {
+            return;
         }
 
         let agent = self.agent();
         let content = std::iter::once(format!("@{agent} {text}").into())
-            .chain(
-                self.attachments
-                    .drain(..)
-                    .map(|attachment| attachment.block),
-            )
+            .chain(attachments.into_iter().map(|attachment| attachment.block))
             .collect();
-        self.numbered = 0;
         room.send(Event::Message {
             from: Participant::Human(self.me(cx)),
             content,
         });
         self.seek_end(cx);
         cx.notify();
-
-        true
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -481,46 +599,6 @@ impl Chat {
             self.list
                 .scroll_by(delta.clamp(-current, (max - current).max(px(0.))));
         }
-    }
-
-    fn render_title(&self, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let folder = self.entry.folder();
-        let label = motion::presence("title", Some(self.entry.label()), window, cx);
-
-        h_flex()
-            .gap_2()
-            .min_w_0()
-            .when(self.back, |row| {
-                row.child(
-                    Button::new("back")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::ArrowLeft))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Back))),
-                )
-            })
-            .child(badge(&folder, &self.entry.harness))
-            .when(!self.back, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_color(palette.muted)
-                        .child(SharedString::from(folder.clone())),
-                )
-                .child(div().flex_none().text_color(palette.muted).child("/"))
-            })
-            .child(
-                motion::slot(label, |label| {
-                    div()
-                        .truncate()
-                        .child(SharedString::from(label.clone()))
-                        .into_any_element()
-                })
-                .min_w_0()
-                .overflow_hidden()
-                .font_semibold(),
-            )
     }
 
     fn render_composer(
@@ -651,7 +729,9 @@ impl Render for Chat {
         let title = self.render_title(&palette, window, cx);
         let transcript = self.render_transcript(&palette, window, cx);
         let rail = self.render_rail(&palette, window, cx);
-        let commands = self.render_commands(&palette, window, cx);
+        let commands = self.render_commands(!self.shared, &palette, window, cx);
+        let outbox = self.render_outbox(!self.shared, &palette, window, cx);
+        let finder = self.render_find(&palette, window, cx);
         let autoscroll = autoscroll::overlay(
             self.autoscroll.as_ref(),
             cx.entity().downgrade(),
@@ -665,7 +745,7 @@ impl Render for Chat {
             .and_then(|index| Some((index, self.transcript.items.get(index)?.clone())));
         let docked = motion::presence_by(
             "dock",
-            Some((ask.as_ref().map(|(index, _)| *index), ask)),
+            (ask.is_some() || !self.shared).then(|| (ask.as_ref().map(|(index, _)| *index), ask)),
             window,
             cx,
         );
@@ -675,8 +755,9 @@ impl Render for Chat {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach(attach::files(paths), window, cx);
             }))
+            .child(div().absolute().size_0().track_focus(&self.anchor))
             .children(autoscroll)
-            .child(header(title.flex_1()))
+            .child(header(title.flex_1()).h_10())
             .child(
                 div()
                     .id("transcript")
@@ -692,6 +773,7 @@ impl Render for Chat {
                     )
                     .child(transcript)
                     .children(rail)
+                    .child(finder)
                     .vertical_scrollbar(&self.list),
             )
             .child(
@@ -705,6 +787,7 @@ impl Render for Chat {
                     .pb_3()
                     .relative()
                     .children(commands)
+                    .child(outbox)
                     .child(motion::dock(docked, |ask| match ask {
                         Some((index, item)) => {
                             let card = div()
@@ -716,6 +799,7 @@ impl Render for Chat {
                                 .children(self.render_ask(*index, item, &palette, window, cx));
 
                             smooth::region(("ask-scroll", *index), card, window, cx)
+                                .surface(palette.raised)
                                 .into_any_element()
                         }
                         None => self.render_composer(&palette, window, cx),

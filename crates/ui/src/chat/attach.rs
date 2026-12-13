@@ -49,6 +49,10 @@ impl Attachment {
         }
     }
 
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(super) fn revive(self) -> Self {
         Self::new(self.id, self.tag, self.name, self.block)
     }

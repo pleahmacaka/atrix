@@ -467,6 +467,20 @@ impl Remote {
         Ok(())
     }
 
+    pub async fn retitle(&self, entry: &SessionEntry, title: &str) -> anyhow::Result<()> {
+        self.ask(
+            "retitle",
+            &[
+                ("harness", &entry.harness),
+                ("id", &entry.id),
+                ("title", title),
+            ],
+        )
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn open(
         &self,
         entry: &SessionEntry,

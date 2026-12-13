@@ -5,9 +5,9 @@ use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, SharedString, Window, div};
+use gpui_kit::{AnyElement, App, Context, SharedString, WeakEntity, Window, div, rems};
 
-use super::Workspace;
+use super::{Workspace, outdated, titlebar};
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::{Runtime, motion, update};
@@ -133,7 +133,7 @@ impl Workspace {
         .into_any_element()
     }
 
-    fn upgrade_clicked(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn upgrade_clicked(&mut self, cx: &mut Context<Self>) {
         match self.upgrade {
             Some(Upgrade::Installed(_)) => cx.restart(),
             _ => self.install_update(true, cx),
@@ -170,4 +170,68 @@ impl Workspace {
         })
         .detach();
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Update,
+    Busy,
+    Restart,
+    Retry,
+}
+
+pub(super) fn item(
+    upgrade: &Upgrade,
+    view: &WeakEntity<Workspace>,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let accent = cx.theme().primary;
+    let (detail, action) = match upgrade {
+        Upgrade::Ready(version) => (Some(version.clone()), Action::Update),
+        Upgrade::Installing => (None, Action::Busy),
+        Upgrade::Installed(version) => (Some(version.clone()), Action::Restart),
+        Upgrade::Failed(error) => (Some(error.clone()), Action::Retry),
+    };
+    let actions = motion::presence("inbox-app-action", Some(action), window, cx);
+    let muted = palette.muted;
+    let view = view.clone();
+    let side = motion::slot(actions, move |action| {
+        let (name, tip) = match action {
+            Action::Busy => {
+                return div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(ShimmerText::new("Downloading"))
+                    .into_any_element();
+            }
+            Action::Update => (IconName::ArrowDown, "Update"),
+            Action::Restart => (IconName::RotateCw, "Restart"),
+            Action::Retry => (IconName::RotateCw, "Retry"),
+        };
+        let view = view.clone();
+        outdated::icon("inbox-app".into(), name, tip)
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| this.upgrade_clicked(cx));
+            })
+            .into_any_element()
+    });
+    let icon = div()
+        .flex_none()
+        .size(rems(1.5))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(accent.opacity(0.16))
+        .text_color(accent.blend(palette.text.opacity(0.45)))
+        .child(Icon::new(IconName::ArrowDown).size_3p5());
+
+    titlebar::entry(
+        icon.into_any_element(),
+        "Atrix update".into(),
+        titlebar::detail("inbox-app-detail".into(), detail, palette, window, cx),
+        Some(side.into_any_element()),
+    )
 }

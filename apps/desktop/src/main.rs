@@ -12,9 +12,13 @@ use atrix_ui::Profile;
 use gpui_kit::{Bounds, px, size};
 
 #[cfg(windows)]
+mod instance;
+#[cfg(windows)]
 mod tray;
 
 const HOST_FLAG: &str = "--host";
+
+const QUIT: &str = "quit";
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -38,9 +42,21 @@ fn main() -> anyhow::Result<()> {
         return runtime.block_on(serve(dir, token, me));
     }
 
+    #[cfg(windows)]
+    if !instance::claim() {
+        instance::raise();
+        return Ok(());
+    }
+    let marker = dir.join(QUIT);
+    if let Err(error) = std::fs::remove_file(&marker)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("cannot clear the quit marker: {error:#}");
+    }
+
     let local = runtime.block_on(connect(&dir, &token))?;
     let stopping = Arc::new(AtomicBool::new(false));
-    runtime.spawn(keep_host(dir.clone(), token.clone(), stopping.clone()));
+    let watcher = runtime.spawn(keep_host(dir.clone(), token.clone(), stopping.clone()));
     atrix_client::route_through(PORT, token);
     let pairing = Some(local.link());
     let handle = runtime.handle().clone();
@@ -50,9 +66,16 @@ fn main() -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(atrix_ui::Assets)
         .run(move |cx| {
+            cx.spawn(async move |cx| {
+                if watcher.await.is_ok() {
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+
             cx.on_app_quit(move |cx| {
                 stopping.store(true, Ordering::Relaxed);
-                if !atrix_ui::Settings::get(cx).background {
+                if !atrix_ui::Settings::get(cx).background && !marker.exists() {
                     let host = host.clone();
                     let ended = quitting.block_on(async move {
                         tokio::time::timeout(Duration::from_secs(3), host.quit()).await
@@ -88,7 +111,11 @@ fn main() -> anyhow::Result<()> {
 
 async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()> {
     #[cfg(windows)]
-    tray::spawn(tokio::runtime::Handle::current(), token.clone());
+    let tray = tray::spawn(
+        tokio::runtime::Handle::current(),
+        token.clone(),
+        dir.clone(),
+    );
     let host = atrix_host::start(atrix_host::Config {
         port: PORT,
         token,
@@ -99,6 +126,8 @@ async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()>
     })
     .await?;
     host.stopped().await;
+    #[cfg(windows)]
+    tray.close();
 
     Ok(())
 }
@@ -129,6 +158,9 @@ async fn keep_host(dir: PathBuf, token: String, stopping: Arc<AtomicBool>) {
         tokio::time::sleep(HOST_WATCH).await;
         if stopping.load(Ordering::Relaxed) || up().await || stopping.load(Ordering::Relaxed) {
             continue;
+        }
+        if dir.join(QUIT).exists() {
+            return;
         }
 
         log::warn!("the local host stopped, starting it again");

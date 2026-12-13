@@ -1,11 +1,17 @@
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use atrix_client::PORT;
 use tokio::runtime::Handle;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_QUIT,
 };
 
 const SIZE: u32 = 32;
@@ -14,15 +20,39 @@ const SAMPLES: u32 = 4;
 
 const ACCENT: [f32; 3] = [59., 130., 246.];
 
-pub fn spawn(runtime: Handle, token: String) {
-    std::thread::spawn(move || {
-        if let Err(error) = run(runtime, token) {
+const DEBOUNCE: Duration = Duration::from_millis(800);
+
+pub struct Tray {
+    thread: JoinHandle<()>,
+    id: Option<u32>,
+}
+
+impl Tray {
+    pub fn close(self) {
+        if let Some(id) = self.id {
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+        }
+        if self.thread.join().is_err() {
+            log::warn!("the tray thread panicked");
+        }
+    }
+}
+
+pub fn spawn(runtime: Handle, token: String, dir: PathBuf) -> Tray {
+    let (ready, started) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        if let Err(error) = run(runtime, token, dir, ready) {
             log::warn!("cannot show the tray icon: {error:#}");
         }
     });
+
+    Tray {
+        thread,
+        id: started.recv().ok(),
+    }
 }
 
-fn run(runtime: Handle, token: String) -> anyhow::Result<()> {
+fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<u32>) -> anyhow::Result<()> {
     let open = MenuItem::new("Open Atrix", true, None);
     let quit = MenuItem::new("Quit Atrix", true, None);
     let menu = Menu::with_items(&[&open, &quit])?;
@@ -32,6 +62,7 @@ fn run(runtime: Handle, token: String) -> anyhow::Result<()> {
         .with_tooltip("Atrix")
         .with_icon(Icon::from_rgba(glyph(), SIZE, SIZE)?)
         .build()?;
+    let _ = ready.send(unsafe { GetCurrentThreadId() });
 
     let (opening, quitting) = (open.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -39,6 +70,9 @@ fn run(runtime: Handle, token: String) -> anyhow::Result<()> {
             show();
         } else if event.id == quitting {
             let token = token.clone();
+            if let Err(error) = std::fs::write(dir.join(crate::QUIT), "") {
+                log::warn!("cannot mark the quit: {error:#}");
+            }
             runtime.spawn(async move {
                 if let Ok((host, _)) = atrix_client::local(PORT, &token).await
                     && let Err(error) = host.quit().await
@@ -71,6 +105,18 @@ fn run(runtime: Handle, token: String) -> anyhow::Result<()> {
 }
 
 fn show() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+    if let Ok(mut last) = LAST.lock() {
+        if last.is_some_and(|at| at.elapsed() < DEBOUNCE) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    if crate::instance::raise() {
+        return;
+    }
+
     let launched = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
             .stdin(Stdio::null())

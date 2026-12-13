@@ -10,7 +10,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, AnyElement, Context, Div, MouseButton, SharedString, Stateful,
+    Anchor, AnimationExt, AnyElement, Context, Div, Hsla, MouseButton, SharedString, Stateful,
     WeakEntity, Window, div, px, relative, uniform_list,
 };
 
@@ -157,17 +157,20 @@ impl Workspace {
 
         match settings.group {
             Group::Device => {
-                for (index, device) in self.devices.iter().enumerate() {
-                    if !self.visible(index) {
-                        continue;
-                    }
-                    let collapsed = header(
-                        &mut rows,
-                        Icon::new(IconName::Monitor),
-                        device.remote.name.clone(),
-                        Some(device.remote.link()),
-                        device.remote.id.to_string(),
-                    );
+                let visible: Vec<usize> = (0..self.devices.len())
+                    .filter(|&index| self.visible(index))
+                    .collect();
+                let headed = visible.len() > 1;
+                for index in visible {
+                    let device = &self.devices[index];
+                    let collapsed = headed
+                        && header(
+                            &mut rows,
+                            Icon::new(IconName::Monitor),
+                            device.remote.name.clone(),
+                            Some(device.remote.link()),
+                            device.remote.id.to_string(),
+                        );
                     if collapsed {
                         continue;
                     }
@@ -250,6 +253,26 @@ impl Workspace {
         (Rc::new(tops), Rc::new(rows))
     }
 
+    pub(super) fn listed_sessions(&self, cx: &Context<Self>) -> Vec<(usize, SessionEntry)> {
+        let (tops, rows) = self.rows(cx);
+
+        tops.iter()
+            .chain(rows.iter())
+            .filter_map(|row| match row {
+                Row::Session { device, entry, .. } => Some((*device, entry.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn jump(&mut self, nth: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((device, entry)) = self.listed_sessions(cx).into_iter().nth(nth) else {
+            return;
+        };
+
+        self.select(device, entry, window, cx);
+    }
+
     fn toggle_pin(&mut self, device: usize, entry: &SessionEntry, cx: &mut Context<Self>) {
         let Some(known) = self.devices.get(device) else {
             return;
@@ -305,6 +328,7 @@ impl Workspace {
 
     pub(super) fn render_pinned(
         &self,
+        surface: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -339,7 +363,7 @@ impl Workspace {
             .pb_1()
             .child(header)
             .children(rows);
-        let body = smooth::region("pinned-scroll", body, window, cx);
+        let body = smooth::region("pinned-scroll", body, window, cx).surface(surface);
 
         section.last().map(|phase| {
             motion::show(phase, body)
@@ -354,6 +378,7 @@ impl Workspace {
     pub(super) fn render_list(
         &self,
         full: bool,
+        surface: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -382,7 +407,7 @@ impl Workspace {
         .px_2()
         .when(full, |list| list.pb_20());
         let handle = self.list.0.borrow().base_handle.clone();
-        let list = smooth::scroll("sessions-scroll", handle, list, window, cx);
+        let list = smooth::scroll("sessions-scroll", handle, list, window, cx).surface(surface);
 
         div()
             .id("sessions-frame")

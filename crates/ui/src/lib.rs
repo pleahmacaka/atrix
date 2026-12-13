@@ -32,13 +32,64 @@ use gpui_kit::{
     Render, StyleRefinement, Styled, Window, WindowBounds, WindowOptions,
 };
 
-gpui_kit::actions!(atrix, [SearchSessions, FindSessions, NewSession]);
+gpui_kit::actions!(
+    atrix,
+    [
+        SearchSessions,
+        FindSessions,
+        NewSession,
+        Find,
+        OpenSettings,
+        ToggleSidebar,
+        ClosePane,
+        SplitPane,
+        NextPane,
+        PreviousPane,
+        FocusLeft,
+        FocusRight,
+        FocusUp,
+        FocusDown,
+        Jump1,
+        Jump2,
+        Jump3,
+        Jump4,
+        Jump5,
+        Jump6,
+        Jump7,
+        Jump8,
+        Jump9,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
+        ToggleFullscreen,
+    ]
+);
+
+pub const TITLE: &str = if cfg!(debug_assertions) {
+    "Atrix Dev"
+} else {
+    "Atrix"
+};
 
 #[cfg(target_os = "macos")]
 const FIND_KEYS: &str = "cmd-shift-f";
 
 #[cfg(not(target_os = "macos"))]
 const FIND_KEYS: &str = "ctrl-shift-f";
+
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+    ($key:literal) => {
+        concat!("cmd-", $key)
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+    ($key:literal) => {
+        concat!("ctrl-", $key)
+    };
+}
 
 #[cfg(target_os = "macos")]
 const SEARCH_KEYS: &str = "cmd-k";
@@ -86,6 +137,30 @@ pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
         KeyBinding::new(SEARCH_KEYS, SearchSessions, None),
         KeyBinding::new(FIND_KEYS, FindSessions, None),
         KeyBinding::new(NEW_KEYS, NewSession, None),
+        KeyBinding::new(primary!("f"), Find, None),
+        KeyBinding::new(primary!(","), OpenSettings, None),
+        KeyBinding::new(primary!("b"), ToggleSidebar, None),
+        KeyBinding::new(primary!("w"), ClosePane, None),
+        KeyBinding::new(primary!("\\"), SplitPane, None),
+        KeyBinding::new("ctrl-tab", NextPane, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousPane, None),
+        KeyBinding::new("alt-left", FocusLeft, None),
+        KeyBinding::new("alt-right", FocusRight, None),
+        KeyBinding::new("alt-up", FocusUp, None),
+        KeyBinding::new("alt-down", FocusDown, None),
+        KeyBinding::new(primary!("1"), Jump1, None),
+        KeyBinding::new(primary!("2"), Jump2, None),
+        KeyBinding::new(primary!("3"), Jump3, None),
+        KeyBinding::new(primary!("4"), Jump4, None),
+        KeyBinding::new(primary!("5"), Jump5, None),
+        KeyBinding::new(primary!("6"), Jump6, None),
+        KeyBinding::new(primary!("7"), Jump7, None),
+        KeyBinding::new(primary!("8"), Jump8, None),
+        KeyBinding::new(primary!("9"), Jump9, None),
+        KeyBinding::new(primary!("="), ZoomIn, None),
+        KeyBinding::new(primary!("-"), ZoomOut, None),
+        KeyBinding::new(primary!("0"), ResetZoom, None),
+        KeyBinding::new("f11", ToggleFullscreen, None),
     ]);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     style::load_fonts(cx);
@@ -102,11 +177,14 @@ pub fn open(
     remote: Option<Remote>,
     bounds: Option<Bounds<Pixels>>,
 ) -> anyhow::Result<()> {
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: bounds.map(WindowBounds::Windowed),
         window_background: Settings::get(cx).background(),
         ..TitleBar::window_options()
     };
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some(TITLE.into());
+    }
 
     cx.open_window(options, |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(remote, window, cx));

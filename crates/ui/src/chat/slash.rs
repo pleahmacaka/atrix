@@ -1,8 +1,9 @@
-use gpui_kit::component::{StyledExt, h_flex, v_flex};
+use gpui_kit::component::input::SelectAll;
+use gpui_kit::component::{StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Focusable, KeystrokeEvent, ScrollHandle, SharedString, Window, div,
-    px, rems,
+    AnyElement, App, Context, Focusable, Global, KeystrokeEvent, ScrollHandle, SharedString,
+    WeakEntity, Window, div, px, rems,
 };
 
 use super::Chat;
@@ -16,6 +17,10 @@ pub struct Slash {
     dismissed: Option<String>,
     scroll: ScrollHandle,
 }
+
+struct Recent(WeakEntity<Chat>);
+
+impl Global for Recent {}
 
 pub fn hits(text: &str, commands: &[SlashCommand]) -> Vec<SlashCommand> {
     let Some(typed) = text.strip_prefix('/') else {
@@ -46,12 +51,101 @@ impl Chat {
         hits(&text, &self.transcript.commands)
     }
 
+    pub(super) fn recent(&self, cx: &mut Context<Self>) {
+        cx.set_global(Recent(cx.entity().downgrade()));
+    }
+
+    fn shown(&self, input: bool, window: &Window, cx: &App) -> bool {
+        if input {
+            window.is_action_available_in(&SelectAll, &self.input.focus_handle(cx))
+        } else {
+            window.is_action_available_in(&crate::Find, &self.anchor)
+        }
+    }
+
+    fn claim(&self, input: bool, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.shown(input, window, cx) {
+            return false;
+        }
+
+        let me = cx.entity_id();
+        let taken = cx
+            .try_global::<Recent>()
+            .and_then(|recent| recent.0.upgrade())
+            .is_some_and(|chat| chat.entity_id() != me && chat.read(cx).shown(input, window, cx));
+        if taken {
+            return false;
+        }
+        self.recent(cx);
+
+        true
+    }
+
+    fn shortcut(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+
+        if keystroke.key == "escape" {
+            if self
+                .naming
+                .as_ref()
+                .is_some_and(|naming| naming.focused(window, cx))
+            {
+                self.cancel_title(cx);
+                return true;
+            }
+            if self
+                .find
+                .as_ref()
+                .is_some_and(|find| find.focused(window, cx))
+            {
+                self.close_find(window, cx);
+                return true;
+            }
+            return false;
+        }
+
+        if keystroke.key == "f" && modifiers.secondary(cx) && !modifiers.alt && !modifiers.shift {
+            if window.has_active_dialog(cx) || !self.claim(false, window, cx) {
+                return false;
+            }
+            self.open_find(window, cx);
+            return true;
+        }
+
+        let slash = keystroke.key_char.as_deref() == Some("/")
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform;
+        if !slash || window.has_focused_input(cx) || !self.claim(true, window, cx) {
+            return false;
+        }
+        self.input.update(cx, |input, cx| {
+            if input.value().is_empty() {
+                input.set_value("/", window, cx);
+            }
+            input.focus(window, cx);
+        });
+
+        true
+    }
+
     pub(super) fn intercept(
         &mut self,
         event: &KeystrokeEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.shortcut(event, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !self.input.focus_handle(cx).is_focused(window) || event.keystroke.modifiers.modified() {
             return;
         }
@@ -95,6 +189,7 @@ impl Chat {
 
     pub(super) fn render_commands(
         &self,
+        shown: bool,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -103,7 +198,7 @@ impl Chat {
         let pick = self.slash.pick.min(hits.len().saturating_sub(1));
         let phases = motion::presence_by(
             "slash-commands",
-            (!hits.is_empty()).then_some(((), (hits, pick))),
+            (shown && !hits.is_empty()).then_some(((), (hits, pick))),
             window,
             cx,
         );
@@ -183,6 +278,7 @@ impl Chat {
             }));
 
         smooth::scroll("slash-scroll", self.slash.scroll.clone(), body, window, cx)
+            .surface(palette.raised)
             .into_any_element()
     }
 }

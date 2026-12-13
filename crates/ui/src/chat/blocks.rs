@@ -8,7 +8,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, SharedString, Window, div, list, relative, rems};
+use gpui_kit::{AnyElement, Context, Div, SharedString, Window, div, list, px, relative, rems};
 
 use super::{Chat, rail};
 use crate::style::Palette;
@@ -31,6 +31,7 @@ impl Chat {
     }
 
     pub(super) fn relist(&mut self) {
+        let dirty = self.transcript.take_dirty();
         let items = &self.transcript.items;
         let mut blocks = Vec::new();
         let mut start = 0;
@@ -55,19 +56,16 @@ impl Chat {
         }
         for ix in 0..kept {
             let end = blocks.get(ix + 1).copied().unwrap_or(items.len());
+            let was = self.blocks.get(ix + 1).copied().unwrap_or(self.extent);
             let changed = self.blocks[ix] != blocks[ix]
-                || self
-                    .blocks
-                    .get(ix + 1)
-                    .copied()
-                    .unwrap_or(self.measured.len())
-                    != end
-                || (blocks[ix]..end).any(|i| self.measured.get(i) != items.get(i));
+                || was != end
+                || dirty.is_some_and(|dirty| dirty < end)
+                || (ix + 1 == kept && blocks.len() != old);
             if changed {
                 self.list.remeasure_items(ix..ix + 1);
             }
         }
-        self.measured.clone_from(items);
+        self.extent = items.len();
         if self.opened.is_some_and(|opened| opened.elapsed() > HISTORY) {
             let now = Instant::now();
             self.born.extend((old..blocks.len()).map(|ix| (ix, now)));
@@ -75,6 +73,7 @@ impl Chat {
         self.born.retain(|_, at| at.elapsed() < motion::ENTER);
         self.markers = rail::markers(&blocks, items);
         self.blocks = blocks;
+        self.refind();
     }
 
     fn disclosure(
@@ -185,10 +184,10 @@ impl Chat {
                             .context_menu(menu::copy_message(body.clone()))
                             .max_w(relative(0.8))
                             .items_end()
-                            .gap_2()
-                            .px_4()
-                            .py_3()
-                            .rounded_2xl()
+                            .gap_1p5()
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
                             .bg(palette.bubble)
                             .when(!chips.is_empty(), |bubble| {
                                 bubble.child(h_flex().flex_wrap().gap_1p5().children(chips))
@@ -294,16 +293,37 @@ impl Chat {
             return self.render_working(window, cx);
         };
         let palette = Palette::of(cx);
+        let user = |block: Option<&usize>| {
+            block
+                .and_then(|&start| self.transcript.items.get(start))
+                .is_some_and(|item| matches!(item, Item::User(_)))
+        };
+        let apart = user(Some(&start)) || user(self.blocks.get(ix + 1));
+        let found = self.found() == Some(ix);
 
         let row = div()
             .w_full()
             .max_w(rems(48.))
             .mx_auto()
             .px_6()
-            .pb_5()
+            .when(apart, |row| row.pb_5())
+            .when(!apart, |row| row.pb_2p5())
             .when(self.back, |row| row.pl_4().pr_8())
             .when(ix == 0, |row| row.pt_4())
-            .child(self.render_block(start, &palette, window, cx));
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-4.))
+                            .bottom(px(-4.))
+                            .left(px(-8.))
+                            .right(px(-8.))
+                            .child(motion::highlight(("found", ix), found, palette.selected)),
+                    )
+                    .child(self.render_block(start, &palette, window, cx)),
+            );
         let row = h_flex().w_full().justify_center().child(row);
         let row = motion::arrive(row, self.born.get(&ix).copied(), window, cx);
 
@@ -311,18 +331,53 @@ impl Chat {
     }
 
     fn render_working(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let running = self.transcript.running.then_some(());
-        let phases = motion::presence("working", running, window, cx);
-        let line =
+        let label = self.transcript.running.then(|| {
+            let elapsed = self
+                .started
+                .map_or(Duration::ZERO, |started| started.elapsed());
+            (
+                (),
+                SharedString::from(format!("Working {}", clock(elapsed))),
+            )
+        });
+        let phases = motion::presence_by("working", label, window, cx);
+        let tool = match self.transcript.items.last() {
+            Some(Item::Tool {
+                title,
+                status: ToolCallStatus::InProgress | ToolCallStatus::Pending,
+                ..
+            }) => Some(SharedString::from(title.clone())),
+            _ => None,
+        };
+        let tool = motion::presence("working-tool", tool, window, cx);
+        let tool = motion::slot(tool, |title| {
             div()
-                .w_full()
-                .max_w(rems(48.))
-                .mx_auto()
-                .px_6()
-                .when(self.back, |line| line.pl_4().pr_8())
-                .children(phases.iter().map(|phase| {
-                    motion::row(phase, div().pb_5().child(ShimmerText::new("Working")))
-                }));
+                .truncate()
+                .text_color(Palette::of(cx).muted)
+                .child(title.clone())
+                .into_any_element()
+        });
+        let line = div()
+            .w_full()
+            .max_w(rems(48.))
+            .mx_auto()
+            .px_6()
+            .when(self.back, |line| line.pl_4().pr_8())
+            .children(phases.first().map(|phase| {
+                motion::row(
+                    phase,
+                    h_flex()
+                        .pb_5()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(ShimmerText::new(phase.value.clone())),
+                        )
+                        .child(tool.min_w_0().overflow_hidden()),
+                )
+            }));
 
         h_flex()
             .w_full()
@@ -377,6 +432,15 @@ impl Chat {
                 }
             },
         )
+    }
+}
+
+fn clock(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
     }
 }
 

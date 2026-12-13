@@ -11,7 +11,7 @@ use gpui_kit::{AnyElement, App, ClickEvent, Context, SharedString, WeakEntity, W
 use super::Workspace;
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::{motion, spawn};
+use crate::{agents, motion, spawn};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Upkeep {
@@ -42,6 +42,19 @@ pub(super) struct Row {
 }
 
 impl Row {
+    pub(super) fn harness(&self) -> &str {
+        &self.harness
+    }
+
+    pub(super) fn version(&self, agent: &Agent) -> Option<String> {
+        let current = agents::tag(agent.version.as_deref()?);
+
+        Some(match &self.update {
+            Some(update) => format!("{current} → {}", agents::tag(update)),
+            None => current,
+        })
+    }
+
     fn offer(&self) -> Offer {
         match (self.upkeep, &self.update) {
             (Some(Upkeep::Failed), _) => Offer::Retry,
@@ -126,7 +139,7 @@ async fn perform(remote: Remote, job: Job, harness: String) -> anyhow::Result<Ve
     remote.agents().await
 }
 
-fn icon(id: SharedString, name: IconName, tip: &'static str) -> Button {
+pub(super) fn icon(id: SharedString, name: IconName, tip: &'static str) -> Button {
     Button::new(id)
         .ghost()
         .xsmall()

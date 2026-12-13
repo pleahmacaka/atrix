@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -10,6 +11,12 @@ use serde::Deserialize;
 const HUB: &str = "https://huggingface.co";
 
 const DONE: &str = ".complete";
+
+const CONNECT: Duration = Duration::from_secs(15);
+
+const STALL: Duration = Duration::from_secs(30);
+
+static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub struct Model {
     pub repo: &'static str,
@@ -32,6 +39,7 @@ pub const MODELS: [Model; 2] = [
 
 #[derive(Default)]
 pub struct Fetch {
+    serial: u64,
     done: AtomicU64,
     total: AtomicU64,
     finished: AtomicBool,
@@ -88,7 +96,10 @@ pub fn remove(data: &Path, model: &Model) -> anyhow::Result<()> {
 }
 
 pub fn start(data: &Path, model: &'static Model) -> Arc<Fetch> {
-    let fetch = Arc::new(Fetch::default());
+    let fetch = Arc::new(Fetch {
+        serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+        ..Fetch::default()
+    });
     let dir = folder(data, model);
     let worker = fetch.clone();
 
@@ -114,7 +125,13 @@ fn wanted(entry: &Entry) -> bool {
 }
 
 fn download(repo: &str, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
-    let listing = ureq::get(&format!("{HUB}/api/models/{repo}/tree/main?recursive=true"))
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT))
+        .timeout_per_read(Some(STALL))
+        .build()
+        .new_agent();
+    let listing = agent
+        .get(&format!("{HUB}/api/models/{repo}/tree/main?recursive=true"))
         .call()?
         .body_mut()
         .read_to_string()?;
@@ -130,26 +147,40 @@ fn download(repo: &str, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
         let target = dir.join(&file.path);
         let present = fs::metadata(&target).is_ok_and(|meta| meta.len() == file.size);
         if !present {
-            fetch_file(repo, file, &target, fetch)
+            fetch_file(&agent, repo, file, &target, fetch)
                 .with_context(|| format!("cannot download {}", file.path))?;
         } else {
             fetch.done.fetch_add(file.size, Ordering::Relaxed);
         }
+    }
+    if fetch.cancelled.load(Ordering::Relaxed) {
+        bail!("cancelled");
     }
     File::create(dir.join(DONE))?;
 
     Ok(())
 }
 
-fn fetch_file(repo: &str, file: &Entry, target: &Path, fetch: &Fetch) -> anyhow::Result<()> {
+fn fetch_file(
+    agent: &ureq::Agent,
+    repo: &str,
+    file: &Entry,
+    target: &Path,
+    fetch: &Fetch,
+) -> anyhow::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut partial = target.as_os_str().to_owned();
-    partial.push(".part");
+    partial.push(format!(".{}.part", fetch.serial));
     let partial = PathBuf::from(partial);
-    let mut response = ureq::get(&format!("{HUB}/{repo}/resolve/main/{}", file.path)).call()?;
+    let mut response = agent
+        .get(&format!("{HUB}/{repo}/resolve/main/{}", file.path))
+        .call()?;
     let mut reader = response.body_mut().as_reader();
+    if fetch.cancelled.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
     let mut out = File::create(&partial)?;
     let mut buffer = vec![0; 1 << 20];
 

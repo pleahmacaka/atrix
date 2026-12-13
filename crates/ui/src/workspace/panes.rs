@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, Bounds, Context, DragMoveEvent, Entity, EntityId, Pixels, Point,
-    SharedString, StyleRefinement, Subscription, Window, div, px,
+    SharedString, StyleRefinement, Subscription, Window, div, px, rems,
 };
 
 use super::{Page, Workspace};
@@ -145,12 +145,15 @@ impl Workspace {
     ) -> Option<Pane> {
         let remote = self.devices.get(device)?.remote.clone();
         let chat = cx.new(|cx| Chat::new(remote, entry, window, cx));
-        let subscription = cx.subscribe(&chat, |this, chat, event, cx| {
-            this.remove_pane(chat.entity_id(), cx);
-            if let ChatEvent::Closed = event {
-                this.refresh(cx);
-            }
-        });
+        let subscription =
+            cx.subscribe_in(&chat, window, |this, chat, event, window, cx| match event {
+                ChatEvent::Renamed => this.refresh(cx),
+                ChatEvent::Back => this.remove_pane(chat.entity_id(), window, cx),
+                ChatEvent::Closed => {
+                    this.remove_pane(chat.entity_id(), window, cx);
+                    this.refresh(cx);
+                }
+            });
 
         Some(Pane {
             chat,
@@ -180,8 +183,9 @@ impl Workspace {
         let Some(key) = self.session_key(device, &entry) else {
             return;
         };
+        let typing = self.typing(window, cx);
         if let Some(chat) = self.pane_of(&key, cx) {
-            self.show(Page::Chat(chat), cx);
+            self.activate(chat, typing, window, cx);
             return;
         }
         let Some(mut pane) = self.new_pane(device, entry, window, cx) else {
@@ -199,14 +203,35 @@ impl Workspace {
             }
             None => self.panes = vec![vec![pane]],
         }
-        self.show(Page::Chat(chat), cx);
+        self.activate(chat, typing, window, cx);
         self.mark_open(cx);
     }
 
-    fn remove_pane(&mut self, id: EntityId, cx: &mut Context<Self>) {
+    fn typing(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.panes
+            .iter()
+            .flatten()
+            .any(|pane| pane.chat.read(cx).composing(window, cx))
+    }
+
+    fn activate(
+        &mut self,
+        chat: Entity<Chat>,
+        typing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(Page::Chat(chat.clone()), cx);
+        if typing {
+            chat.update(cx, |chat, cx| chat.focus(window, cx));
+        }
+    }
+
+    fn remove_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some((column, row)) = self.find_pane(id) else {
             return;
         };
+        let typing = self.typing(window, cx);
         let pane = self.panes[column].remove(row);
         let alone = self.panes[column].is_empty();
         if alone {
@@ -230,7 +255,7 @@ impl Workspace {
         match self.panes.first().and_then(|panes| panes.first()) {
             Some(pane) => {
                 let chat = pane.chat.clone();
-                self.show(Page::Chat(chat), cx);
+                self.activate(chat, typing, window, cx);
             }
             None => {
                 self.active = None;
@@ -328,13 +353,14 @@ impl Workspace {
         };
 
         let chat = pane.chat.clone();
+        let typing = self.typing(window, cx);
         match zone {
             Zone::Left => self.panes.insert(column, vec![pane]),
             Zone::Right => self.panes.insert(column + 1, vec![pane]),
             Zone::Top => self.panes[column].insert(row, pane),
             Zone::Bottom | Zone::Center => self.panes[column].insert(row + 1, pane),
         }
-        self.show(Page::Chat(chat), cx);
+        self.activate(chat, typing, window, cx);
         self.mark_open(cx);
     }
 
@@ -400,7 +426,11 @@ impl Workspace {
         let primary = cx.theme().primary;
         let now = Instant::now();
         let reduce = cx.reduce_motion();
-        chat.update(cx, |chat, cx| chat.set_back(false, cx));
+        let shared = self.paned();
+        chat.update(cx, |chat, cx| {
+            chat.set_back(false, cx);
+            chat.set_shared(shared, cx);
+        });
 
         let content = div()
             .size_full()
@@ -414,8 +444,8 @@ impl Workspace {
                         .icon(Icon::new(IconName::X))
                         .tooltip("Close pane")
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_pane(id, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.remove_pane(id, window, cx);
                         })),
                 ),
             );
@@ -441,11 +471,12 @@ impl Workspace {
         let body = h_flex()
             .size_full()
             .relative()
-            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                 if this.active != Some(id)
                     && let Some(chat) = this.pane_chat(id)
                 {
-                    this.show(Page::Chat(chat), cx);
+                    let typing = this.typing(window, cx);
+                    this.activate(chat, typing, window, cx);
                 }
             }))
             .child(content)
@@ -520,10 +551,147 @@ impl Workspace {
             .into_any_element()
     }
 
+    pub(super) fn render_shared_composer(
+        &self,
+        page: &Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Page::Chat(chat) = page else {
+            return None;
+        };
+        let current = self.paned().then(|| (chat.entity_id(), chat.clone()));
+        let phases = motion::presence_by("shared-composer", current, window, cx);
+        if phases.is_empty() {
+            return None;
+        }
+
+        let dock = motion::dock(phases, |chat| {
+            let id = chat.entity_id().as_u64();
+            window.with_id(("shared-composer", id), |window| {
+                chat.update(cx, |chat, cx| chat.render_shared_composer(window, cx))
+            })
+        });
+
+        Some(
+            div()
+                .w_full()
+                .max_w(rems(48.))
+                .mx_auto()
+                .flex_none()
+                .pb_3()
+                .child(dock)
+                .into_any_element(),
+        )
+    }
+
     fn pane_chat(&self, id: EntityId) -> Option<Entity<Chat>> {
         self.find_pane(id)
             .map(|(column, row)| self.panes[column][row].chat.clone())
     }
+
+    fn active_pane(&self) -> Option<(usize, usize)> {
+        match self.page {
+            Page::Chat(_) => self.active.and_then(|id| self.find_pane(id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn move_focus(
+        &mut self,
+        toward: Toward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((column, row)) = self.active_pane() else {
+            cx.propagate();
+            return;
+        };
+
+        let target = match toward {
+            Toward::Left => column.checked_sub(1).map(|column| (column, row)),
+            Toward::Right => Some((column + 1, row)),
+            Toward::Up => row.checked_sub(1).map(|row| (column, row)),
+            Toward::Down => Some((column, row + 1)),
+        };
+        let chat = target.and_then(|(column, row)| {
+            let cells = self.panes.get(column)?;
+            cells.get(row.min(cells.len().saturating_sub(1)))
+        });
+        match chat.map(|pane| pane.chat.clone()) {
+            Some(chat) => self.activate(chat, true, window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    pub(super) fn cycle_pane(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let chats: Vec<Entity<Chat>> = self
+            .panes
+            .iter()
+            .flatten()
+            .map(|pane| pane.chat.clone())
+            .collect();
+        if chats.len() < 2 || self.active_pane().is_none() {
+            cx.propagate();
+            return;
+        }
+
+        let at = self
+            .active
+            .and_then(|id| chats.iter().position(|chat| chat.entity_id() == id))
+            .unwrap_or(0);
+        let next = (at as isize + step).rem_euclid(chats.len() as isize) as usize;
+        self.activate(chats[next].clone(), true, window, cx);
+    }
+
+    pub(super) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active.filter(|_| self.active_pane().is_some()) else {
+            cx.propagate();
+            return;
+        };
+
+        self.remove_pane(id, window, cx);
+        if let Page::Chat(chat) = self.page.clone() {
+            chat.update(cx, |chat, cx| chat.focus(window, cx));
+        }
+    }
+
+    pub(super) fn split_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((column, _)) = self.active_pane() else {
+            cx.propagate();
+            return;
+        };
+        if self.panes.len() >= MAX_COLUMNS {
+            return;
+        }
+
+        let fresh = self
+            .listed_sessions(cx)
+            .into_iter()
+            .find(|(device, entry)| {
+                self.session_key(*device, entry)
+                    .is_some_and(|key| self.pane_of(&key, cx).is_none())
+            });
+        let Some((device, entry)) = fresh else {
+            return;
+        };
+        let Some(pane) = self.new_pane(device, entry, window, cx) else {
+            return;
+        };
+
+        let chat = pane.chat.clone();
+        self.panes.insert(column + 1, vec![pane]);
+        self.activate(chat, true, window, cx);
+        self.mark_open(cx);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Toward {
+    Left,
+    Right,
+    Up,
+    Down,
 }
 
 fn group(

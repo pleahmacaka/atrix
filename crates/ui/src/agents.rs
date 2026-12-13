@@ -79,16 +79,6 @@ pub fn avatar(harness: &str, size: Rems, palette: &Palette) -> Div {
     }
 }
 
-pub fn summary(agent: &Agent) -> String {
-    let title = name(&agent.harness);
-    match (&agent.email, &agent.plan) {
-        (Some(email), Some(plan)) => format!("{title}: {email} ({plan})"),
-        (Some(email), None) => format!("{title}: {email}"),
-        (None, Some(plan)) => format!("{title} ({plan})"),
-        (None, None) => title,
-    }
-}
-
 pub fn plan(text: impl Into<SharedString>, palette: &Palette, cx: &App) -> Div {
     let accent = cx.theme().primary;
 
@@ -164,7 +154,7 @@ pub fn cards(
         .collect()
 }
 
-fn tag(version: &str) -> String {
+pub fn tag(version: &str) -> String {
     format!("v{}", version.trim_start_matches('v'))
 }
 

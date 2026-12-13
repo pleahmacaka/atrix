@@ -53,7 +53,7 @@ impl Chat {
             .or((!markers.is_empty()).then_some(0))
     }
 
-    fn jump(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub(super) fn jump(&mut self, ix: usize, cx: &mut Context<Self>) {
         let target = Target::Item(ix);
         if cx.reduce_motion() {
             self.list.scroll_to(target.top(&self.list));

@@ -1,14 +1,16 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::panic::Location;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, DispatchPhase, Div, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
+    App, Bounds, DispatchPhase, Div, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, LayoutId, ListState, Pixels, ScrollDelta, ScrollEvent, ScrollHandle,
-    Stateful, StyleRefinement, Window, point, px,
+    Stateful, StyleRefinement, Window, fill, linear_color_stop, linear_gradient, point, px, size,
 };
+
+use crate::style::Palette;
 
 const EASE: f32 = 0.22;
 
@@ -18,14 +20,10 @@ const LINE: f32 = 16.;
 
 const GLIDE: f32 = 0.09;
 
-thread_local! {
-    static FADES: RefCell<Vec<Fade>> = const { RefCell::new(Vec::new()) };
-}
+const EDGE: f32 = 20.;
 
-#[derive(Clone, Copy)]
-struct Fade {
-    top: f32,
-    bottom: f32,
+thread_local! {
+    static BAND: Cell<Option<f32>> = const { Cell::new(None) };
 }
 
 pub fn ease(pending: Pixels) -> Pixels {
@@ -42,20 +40,14 @@ fn smoothstep(x: f32) -> f32 {
 }
 
 pub fn fade(bounds: Bounds<Pixels>, clip: Bounds<Pixels>) -> f32 {
-    let Some(fade) = FADES.with(|fades| fades.borrow().last().copied()) else {
-        let span = bounds.size.height.min(px(FADE));
-        if span <= px(0.) {
-            return 1.;
-        }
-        let shown = (bounds.bottom() - clip.top()).min(clip.bottom() - bounds.top()) / span;
-        return smoothstep(shown);
-    };
-    let reach = px(FADE);
-    let span = bounds.size.height.min(reach);
-    let top = smoothstep((bounds.bottom() - span / 2. - clip.top()) / reach);
-    let bottom = smoothstep((clip.bottom() - bounds.top() - span / 2.) / reach);
+    let band = BAND.get().unwrap_or(FADE);
+    let span = bounds.size.height.min(px(band));
+    if span <= px(0.) {
+        return 1.;
+    }
+    let shown = (bounds.bottom() - clip.top()).min(clip.bottom() - bounds.top()) / span;
 
-    (1. - fade.top * (1. - top)).min(1. - fade.bottom * (1. - bottom))
+    smoothstep(shown)
 }
 
 #[derive(Clone)]
@@ -151,6 +143,7 @@ pub struct Scroll<E> {
     track: Track,
     smooth: Smooth,
     line: Pixels,
+    surface: Hsla,
 }
 
 pub fn smooth(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Smooth {
@@ -182,6 +175,7 @@ pub fn scroll<E: Element>(
         track,
         smooth,
         line: px(LINE),
+        surface: Palette::of(cx).panel,
     }
 }
 
@@ -206,6 +200,11 @@ pub fn region(
 impl<E> Scroll<E> {
     pub fn line(mut self, line: Pixels) -> Self {
         self.line = line;
+        self
+    }
+
+    pub fn surface(mut self, surface: Hsla) -> Self {
+        self.surface = surface;
         self
     }
 }
@@ -266,16 +265,44 @@ impl<E: Element> Element for Scroll<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let offset = self.track.offset();
-        let rest = self.track.max() - offset;
-        let fade = Fade {
-            top: (offset / px(FADE)).clamp(0., 1.),
-            bottom: (rest / px(FADE)).clamp(0., 1.),
-        };
-        FADES.with(|fades| fades.borrow_mut().push(fade));
+        let band = if self.surface.a < 1. { EDGE } else { 0. };
+        let outer = BAND.replace(Some(band));
         self.element
             .paint(id, inspector_id, bounds, layout, inner, window, cx);
-        FADES.with(|fades| fades.borrow_mut().pop());
+        BAND.set(outer);
+
+        let offset = self.track.offset();
+        let rest = self.track.max() - offset;
+        let edge = px(EDGE).min(bounds.size.height / 2.);
+        let shade = |strength: f32| {
+            self.surface
+                .opacity(self.surface.a * strength.clamp(0., 1.))
+        };
+        let top = shade(offset / edge);
+        let bottom = shade(rest / edge);
+        if top.a > 0. {
+            window.paint_quad(fill(
+                Bounds::new(bounds.origin, size(bounds.size.width, edge)),
+                linear_gradient(
+                    180.,
+                    linear_color_stop(top, 0.),
+                    linear_color_stop(top.opacity(0.), 1.),
+                ),
+            ));
+        }
+        if bottom.a > 0. {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.left(), bounds.bottom() - edge),
+                    size(bounds.size.width, edge),
+                ),
+                linear_gradient(
+                    0.,
+                    linear_color_stop(bottom, 0.),
+                    linear_color_stop(bottom.opacity(0.), 1.),
+                ),
+            ));
+        }
 
         let hitbox = hitbox.clone();
         let track = self.track.clone();

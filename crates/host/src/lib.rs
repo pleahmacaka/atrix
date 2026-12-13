@@ -14,7 +14,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     Implementation, InitializeRequest, ListSessionsRequest, SessionConfigId,
-    SessionConfigOptionValue, SessionId, SessionInfo,
+    SessionConfigOptionValue, SessionId, SessionInfo, SetSessionTitleRequest,
 };
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use anyhow::Context;
@@ -86,6 +86,7 @@ enum Target {
     },
     Close(Key),
     Stamp(Key),
+    Retitle(Key, String),
     Devices,
     Pair(String),
     Invite,
@@ -261,6 +262,10 @@ impl Host {
                 "ok".to_owned()
             }
             Some(Target::Stamp((_, id))) => self.stamp(&id),
+            Some(Target::Retitle((harness, id), title)) => {
+                retitle(&harness, &id, &title).await?;
+                "ok".to_owned()
+            }
             Some(Target::Harnesses) => serde_json::to_string(&agents::harnesses())?,
             Some(Target::Agents) => {
                 let listed = tokio::task::spawn_blocking(agents::agents).await?;
@@ -407,6 +412,10 @@ impl Host {
             "tunnel" => Ok(Target::Tunnel(device()?)),
             "quit" => Ok(Target::Quit),
             "stamp" => Ok(Target::Stamp(key()?)),
+            "retitle" => match params.get("title").map(|title| title.trim()) {
+                Some(title) if !title.is_empty() => Ok(Target::Retitle(key()?, title.to_owned())),
+                _ => Err(reject(StatusCode::BAD_REQUEST, "title is required")),
+            },
             "pair" => params
                 .get("link")
                 .map(|link| Target::Pair(link.clone()))
@@ -969,6 +978,33 @@ fn entry(harness: &str, info: SessionInfo) -> SessionEntry {
         open: false,
         live: false,
     }
+}
+
+async fn retitle(harness: &str, id: &str, title: &str) -> anyhow::Result<()> {
+    let transport = attach::spawnable(&attach::find(harness)?)?;
+    let request = SetSessionTitleRequest::new(SessionId::new(id), title);
+
+    Client
+        .v1()
+        .name("atrix")
+        .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+            let init = cx
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_info(Implementation::new("atrix", env!("CARGO_PKG_VERSION"))),
+                )
+                .block_task()
+                .await?;
+            if init.agent_capabilities.session_capabilities.title.is_none() {
+                return Err(Error::invalid_request().data("this harness cannot rename sessions"));
+            }
+            cx.send_request(request).block_task().await?;
+
+            Ok(())
+        })
+        .await?;
+
+    Ok(())
 }
 
 async fn list(transport: DynConnectTo<Client>) -> anyhow::Result<Vec<SessionInfo>> {
