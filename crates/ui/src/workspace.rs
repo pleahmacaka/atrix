@@ -3,6 +3,7 @@ mod channels;
 mod commands;
 mod devices;
 mod finder;
+mod general;
 mod keys;
 mod outdated;
 mod pairing;
@@ -34,7 +35,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Hsla,
-    Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription,
+    Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription, Task,
     UniformListScrollHandle, Window, div, img, px,
 };
 
@@ -43,7 +44,7 @@ use self::devices::Device;
 use self::finder::Finder;
 use self::panes::{Closing, Pane, SIDEBAR_RANGE, SidebarEdge, Zone};
 use self::sessions::{Rows, RowsKey, key_text};
-use self::upgrade::Upgrade;
+use self::upgrade::{Check, Upgrade};
 use crate::autoscroll::{self, Autoscroll};
 use crate::chat::Chat;
 use crate::compose::{Compose, ComposeEvent};
@@ -114,6 +115,8 @@ pub struct Workspace {
     closing: Vec<Closing>,
     autoscroll: Option<Autoscroll>,
     upgrade: Option<Upgrade>,
+    check: Check,
+    reset_armed: Option<Task<()>>,
     voice: voice::Voice,
     compose: Option<Entity<Compose>>,
     compose_subscription: Option<Subscription>,
@@ -261,6 +264,8 @@ impl Workspace {
             closing: Vec::new(),
             autoscroll: None,
             upgrade: None,
+            check: Check::Idle,
+            reset_armed: None,
             voice: voice::Voice::new(cx.global::<Profile>().data_dir.as_deref()),
             compose: None,
             compose_subscription: None,

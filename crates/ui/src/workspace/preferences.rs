@@ -13,7 +13,6 @@ use gpui_kit::{
 
 use super::{Page, Workspace, header};
 use super::{agent_config, outdated};
-use crate::Profile;
 use crate::invite::{Invite, Paired};
 use crate::menu::Dropdown;
 use crate::settings::Settings;
@@ -360,6 +359,7 @@ impl Workspace {
                 "Update automatically",
                 "Keep running in background",
                 "Atrix MCP",
+                "Reset settings",
             ],
             Section::Sync => &["Pair a device", "Add device"],
             Section::Appearance => &[
@@ -445,132 +445,6 @@ impl Workspace {
             .px_2()
             .child(div().pt_3().pb_1().child(field))
             .children(rows)
-    }
-
-    fn render_general(
-        &self,
-        filter: &Filter,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let device = self
-            .remote
-            .as_ref()
-            .map(|remote| remote.name.clone())
-            .unwrap_or_default();
-        let user = cx.global::<Profile>().me.clone();
-        let about = v_flex()
-            .child(self.keep(
-                filter,
-                "Version",
-                row("Version").child(value(palette, env!("CARGO_PKG_VERSION"))),
-                window,
-                cx,
-            ))
-            .child(self.keep(
-                filter,
-                "Device",
-                row("Device").child(value(palette, device)),
-                window,
-                cx,
-            ))
-            .child(self.keep(
-                filter,
-                "User",
-                row("User").child(value(palette, user)),
-                window,
-                cx,
-            ));
-        let about = group(
-            "general-about",
-            filter.any(&["Version", "Device", "User"]),
-            palette,
-            about,
-            window,
-            cx,
-        );
-
-        v_flex()
-            .child(about)
-            .when(!super::MOBILE, |column| {
-                let settings = Settings::get(cx);
-                let (auto_update, background, atrix_mcp) = (
-                    settings.auto_update,
-                    settings.background,
-                    settings.atrix_mcp,
-                );
-                let update = row("Update automatically").child(
-                    Switch::new("auto-update")
-                        .checked(auto_update)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.change(window, cx, |settings| settings.auto_update = *checked);
-                        })),
-                );
-                let keep_running = row("Keep running in background").child(
-                    Switch::new("background")
-                        .checked(background)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.change(window, cx, |settings| settings.background = *checked);
-                        })),
-                );
-                let mcp = row("Atrix MCP").child(
-                    Switch::new("atrix-mcp")
-                        .checked(atrix_mcp)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.change(window, cx, |settings| settings.atrix_mcp = *checked);
-                        })),
-                );
-                let setup = row("Setup").child(
-                    Button::new("setup")
-                        .small()
-                        .label("Run again")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let remote = this.remote.clone();
-                            if let Err(error) = crate::onboarding::open(cx, remote, true, None) {
-                                log::warn!("cannot open setup: {error:#}");
-                            }
-                        })),
-                );
-                let lifecycle = v_flex()
-                    .child(self.keep(filter, "Update automatically", update, window, cx))
-                    .child(self.keep(
-                        filter,
-                        "Keep running in background",
-                        keep_running,
-                        window,
-                        cx,
-                    ))
-                    .child(self.keep(filter, "Atrix MCP", mcp, window, cx));
-                let lifecycle_open = filter.any(&[
-                    "Update automatically",
-                    "Keep running in background",
-                    "Atrix MCP",
-                ]);
-
-                column
-                    .child(group(
-                        "general-setup",
-                        filter.admits("Setup"),
-                        palette,
-                        setup,
-                        window,
-                        cx,
-                    ))
-                    .child(group(
-                        "general-lifecycle",
-                        lifecycle_open,
-                        palette,
-                        lifecycle,
-                        window,
-                        cx,
-                    ))
-            })
-            .into_any_element()
     }
 
     fn render_appearance(

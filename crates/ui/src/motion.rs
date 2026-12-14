@@ -10,10 +10,10 @@ use gpui_kit::base::MotionReveal;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt, AnyElement, App, Bounds, Div, ElementId,
-    GlobalElementId, Hsla, InspectorElementId, Interactivity, LayoutId, Pixels, Role,
-    SpringAnimation, SpringAnimationElement, SpringConfig, Stateful, StyleRefinement, Window,
-    accesskit, div, ease_out_quint, px,
+    Animation, AnimationElement, AnimationExt, AnyElement, App, AvailableSpace, Bounds,
+    ContentMask, Div, ElementId, GlobalElementId, Hsla, InspectorElementId, Interactivity,
+    LayoutId, Pixels, Role, Size, SpringAnimation, SpringAnimationElement, SpringConfig, Stateful,
+    Style, StyleRefinement, Window, accesskit, div, ease_out_quint, point, px, size,
 };
 
 pub const ENTER: Duration = Duration::from_millis(220);
@@ -559,4 +559,154 @@ pub fn pressed<E: InteractiveElement + IntoElement + 'static>(
         .with_spring(id, spring(on), move |element, phase| {
             animator(element, phase.0.clamp(0., 1.))
         })
+}
+
+pub struct Glide {
+    id: ElementId,
+    child: AnyElement,
+}
+
+pub fn glide(id: impl Into<ElementId>, child: impl IntoElement) -> Glide {
+    Glide {
+        id: id.into(),
+        child: child.into_any_element(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GlideState {
+    size: Option<Size<Pixels>>,
+    from: Pixels,
+    since: Instant,
+}
+
+impl GlideState {
+    fn new(now: Instant) -> Self {
+        Self {
+            size: None,
+            from: px(0.),
+            since: now,
+        }
+    }
+
+    fn width(&self, now: Instant, reduce: bool) -> Pixels {
+        let Some(size) = self.size else {
+            return px(0.);
+        };
+        let t = (now - self.since).as_secs_f32() / ENTER.as_secs_f32();
+        if reduce || t >= 1. {
+            return size.width;
+        }
+
+        let eased = 1. - (1. - t).powi(3);
+
+        self.from + (size.width - self.from) * eased
+    }
+}
+
+impl IntoElement for Glide {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Glide {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let now = Instant::now();
+        let reduce = cx.reduce_motion();
+        let state = id.map_or(GlideState::new(now), |id| {
+            window.with_element_state(id, |state: Option<GlideState>, _| {
+                let state = state.unwrap_or(GlideState::new(now));
+                (state, state)
+            })
+        });
+        let style = Style {
+            flex_shrink: 0.,
+            size: size(
+                state.width(now, reduce).into(),
+                state.size.map_or(px(0.), |size| size.height).into(),
+            ),
+            ..Style::default()
+        };
+
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let measured = self.child.layout_as_root(
+            size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+            window,
+            cx,
+        );
+        let now = Instant::now();
+        let reduce = cx.reduce_motion();
+        if let Some(id) = id {
+            window.with_element_state(id, |state: Option<GlideState>, _| {
+                let mut state = state.unwrap_or(GlideState::new(now));
+                match state.size {
+                    None => {
+                        state.from = measured.width;
+                        state.size = Some(measured);
+                    }
+                    Some(size) if size != measured => {
+                        state.from = state.width(now, reduce);
+                        state.size = Some(measured);
+                        state.since = now;
+                    }
+                    Some(_) => {}
+                }
+                ((), state)
+            });
+        }
+        if bounds.size != measured {
+            window.request_animation_frame();
+        }
+
+        let origin = point(bounds.right() - measured.width, bounds.origin.y);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.child.prepaint_at(origin, window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.child.paint(window, cx);
+        });
+    }
 }

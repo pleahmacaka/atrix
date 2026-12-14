@@ -54,9 +54,15 @@ jobs:
       - if: env.TAGGED == 'true'
         shell: pwsh
         run: |
-          $zip = "atrix-$env:TAG-x86_64-pc-windows-msvc.zip"
-          Compress-Archive -Path target/release/atrix.exe -DestinationPath $zip
-          gh release upload $env:TAG $zip
+          $inno = "$env:RUNNER_TEMP\innosetup-7.1.1-x64.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe -OutFile $inno
+          if ((Get-FileHash $inno).Hash -ne "8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0") { throw "Inno Setup download does not match" }
+          Start-Process $inno -ArgumentList "/PORTABLE=1", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=$env:RUNNER_TEMP\inno" -Wait
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Q "/DVersion=$env:TAG" /O. apps/desktop/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          $portable = "atrix-$env:TAG-x86_64-pc-windows-msvc_portable.exe"
+          Copy-Item target/release/atrix.exe $portable
+          gh release upload $env:TAG $portable "atrix-$env:TAG-setup.exe"
 
   android:
     needs: release

@@ -91,6 +91,17 @@ impl Settings {
         }
     }
 
+    pub fn reset(&mut self) {
+        let kept = std::mem::take(self);
+        *self = Self {
+            onboarded: kept.onboarded,
+            options: kept.options,
+            defaults: kept.defaults,
+            skipped: kept.skipped,
+            ..Self::default()
+        };
+    }
+
     pub fn background(&self) -> WindowBackgroundAppearance {
         if self.acrylic {
             WindowBackgroundAppearance::Blurred

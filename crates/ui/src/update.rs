@@ -7,6 +7,7 @@ mod desktop {
             .repo_owner("pleahmacaka")
             .repo_name("atrix")
             .bin_name("atrix")
+            .asset_identifier("portable")
             .current_version(env!("CARGO_PKG_VERSION"))
             .no_confirm(true)
             .show_download_progress(false)

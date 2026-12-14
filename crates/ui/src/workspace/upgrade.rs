@@ -1,24 +1,33 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon, h_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, WeakEntity, Window, div, rems};
 
-use super::{Workspace, outdated, titlebar};
+use super::{Workspace, outdated, preferences, titlebar};
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::{Runtime, motion, update};
 
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Upgrade {
     Ready(SharedString),
     Installing,
     Installed(SharedString),
+    Failed(SharedString),
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Check {
+    Idle,
+    Checking,
+    Current,
     Failed(SharedString),
 }
 
@@ -36,14 +45,8 @@ impl Workspace {
                     _ => None,
                 };
                 let alive = this.update(cx, |this, cx| {
-                    if let Some(version) = latest
-                        && matches!(this.upgrade, None | Some(Upgrade::Failed(_)))
-                    {
-                        this.upgrade = Some(Upgrade::Ready(version.into()));
-                        if Settings::get(cx).auto_update {
-                            this.install_update(false, cx);
-                        }
-                        cx.notify();
+                    if let Some(version) = latest {
+                        this.offer(version, cx);
                     }
                 });
                 if alive.is_err() {
@@ -53,6 +56,143 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn offer(&mut self, version: String, cx: &mut Context<Self>) {
+        if !matches!(self.upgrade, None | Some(Upgrade::Failed(_))) {
+            return;
+        }
+
+        self.upgrade = Some(Upgrade::Ready(version.into()));
+        if Settings::get(cx).auto_update {
+            self.install_update(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn check_now(&mut self, cx: &mut Context<Self>) {
+        if self.check == Check::Checking {
+            return;
+        }
+
+        self.check = Check::Checking;
+        cx.notify();
+        let latest = cx.global::<Runtime>().0.spawn_blocking(update::latest);
+        cx.spawn(async move |this, cx| {
+            let latest = latest
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("The check stopped unexpectedly.")));
+            let _ = this.update(cx, |this, cx| {
+                this.check = match latest {
+                    Ok(Some(version)) => {
+                        this.offer(version, cx);
+                        Check::Idle
+                    }
+                    Ok(None) => Check::Current,
+                    Err(error) => {
+                        log::warn!("cannot check for updates: {error:#}");
+                        Check::Failed(format!("{error:#}").into())
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_version(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let version = preferences::value(palette, env!("CARGO_PKG_VERSION"));
+        if super::MOBILE {
+            return preferences::row("Version")
+                .child(version)
+                .into_any_element();
+        }
+
+        let state = (self.upgrade.clone(), self.check.clone());
+        let shown = motion::presence("version-status", Some(state), window, cx);
+        let (muted, danger) = (palette.muted, palette.danger);
+        let status = motion::slot(shown, |(upgrade, check)| {
+            let note = |text: &'static str| div().text_sm().text_color(muted).child(text);
+            let busy = |text: &'static str| {
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(ShimmerText::new(text))
+            };
+            let button = |id: &'static str, label: SharedString| {
+                Button::new(id).small().label(label).cursor_pointer()
+            };
+            let check_button = |id: &'static str, label: &'static str| {
+                button(id, label.into()).on_click(cx.listener(|this, _, _, cx| this.check_now(cx)))
+            };
+            let install = |id: &'static str, label: SharedString| {
+                button(id, label)
+                    .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx)))
+            };
+            let row = h_flex().gap_3().items_center();
+
+            match (upgrade, check) {
+                (Some(Upgrade::Ready(version)), _) => row.child(
+                    install("version-update", format!("Update to {version}").into()).primary(),
+                ),
+                (Some(Upgrade::Installing), _) => row.child(busy("Installing")),
+                (Some(Upgrade::Installed(_)), _) => row.child(
+                    button("version-restart", "Restart".into())
+                        .primary()
+                        .on_click(cx.listener(|_, _, _, cx| cx.restart())),
+                ),
+                (Some(Upgrade::Failed(_)), _) => {
+                    row.child(install("version-retry", "Retry".into()))
+                }
+                (None, Check::Checking) => row.child(busy("Checking")),
+                (None, Check::Current) => row
+                    .child(note("Up to date"))
+                    .child(check_button("version-check", "Check for updates")),
+                (None, Check::Failed(_)) => row.child(check_button("version-retry", "Retry")),
+                (None, Check::Idle) => {
+                    row.child(check_button("version-check", "Check for updates"))
+                }
+            }
+            .into_any_element()
+        });
+        let error = match (&self.upgrade, &self.check) {
+            (Some(Upgrade::Failed(detail)), _) => Some((
+                "Cannot install the update, check the connection and retry.",
+                detail.clone(),
+            )),
+            (None, Check::Failed(detail)) => Some((
+                "Cannot reach GitHub, check the connection and retry.",
+                detail.clone(),
+            )),
+            _ => None,
+        };
+        let errors = motion::presence("version-error", error, window, cx);
+        let error = motion::band(errors, |(text, detail)| {
+            let detail = detail.clone();
+            div()
+                .id("version-error")
+                .pb_3()
+                .text_sm()
+                .text_color(danger)
+                .child(*text)
+                .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                .into_any_element()
+        });
+        let side = h_flex()
+            .gap_3()
+            .items_center()
+            .child(version)
+            .child(motion::glide("version-glide", status));
+
+        v_flex()
+            .child(preferences::row("Version").child(side))
+            .child(error)
+            .into_any_element()
     }
 
     pub(super) fn render_upgrade(
