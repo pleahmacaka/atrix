@@ -60,11 +60,7 @@ impl Workspace {
             .child(about)
             .when(!super::MOBILE, |column| {
                 let settings = Settings::get(cx);
-                let (auto_update, background, atrix_mcp) = (
-                    settings.auto_update,
-                    settings.background,
-                    settings.atrix_mcp,
-                );
+                let (auto_update, background) = (settings.auto_update, settings.background);
                 let update = row("Update automatically").child(
                     Switch::new("auto-update")
                         .checked(auto_update)
@@ -79,14 +75,6 @@ impl Workspace {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
                             this.change(window, cx, |settings| settings.background = *checked);
-                        })),
-                );
-                let mcp = row("Atrix MCP").child(
-                    Switch::new("atrix-mcp")
-                        .checked(atrix_mcp)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.change(window, cx, |settings| settings.atrix_mcp = *checked);
                         })),
                 );
                 let setup = row("Setup").child(
@@ -109,13 +97,9 @@ impl Workspace {
                         keep_running,
                         window,
                         cx,
-                    ))
-                    .child(self.keep(filter, "Atrix MCP", mcp, window, cx));
-                let lifecycle_open = filter.any(&[
-                    "Update automatically",
-                    "Keep running in background",
-                    "Atrix MCP",
-                ]);
+                    ));
+                let lifecycle_open =
+                    filter.any(&["Update automatically", "Keep running in background"]);
 
                 column
                     .child(group(

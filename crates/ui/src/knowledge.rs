@@ -1,6 +1,7 @@
 mod blocks;
 mod doc;
 mod graph;
+mod nav;
 mod page;
 pub mod store;
 
@@ -9,18 +10,18 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, EventEmitter, Global, SharedString, Subscription, Window, div,
-    px,
+    AnyElement, App, Context, Div, Entity, EventEmitter, Global, SharedString, Subscription,
+    Window, div,
 };
 
 use self::page::Page;
 use self::store::{Doc, Vault};
 use crate::style::Palette;
-use crate::workspace::MOBILE;
-use crate::{Profile, motion, smooth};
+use crate::{Profile, motion};
 
 #[derive(Default)]
 pub struct LinkClicked(u64, String);
@@ -33,21 +34,6 @@ enum View {
     Graph,
 }
 
-#[derive(Clone, PartialEq)]
-enum Row {
-    Folder {
-        path: String,
-        name: String,
-        depth: usize,
-        open: bool,
-    },
-    Doc {
-        key: String,
-        title: String,
-        depth: usize,
-    },
-}
-
 pub struct Knowledge {
     root: Option<PathBuf>,
     user: String,
@@ -58,6 +44,8 @@ pub struct Knowledge {
     view: View,
     collapsed: HashSet<String>,
     page: Option<Page>,
+    search: Option<Entity<InputState>>,
+    tag: Option<String>,
     note: Option<SharedString>,
     graph: graph::Layout,
     followed: u64,
@@ -95,6 +83,8 @@ impl Knowledge {
             view: View::Doc,
             collapsed: HashSet::new(),
             page: None,
+            search: None,
+            tag: None,
             note: None,
             graph: graph::Layout::default(),
             followed,
@@ -239,158 +229,6 @@ impl Knowledge {
         }
     }
 
-    fn rows(&self) -> Vec<Row> {
-        let mut rows = Vec::new();
-        self.branch("", 0, &mut rows);
-
-        rows
-    }
-
-    fn branch(&self, folder: &str, depth: usize, rows: &mut Vec<Row>) {
-        let inside = |path: &str| match path.rsplit_once('/') {
-            Some((parent, _)) => parent == folder,
-            None => folder.is_empty(),
-        };
-
-        for path in self.vault.folders.iter().filter(|path| inside(path)) {
-            let open = !self.collapsed.contains(path);
-            rows.push(Row::Folder {
-                path: path.clone(),
-                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-                depth,
-                open,
-            });
-            if open {
-                self.branch(path, depth + 1, rows);
-            }
-        }
-
-        for doc in self.vault.docs.iter().filter(|doc| doc.folder() == folder) {
-            rows.push(Row::Doc {
-                key: doc.key.clone(),
-                title: doc.title.clone(),
-                depth,
-            });
-        }
-    }
-
-    fn render_tree(
-        &self,
-        full: bool,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let rows: Vec<(String, Row)> = self
-            .rows()
-            .into_iter()
-            .map(|row| {
-                let key = match &row {
-                    Row::Folder { path, .. } => format!("folder/{path}"),
-                    Row::Doc { key, .. } => format!("doc/{key}"),
-                };
-                (key, row)
-            })
-            .collect();
-        let phases = motion::presence_list("kg-tree", rows, window, cx);
-        let list = v_flex()
-            .id("kg-tree-list")
-            .size_full()
-            .px_2()
-            .py_2()
-            .overflow_y_scroll()
-            .children(phases.iter().map(|phase| {
-                motion::row(phase, self.render_row(&phase.value, palette, window, cx))
-            }));
-
-        div()
-            .flex_none()
-            .h_full()
-            .when(full, |tree| tree.w_full())
-            .when(!full, |tree| {
-                tree.w(px(240.)).border_r_1().border_color(palette.border)
-            })
-            .child(smooth::region("kg-tree-scroll", list, window, cx))
-    }
-
-    fn render_row(
-        &self,
-        row: &Row,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (key, depth, active, leading, label): (String, usize, bool, AnyElement, String) =
-            match row {
-                Row::Folder {
-                    path,
-                    name,
-                    depth,
-                    open,
-                } => (
-                    format!("folder/{path}"),
-                    *depth,
-                    false,
-                    div()
-                        .flex()
-                        .text_color(palette.muted)
-                        .child(motion::chevron(
-                            SharedString::from(format!("kg-chevron/{path}")),
-                            *open,
-                        ))
-                        .into_any_element(),
-                    name.clone(),
-                ),
-                Row::Doc { key, title, depth } => (
-                    format!("doc/{key}"),
-                    *depth,
-                    self.open.as_deref() == Some(key) && self.view == View::Doc,
-                    Icon::new(IconName::FileText)
-                        .size_3p5()
-                        .text_color(palette.muted)
-                        .into_any_element(),
-                    title.clone(),
-                ),
-            };
-        let clicked = row.clone();
-        let hover = palette.hover;
-        let item = h_flex()
-            .id(SharedString::from(format!("kg-row/{key}")))
-            .map(|item| if MOBILE { item.h_10() } else { item.h_7() })
-            .pl(px(8. + depth as f32 * 14.))
-            .pr_2()
-            .gap_2()
-            .relative()
-            .rounded_lg()
-            .text_sm()
-            .child(motion::highlight(
-                SharedString::from(format!("kg-selected/{key}")),
-                active,
-                palette.selected,
-            ))
-            .child(div().relative().flex().child(leading))
-            .child(div().relative().flex_1().min_w_0().truncate().child(label))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| match &clicked {
-                Row::Folder { path, .. } => {
-                    if !this.collapsed.remove(path) {
-                        this.collapsed.insert(path.clone());
-                    }
-                    cx.notify();
-                }
-                Row::Doc { key, .. } => this.select(key.clone(), cx),
-            }));
-
-        motion::hovered(
-            SharedString::from(format!("kg-hover/{key}")),
-            item,
-            window,
-            cx,
-            move |item, t| item.bg(hover.opacity(t)),
-        )
-        .into_any_element()
-    }
-
     fn render_switch(&self, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let option =
             |label: &'static str, view: View, window: &mut Window, cx: &mut Context<Self>| {
@@ -516,8 +354,7 @@ impl Render for Knowledge {
 
             motion::stage(shown, |listing| {
                 if *listing {
-                    self.render_tree(true, &palette, window, cx)
-                        .into_any_element()
+                    self.render_nav(window, cx)
                 } else {
                     content
                         .take()
@@ -525,10 +362,7 @@ impl Render for Knowledge {
                 }
             })
         } else {
-            h_flex()
-                .size_full()
-                .child(self.render_tree(false, &palette, window, cx))
-                .child(div().flex_1().min_w_0().h_full().child(content))
+            content
         };
 
         v_flex()

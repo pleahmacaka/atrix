@@ -70,26 +70,32 @@ impl Chat {
         self.title_failed = None;
         let remote = self.remote.clone();
         let entry = self.entry.clone();
-        let renamed = spawn(cx, async move { remote.retitle(&entry, &title).await });
+        let renamed = spawn(cx, async move {
+            remote.retitle(&entry, &title).await?;
+            anyhow::Ok(remote.stamp(&entry).await.unwrap_or_default())
+        });
 
         cx.spawn(async move |this, cx| {
-            let failed = match renamed.await {
-                Ok(Ok(())) => false,
+            let stamp = match renamed.await {
+                Ok(Ok(stamp)) => Some(stamp),
                 Ok(Err(error)) => {
                     log::warn!("cannot rename session: {error:#}");
-                    true
+                    None
                 }
-                Err(_) => true,
+                Err(_) => None,
             };
             let _ = this.update(cx, |this, cx| {
                 this.retitling = false;
-                if failed {
+                if let Some(stamp) = stamp {
+                    if !stamp.is_empty() {
+                        this.stamp = Some(stamp);
+                    }
+                    cx.emit(ChatEvent::Renamed);
+                } else {
                     this.entry.title = previous;
                     this.title_failed = Some(
                         "Cannot rename this session. Check the connection and try again.".into(),
                     );
-                } else {
-                    cx.emit(ChatEvent::Renamed);
                 }
                 cx.notify();
             });

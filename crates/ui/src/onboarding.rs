@@ -261,6 +261,7 @@ impl Onboarding {
                         list,
                         palette,
                         &|_, _, _| None,
+                        &|_, _, _| None,
                         window,
                         cx,
                     ))

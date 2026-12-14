@@ -244,6 +244,7 @@ impl Workspace {
             updated_at: None,
             open: false,
             live: false,
+            embeds: false,
         };
         let chat = cx.new(|cx| Chat::new(remote, entry, true, window, cx));
         let id = channel.id.clone();
@@ -263,7 +264,7 @@ impl Workspace {
                         this.show(Page::Home, cx);
                     }
                     ChatEvent::Back => this.show(Page::Home, cx),
-                    ChatEvent::Renamed => {}
+                    ChatEvent::Renamed | ChatEvent::PopOut => {}
                 },
             );
         self.channels

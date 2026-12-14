@@ -6,7 +6,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -425,7 +424,6 @@ impl Workspace {
                 }),
             )
             .child(list)
-            .vertical_scrollbar(&self.list)
     }
 
     pub(super) fn sessions_header(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
@@ -679,6 +677,11 @@ fn row_content(
                         .truncate()
                         .when(*unread, |title| title.font_semibold())
                         .child(SharedString::from(entry.label())),
+                )
+                .children(
+                    atrix_client::split(&entry.harness)
+                        .1
+                        .map(|profile| crate::agents::plan(profile.to_owned(), palette, cx)),
                 )
                 .when(!dots.is_empty(), |row| {
                     row.child(

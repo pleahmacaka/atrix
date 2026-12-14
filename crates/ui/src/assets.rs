@@ -76,6 +76,7 @@ impl AssetSource for Assets {
 }
 
 pub fn logo(harness: &str) -> Option<&'static str> {
+    let harness = atrix_client::split(harness).0;
     LOGOS
         .iter()
         .find(|(id, _, _)| *id == harness)

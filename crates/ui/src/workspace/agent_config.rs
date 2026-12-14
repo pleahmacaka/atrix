@@ -14,7 +14,7 @@ use gpui_kit::{
     px, rems,
 };
 
-use super::preferences::{card, row};
+use super::preferences::{card, reveal, row, search};
 use super::{Section, Workspace, header, outdated};
 use crate::config_tree::{Doc, Kind, Leaf, Node, Step};
 use crate::style::Palette;
@@ -34,6 +34,8 @@ pub struct AgentConfig {
     areas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     raws: HashMap<usize, Entity<TextareaState>>,
     expanded: HashSet<String>,
+    search: (Entity<InputState>, Subscription),
+    outer: Entity<InputState>,
 }
 
 struct File {
@@ -73,13 +75,23 @@ impl File {
         self.exists && !self.raw && self.doc.is_some()
     }
 
+    fn hit(&self, query: &str) -> bool {
+        self.form() && self.nodes.iter().any(|node| hit(node, query))
+    }
+
     fn name(&self) -> &str {
         self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path)
     }
 }
 
 impl AgentConfig {
-    pub fn new(harness: String, remote: Remote, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        harness: String,
+        remote: Remote,
+        outer: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let loaded = spawn(cx, {
             let remote = remote.clone();
             let harness = harness.clone();
@@ -97,6 +109,12 @@ impl AgentConfig {
             });
         })
         .detach();
+        let search = cx.new(|cx| menu::field("Search", window, cx));
+        let subscription = cx.subscribe(&search, |_, _, event, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
+            }
+        });
 
         AgentConfig {
             harness,
@@ -106,7 +124,33 @@ impl AgentConfig {
             areas: HashMap::new(),
             raws: HashMap::new(),
             expanded: HashSet::new(),
+            search: (search, subscription),
+            outer,
         }
+    }
+
+    pub(super) fn search(&self) -> &Entity<InputState> {
+        &self.search.0
+    }
+
+    fn query(&self, cx: &App) -> String {
+        let own = self.search.0.read(cx).value().trim().to_lowercase();
+
+        if own.is_empty() {
+            self.outer.read(cx).value().trim().to_lowercase()
+        } else {
+            own
+        }
+    }
+
+    pub(super) fn matches(&self, query: &str) -> bool {
+        let Some(Ok(files)) = &self.files else {
+            return false;
+        };
+
+        self.shown()
+            .into_iter()
+            .any(|index| files[index].hit(query))
     }
 
     pub fn harness(&self) -> &str {
@@ -330,6 +374,7 @@ impl AgentConfig {
         &self,
         index: usize,
         file: &File,
+        query: &str,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -406,7 +451,7 @@ impl AgentConfig {
             .child(motion::band(body, |form| {
                 if *form {
                     v_flex()
-                        .children(self.render_nodes(index, &file.nodes, palette, window, cx))
+                        .children(self.render_nodes(index, &file.nodes, query, palette, window, cx))
                         .into_any_element()
                 } else {
                     self.render_raw(index, file, palette, window, cx)
@@ -471,17 +516,27 @@ impl AgentConfig {
         &self,
         index: usize,
         nodes: &[Node],
+        query: &str,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         nodes
             .iter()
-            .map(|node| match &node.kind {
-                Kind::Leaf(leaf) => self.render_leaf(index, node, leaf, palette, window, cx),
-                Kind::Group(children) => {
-                    self.render_group(index, node, children, palette, window, cx)
-                }
+            .map(|node| {
+                let element = match &node.kind {
+                    Kind::Leaf(leaf) => self.render_leaf(index, node, leaf, palette, window, cx),
+                    Kind::Group(_) => self.render_group(index, node, query, palette, window, cx),
+                };
+                let id = format!("config-keep/{index}/{}", node.id());
+
+                reveal(
+                    id,
+                    query.is_empty() || hit(node, query),
+                    element,
+                    window,
+                    cx,
+                )
             })
             .collect()
     }
@@ -537,13 +592,16 @@ impl AgentConfig {
         &self,
         index: usize,
         node: &Node,
-        children: &[Node],
+        query: &str,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = format!("{index}/{}", node.id());
-        let open = self.expanded.contains(&key);
+        let found =
+            !query.is_empty() && !node.key.to_lowercase().contains(query) && hit(node, query);
+        let inner = if found { query } else { "" };
+        let open = self.expanded.contains(&key) || found;
         let shown = motion::presence(
             SharedString::from(format!("config-group/{key}")),
             open.then_some(()),
@@ -575,11 +633,14 @@ impl AgentConfig {
                     .border_1()
                     .border_color(palette.selected)
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .mt(px(-1.))
-                            .children(self.render_nodes(index, children, palette, window, cx)),
-                    )
+                    .child(div().mt(px(-1.)).children(self.render_nodes(
+                        index,
+                        members(node),
+                        inner,
+                        palette,
+                        window,
+                        cx,
+                    )))
                     .into_any_element()
             }))
             .into_any_element()
@@ -607,6 +668,24 @@ fn collect(index: usize, nodes: &[Node], wanted: &mut Vec<(String, Vec<Step>, Le
     }
 }
 
+fn members(node: &Node) -> &[Node] {
+    match &node.kind {
+        Kind::Group(children) => children,
+        Kind::Leaf(_) => &[],
+    }
+}
+
+fn hit(node: &Node, query: &str) -> bool {
+    if node.key.to_lowercase().contains(query) {
+        return true;
+    }
+
+    match &node.kind {
+        Kind::Group(children) => children.iter().any(|child| hit(child, query)),
+        Kind::Leaf(_) => false,
+    }
+}
+
 fn index_of(key: &str) -> usize {
     key.split('/')
         .next()
@@ -626,17 +705,24 @@ impl Render for AgentConfig {
         let failure = motion::presence("config-failure", failure, window, cx);
         let empty = matches!(&self.files, Some(Ok(files)) if files.is_empty());
         let empty = motion::presence("config-empty", empty.then_some(()), window, cx);
+        let query = self.query(cx);
         let files: Vec<AnyElement> = match &self.files {
             Some(Ok(files)) => self
                 .shown()
                 .into_iter()
                 .filter_map(|index| {
                     let file = files.get(index)?;
-                    let element = self.render_file(index, file, &palette, window, cx);
-                    Some(
-                        motion::fade(div().w_full().child(element), ("config-file", index))
-                            .into_any_element(),
-                    )
+                    let element = self.render_file(index, file, &query, &palette, window, cx);
+                    let element = div().w_full().pb_3().child(element);
+                    let shown = query.is_empty() || file.hit(&query);
+
+                    Some(reveal(
+                        format!("config-file/{index}"),
+                        shown,
+                        element,
+                        window,
+                        cx,
+                    ))
                 })
                 .collect(),
             _ => Vec::new(),
@@ -645,7 +731,6 @@ impl Render for AgentConfig {
 
         v_flex()
             .w_full()
-            .gap_3()
             .mt_2()
             .children(files)
             .child(motion::band(empty, move |_| {
@@ -668,12 +753,16 @@ impl Render for AgentConfig {
 }
 
 impl Workspace {
-    pub(super) fn open_agent_config(&mut self, harness: String, cx: &mut Context<Self>) {
-        let Some(remote) = self.devices.first().map(|device| device.remote.clone()) else {
-            return;
-        };
-
-        self.agent_config = Some(cx.new(|cx| AgentConfig::new(harness, remote, cx)));
+    pub(super) fn open_agent_config(
+        &mut self,
+        harness: String,
+        remote: Remote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outer = self.settings_filter.clone();
+        let config = cx.new(|cx| AgentConfig::new(harness, remote, outer, window, cx));
+        self.agent_config = Some(config);
         cx.notify();
     }
 
@@ -705,8 +794,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name = crate::agents::name(config.read(cx).harness());
+        let field = search(config.read(cx).search(), &Palette::of(cx), window, cx);
+        let field = div()
+            .when(back, |row| row.px_4())
+            .when(!back, |row| row.px_6())
+            .pb_1()
+            .child(div().w_full().max_w(rems(40.)).child(field));
         let body = v_flex()
             .id("agent-config-body")
+            .text_sm()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -735,6 +831,7 @@ impl Workspace {
                     )
                     .child(div().font_semibold().child(name)),
             ))
+            .child(field)
             .child(h_flex().flex_1().min_h_0().items_start().child(body))
             .into_any_element()
     }
@@ -749,9 +846,14 @@ pub(super) fn gear(harness: &str, view: &WeakEntity<Workspace>) -> AnyElement {
         IconName::Settings,
         "Settings",
     )
-    .on_click(move |_, _, cx: &mut App| {
+    .on_click(move |_, window, cx: &mut App| {
         let harness = harness.clone();
-        let _ = view.update(cx, |this, cx| this.open_agent_config(harness, cx));
+        let _ = view.update(cx, |this, cx| {
+            let Some(remote) = this.devices.first().map(|device| device.remote.clone()) else {
+                return;
+            };
+            this.open_agent_config(harness, remote, window, cx);
+        });
     })
     .into_any_element()
 }

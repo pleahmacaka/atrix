@@ -35,6 +35,9 @@ pub struct Settings {
     pub bot_harness: String,
     pub knowledge: bool,
     pub voice: bool,
+    pub share_speech: bool,
+    pub speech_device: Option<String>,
+    pub microphone: Option<String>,
 }
 
 impl Default for Settings {
@@ -63,6 +66,9 @@ impl Default for Settings {
             bot_harness: "claude-code".to_owned(),
             knowledge: false,
             voice: false,
+            share_speech: true,
+            speech_device: None,
+            microphone: None,
         }
     }
 }
@@ -141,12 +147,17 @@ impl Settings {
         cx.global::<Self>()
     }
 
-    pub fn change(window: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Self)) {
+    fn persist(cx: &mut App, edit: impl FnOnce(&mut Self)) -> Self {
         let settings = cx.global_mut::<Self>();
         edit(settings);
         let settings = settings.clone();
-
         settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+
+        settings
+    }
+
+    pub fn change(window: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Self)) {
+        let settings = Self::persist(cx, edit);
         crate::style::apply_theme(&settings, cx);
         cx.set_reduce_motion(!settings.motion);
 
@@ -161,36 +172,34 @@ impl Settings {
     }
 
     pub fn remember(harness: &str, options: &[SessionConfigOption], cx: &mut App) {
-        let settings = cx.global_mut::<Self>();
-        if options.is_empty() || settings.options.get(harness).map(Vec::as_slice) == Some(options) {
+        let known = Self::get(cx).options.get(harness).map(Vec::as_slice) == Some(options);
+        if options.is_empty() || known {
             return;
         }
 
-        settings
-            .options
-            .insert(harness.to_owned(), options.to_vec());
-        let settings = settings.clone();
-        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+        Self::persist(cx, |settings| {
+            settings
+                .options
+                .insert(harness.to_owned(), options.to_vec());
+        });
     }
 
     pub fn set_default(harness: &str, option: &str, value: &str, cx: &mut App) {
-        let settings = cx.global_mut::<Self>();
-        settings
-            .defaults
-            .entry(harness.to_owned())
-            .or_default()
-            .insert(option.to_owned(), value.to_owned());
-        let settings = settings.clone();
-        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+        Self::persist(cx, |settings| {
+            settings
+                .defaults
+                .entry(harness.to_owned())
+                .or_default()
+                .insert(option.to_owned(), value.to_owned());
+        });
     }
 
     pub fn skip(harness: &str, version: &str, cx: &mut App) {
-        let settings = cx.global_mut::<Self>();
-        settings
-            .skipped
-            .insert(harness.to_owned(), version.to_owned());
-        let settings = settings.clone();
-        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+        Self::persist(cx, |settings| {
+            settings
+                .skipped
+                .insert(harness.to_owned(), version.to_owned());
+        });
     }
 
     pub fn defaults(harness: &str, cx: &App) -> BTreeMap<String, String> {

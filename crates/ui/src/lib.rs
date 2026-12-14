@@ -5,8 +5,10 @@ mod chat;
 mod compose;
 mod config_tree;
 mod draft;
+mod inbox;
 mod invite;
 mod knowledge;
+mod mention;
 mod menu;
 mod motion;
 mod onboarding;
@@ -19,7 +21,7 @@ mod smooth;
 mod style;
 mod transcript;
 mod update;
-mod voice;
+pub mod voice;
 mod workspace;
 
 use std::future::Future;
@@ -134,6 +136,10 @@ pub struct Scanner(pub fn() -> Result<Option<String>, String>);
 
 impl Global for Scanner {}
 
+pub struct Topmost(pub fn(&Window, bool));
+
+impl Global for Topmost {}
+
 pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
     gpui_kit::init(cx);
     cx.bind_keys([
@@ -171,6 +177,7 @@ pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
     style::apply_theme(&settings, cx);
     cx.set_reduce_motion(!settings.motion);
     cx.set_global(settings);
+    cx.set_global(inbox::Inbox::default());
     cx.set_global(Runtime(runtime));
     cx.set_global(profile);
 }

@@ -1,3 +1,5 @@
+mod threads;
+
 use std::collections::HashMap;
 
 use acp_room::event::{Down, Event, Participant, text_of};
@@ -6,6 +8,9 @@ use agent_client_protocol::v1::schema::{
     EmbeddedResourceResource, EnumOption, MessageId, MultiSelectItems, PermissionOption,
     RequestPermissionRequest, SessionConfigOption, SessionUpdate, ToolCallStatus,
 };
+use atrix_client::history::SessionUri;
+
+pub use self::threads::{Thread, Threads};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -64,6 +69,7 @@ pub struct Transcript {
     pub options: Vec<SessionConfigOption>,
     pub me: Option<String>,
     pub running: bool,
+    pub threads: Threads,
     message: Option<MessageId>,
     tools: HashMap<String, usize>,
     asks: Vec<usize>,
@@ -108,6 +114,9 @@ impl Transcript {
                 let names = attached(&content);
                 if !names.is_empty() {
                     text.push_str(&format!("\n\nAttached: {}", names.join(", ")));
+                }
+                for (name, uri) in linked(&content) {
+                    text.push_str(&format!("\n[@{name}]({uri})"));
                 }
                 self.push(Item::User(text));
             }
@@ -253,9 +262,15 @@ impl Transcript {
     }
 
     fn update(&mut self, update: SessionUpdate, live: bool) {
+        if self.threads.take(&update, live) {
+            return;
+        }
         match update {
             SessionUpdate::UserMessageChunk(chunk) => {
-                let text = block_text(&chunk.content);
+                let text = match linked(std::slice::from_ref(&chunk.content)).pop() {
+                    Some((name, uri)) => format!("[@{name}]({uri})"),
+                    None => block_text(&chunk.content),
+                };
                 match (room_prompt(&text), self.last()) {
                     (None, Some(Item::User(last))) if !live => {
                         last.push('\n');
@@ -420,6 +435,7 @@ fn plain(value: &str) -> Choice {
 fn attached(content: &[ContentBlock]) -> Vec<String> {
     content
         .iter()
+        .filter(|block| !is_session(block))
         .filter_map(|block| match block {
             ContentBlock::Image(_) => Some("image".to_owned()),
             ContentBlock::ResourceLink(link) => Some(link.name.clone()),
@@ -433,11 +449,79 @@ fn attached(content: &[ContentBlock]) -> Vec<String> {
         .collect()
 }
 
+fn is_session(block: &ContentBlock) -> bool {
+    let uri = match block {
+        ContentBlock::ResourceLink(link) => &link.uri,
+        ContentBlock::Resource(resource) => match &resource.resource {
+            EmbeddedResourceResource::TextResourceContents(text) => &text.uri,
+            _ => return false,
+        },
+        _ => return false,
+    };
+
+    SessionUri::parse(uri).is_some()
+}
+
+fn linked(content: &[ContentBlock]) -> Vec<(String, String)> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ResourceLink(link) if SessionUri::parse(&link.uri).is_some() => {
+                let name = link.name.replace(['[', ']'], "");
+                Some((name, link.uri.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn file_name(uri: &str) -> String {
     uri.rsplit('/').next().unwrap_or(uri).to_owned()
 }
 
-pub fn tidy(text: &str) -> (String, Vec<String>) {
+pub struct Tidy {
+    pub body: String,
+    pub files: Vec<String>,
+    pub sessions: Vec<(String, SessionUri)>,
+}
+
+pub fn tidy(text: &str) -> Tidy {
+    let (body, links) = links(&uncontext(text));
+    let (body, bare) = bare(&body);
+
+    let mut files = Vec::new();
+    let mut sessions: Vec<(String, SessionUri)> = Vec::new();
+    let mut session = |name: String, uri: SessionUri| {
+        if !sessions.iter().any(|(_, known)| *known == uri) {
+            sessions.push((name, uri));
+        }
+    };
+    for (name, target) in links {
+        match SessionUri::parse(&target) {
+            Some(uri) => session(name, uri),
+            None => files.push(name),
+        }
+    }
+    for uri in bare {
+        session("Session".to_owned(), uri);
+    }
+
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        match line.trim().strip_prefix("Attached: ") {
+            Some(listed) => files.extend(listed.split(", ").map(str::to_owned)),
+            None => lines.push(line.trim_end()),
+        }
+    }
+
+    Tidy {
+        body: lines.join("\n").trim().to_owned(),
+        files,
+        sessions,
+    }
+}
+
+fn uncontext(text: &str) -> String {
     let mut kept = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("<context ref=") {
@@ -448,21 +532,50 @@ pub fn tidy(text: &str) -> (String, Vec<String>) {
     }
     kept.push_str(rest);
 
-    let mut names = Vec::new();
+    kept
+}
+
+fn bare(text: &str) -> (String, Vec<SessionUri>) {
+    use atrix_client::history::SESSION;
+
+    let mut found = Vec::new();
     let mut body = String::new();
-    let mut rest = kept.as_str();
+    let mut rest = text;
+    while let Some(start) = rest.find(SESSION) {
+        body.push_str(&rest[..start]);
+        let tail = &rest[start + SESSION.len()..];
+        let end = [tail.find(char::is_whitespace), tail.find(SESSION)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(tail.len());
+        match SessionUri::parse(&rest[start..start + SESSION.len() + end]) {
+            Some(uri) => found.push(uri),
+            None => body.push_str(&rest[start..start + SESSION.len() + end]),
+        }
+        rest = &tail[end..];
+    }
+    body.push_str(rest);
+
+    (body, found)
+}
+
+fn links(text: &str) -> (String, Vec<(String, String)>) {
+    let mut found = Vec::new();
+    let mut body = String::new();
+    let mut rest = text;
     while let Some(start) = rest.find("[@") {
         let tail = &rest[start + 2..];
         let link = tail.split_once("](").and_then(|(name, after)| {
             let close = after.find(')')?;
             let target = &after[..close];
             (!name.contains(']') && !target.contains(char::is_whitespace))
-                .then(|| (name, &after[close + 1..]))
+                .then(|| (name, target, &after[close + 1..]))
         });
         match link {
-            Some((name, after)) => {
+            Some((name, target, after)) => {
                 body.push_str(&rest[..start]);
-                names.push(name.to_owned());
+                found.push((name.to_owned(), target.to_owned()));
                 rest = after;
             }
             None => {
@@ -473,13 +586,5 @@ pub fn tidy(text: &str) -> (String, Vec<String>) {
     }
     body.push_str(rest);
 
-    let mut lines = Vec::new();
-    for line in body.lines() {
-        match line.trim().strip_prefix("Attached: ") {
-            Some(listed) => names.extend(listed.split(", ").map(str::to_owned)),
-            None => lines.push(line.trim_end()),
-        }
-    }
-
-    (lines.join("\n").trim().to_owned(), names)
+    (body, found)
 }

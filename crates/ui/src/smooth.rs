@@ -3,11 +3,13 @@ use std::panic::Location;
 use std::rc::Rc;
 use std::time::Instant;
 
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, DispatchPhase, Div, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, LayoutId, ListState, Pixels, ScrollDelta, ScrollEvent, ScrollHandle,
-    Stateful, StyleRefinement, Window, fill, linear_color_stop, linear_gradient, point, px, size,
+    AnyElement, App, Bounds, DispatchPhase, Div, ElementId, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, ListState, Pixels, ScrollDelta,
+    ScrollEvent, ScrollHandle, Stateful, StyleRefinement, Window, fill, linear_color_stop,
+    linear_gradient, point, px, size,
 };
 
 use crate::style::Palette;
@@ -16,9 +18,13 @@ const EASE: f32 = 0.22;
 
 const FADE: f32 = 40.;
 
-const LINE: f32 = 16.;
+const LINE: f32 = 36.;
 
-const GLIDE: f32 = 0.09;
+const GLIDE: f32 = 0.07;
+
+const FRAME: f32 = 1. / 60.;
+
+const SNAP: f32 = 2.;
 
 const EDGE: f32 = 20.;
 
@@ -27,7 +33,7 @@ thread_local! {
 }
 
 pub fn ease(pending: Pixels) -> Pixels {
-    if pending.abs() < px(2.) {
+    if pending.abs() < px(SNAP) {
         pending
     } else {
         pending * EASE
@@ -83,9 +89,14 @@ impl Track {
         }
     }
 
-    pub fn by(&self, delta: Pixels) {
+    fn room(&self, delta: Pixels) -> Pixels {
         let offset = self.offset();
-        let delta = delta.clamp(-offset, (self.max() - offset).max(px(0.)));
+
+        delta.min(self.max() - offset).max(-offset)
+    }
+
+    pub fn by(&self, delta: Pixels) -> Pixels {
+        let delta = self.room(delta);
         match self {
             Self::Handle(handle) => {
                 let current = handle.offset();
@@ -93,21 +104,29 @@ impl Track {
             }
             Self::List(list) => list.scroll_by(delta),
         }
+
+        delta
+    }
+
+    fn bar(&self) -> Scrollbar {
+        match self {
+            Self::Handle(handle) => Scrollbar::vertical(handle),
+            Self::List(list) => Scrollbar::vertical(list),
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct Smooth {
-    pending: Rc<Cell<f32>>,
+    pending: Rc<Cell<Pixels>>,
     last: Rc<Cell<Option<Instant>>>,
     handle: ScrollHandle,
 }
 
 impl Smooth {
-    fn step(&self, window: &mut Window) -> Option<Pixels> {
+    fn step(&self, reduce: bool, window: &mut Window) -> Option<Pixels> {
         let pending = self.pending.get();
-        if pending.abs() < 0.5 {
-            self.pending.set(0.);
+        if pending == px(0.) {
             self.last.set(None);
             return None;
         }
@@ -115,8 +134,8 @@ impl Smooth {
         let elapsed = self
             .last
             .replace(Some(now))
-            .map_or(1. / 60., |last| (now - last).as_secs_f32().min(0.05));
-        let step = if pending.abs() < 1. {
+            .map_or(FRAME, |last| (now - last).as_secs_f32());
+        let step = if reduce || pending.abs() < px(SNAP) {
             pending
         } else {
             pending * (1. - (-elapsed / GLIDE).exp())
@@ -124,17 +143,17 @@ impl Smooth {
         self.pending.set(pending - step);
         window.request_animation_frame();
 
-        Some(px(step))
+        Some(step)
     }
 
     pub fn jump(&self, top: Pixels) {
-        self.pending.set(0.);
+        self.pending.set(px(0.));
         self.last.set(None);
         self.handle.set_offset(point(px(0.), -top));
     }
 
     pub fn glide(&self, top: Pixels) {
-        self.pending.set(f32::from(top + self.handle.offset().y));
+        self.pending.set(top + self.handle.offset().y);
     }
 
     pub fn reveal_bounds(&self, bounds: Bounds<Pixels>, margin: Pixels) {
@@ -145,7 +164,7 @@ impl Smooth {
     }
 
     pub fn reveal(&self, top: Pixels, bottom: Pixels) {
-        let target = px(self.pending.get()) - self.handle.offset().y;
+        let target = self.pending.get() - self.handle.offset().y;
         let view = self.handle.bounds().size.height;
         if top < target {
             self.glide(top);
@@ -161,6 +180,7 @@ pub struct Scroll<E> {
     smooth: Smooth,
     line: Pixels,
     surface: Hsla,
+    bar: ElementId,
 }
 
 pub fn smooth(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Smooth {
@@ -181,10 +201,13 @@ pub fn scroll<E: Element>(
     window: &mut Window,
     cx: &mut App,
 ) -> Scroll<E> {
-    let smooth = smooth(id, window, cx);
+    let id = id.into();
+    let smooth = smooth(id.clone(), window, cx);
     let track = track.into();
-    if let Some(step) = smooth.step(window) {
-        track.by(step);
+    if let Some(step) = smooth.step(cx.reduce_motion(), window)
+        && (track.by(step) - step).abs() > px(0.5)
+    {
+        smooth.pending.set(px(0.));
     }
 
     Scroll {
@@ -193,6 +216,7 @@ pub fn scroll<E: Element>(
         smooth,
         line: px(LINE),
         surface: Palette::of(cx).panel,
+        bar: id,
     }
 }
 
@@ -236,7 +260,7 @@ impl<E: Element> IntoElement for Scroll<E> {
 
 impl<E: Element> Element for Scroll<E> {
     type RequestLayoutState = E::RequestLayoutState;
-    type PrepaintState = (E::PrepaintState, Hitbox);
+    type PrepaintState = (E::PrepaintState, Hitbox, AnyElement);
 
     fn id(&self) -> Option<ElementId> {
         self.element.id()
@@ -269,7 +293,16 @@ impl<E: Element> Element for Scroll<E> {
             .element
             .prepaint(id, inspector_id, bounds, layout, window, cx);
 
-        (inner, window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let mut bar = self
+            .track
+            .bar()
+            .id(self.bar.clone())
+            .viewport_bounds(bounds)
+            .into_any_element();
+        bar.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+
+        (inner, hitbox, bar)
     }
 
     fn paint(
@@ -278,7 +311,7 @@ impl<E: Element> Element for Scroll<E> {
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         layout: &mut Self::RequestLayoutState,
-        (inner, hitbox): &mut Self::PrepaintState,
+        (inner, hitbox, bar): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -321,10 +354,13 @@ impl<E: Element> Element for Scroll<E> {
             ));
         }
 
+        bar.paint(window, cx);
+
+        let view = window.current_view();
         let hitbox = hitbox.clone();
         let track = self.track.clone();
         let pending = self.smooth.pending.clone();
-        let line = f32::from(self.line);
+        let line = self.line;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             let ScrollDelta::Lines(lines) = event.delta else {
                 return;
@@ -336,9 +372,14 @@ impl<E: Element> Element for Scroll<E> {
             {
                 return;
             }
-            pending.set(pending.get() - lines.y * line);
+            let delta = line * -lines.y;
+            if lines.y.fract() == 0. {
+                pending.set(track.room(pending.get() + delta));
+            } else {
+                track.by(pending.replace(px(0.)) + delta);
+            }
             cx.stop_propagation();
-            window.refresh();
+            cx.notify(view);
         });
     }
 }

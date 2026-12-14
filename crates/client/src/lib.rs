@@ -1,3 +1,8 @@
+pub mod extensions;
+pub mod history;
+mod profiles;
+pub mod speech;
+pub mod subagent;
 mod tunnel;
 
 use std::net::SocketAddr;
@@ -23,6 +28,8 @@ pub const ALPN: &[u8] = b"atrix/0";
 const SCHEME: &str = "atrix://";
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+const CHUNK: usize = 1 << 20;
 
 pub const TRUST_AFTER: u64 = 12 * 60 * 60;
 
@@ -113,6 +120,7 @@ pub fn invite_code(link: &str) -> Option<(EndpointId, String)> {
         .map(|code| (id, code))
 }
 
+pub use profiles::{Profile, Profiles, split};
 pub use tunnel::use_endpoint;
 
 #[must_use]
@@ -202,7 +210,7 @@ pub fn find_all(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
     pub harness: String,
     pub version: Option<String>,
@@ -213,6 +221,10 @@ pub struct Agent {
     pub update: Option<String>,
     #[serde(default)]
     pub stale: bool,
+    #[serde(default)]
+    pub spend: Option<Spend>,
+    #[serde(default)]
+    pub skills: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,6 +232,15 @@ pub struct Limit {
     pub label: String,
     pub used: f32,
     pub resets_at: Option<i64>,
+    #[serde(default)]
+    pub minutes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spend {
+    pub usd: f64,
+    pub tokens: u64,
+    pub since: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +277,8 @@ pub struct SessionEntry {
     pub open: bool,
     #[serde(default)]
     pub live: bool,
+    #[serde(default)]
+    pub embeds: bool,
 }
 
 impl SessionEntry {
@@ -498,6 +521,84 @@ impl Remote {
         self.answered(&answer)?;
 
         Ok(())
+    }
+
+    pub async fn subagent(
+        &self,
+        entry: &SessionEntry,
+        agent: &str,
+        hint: &str,
+    ) -> anyhow::Result<Option<subagent::Thread>> {
+        let params = [
+            ("harness", entry.harness.as_str()),
+            ("id", &entry.id),
+            ("agent", agent),
+            ("hint", hint),
+        ];
+        match self.ask("subagent", &params).await {
+            Ok(answer) => Ok(serde_json::from_str(&answer)?),
+            Err(error) if missing(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn speech(&self) -> anyhow::Result<speech::Load> {
+        Ok(serde_json::from_str(&self.ask("speech", &[]).await?)?)
+    }
+
+    pub async fn transcribe(
+        &self,
+        audio: &[u8],
+        rate: Option<u32>,
+        language: Option<&str>,
+    ) -> anyhow::Result<speech::Heard> {
+        let (sender, chunks) = tokio::sync::mpsc::unbounded_channel();
+        for chunk in audio.chunks(CHUNK) {
+            sender.send(chunk.to_vec())?;
+        }
+        drop(sender);
+
+        self.hear(rate, language, false, chunks, |_| {}).await
+    }
+
+    pub async fn hear(
+        &self,
+        rate: Option<u32>,
+        language: Option<&str>,
+        live: bool,
+        mut audio: UnboundedReceiver<Vec<u8>>,
+        mut partial: impl FnMut(String),
+    ) -> anyhow::Result<speech::Heard> {
+        let rate = rate.map(|rate| rate.to_string());
+        let mut params = Vec::new();
+        params.extend(live.then_some(("live", "1")));
+        params.extend(rate.as_deref().map(|rate| ("rate", rate)));
+        params.extend(language.map(|language| ("language", language)));
+        let connect = tokio_tungstenite::connect_async(self.url("transcribe", &params).await?);
+        let (mut socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .context("the device did not answer in time")??;
+        let mut sending = true;
+
+        loop {
+            tokio::select! {
+                chunk = audio.recv(), if sending => match chunk {
+                    Some(chunk) => socket.send(Message::binary(chunk)).await?,
+                    None => {
+                        socket.send(Message::text(speech::END)).await?;
+                        sending = false;
+                    }
+                },
+                message = socket.next() => match message.transpose()? {
+                    Some(Message::Text(text)) => match serde_json::from_str(self.answered(&text)?)? {
+                        speech::Said::Partial(text) => partial(text),
+                        speech::Said::Done(heard) => return Ok(heard),
+                    },
+                    Some(_) => {}
+                    None => anyhow::bail!("{} closed without an answer", self.name),
+                },
+            }
+        }
     }
 
     fn answered<'a>(&self, answer: &'a str) -> anyhow::Result<&'a str> {

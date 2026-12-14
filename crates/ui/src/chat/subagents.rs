@@ -1,0 +1,733 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use agent_client_protocol::v1::schema::ToolCallStatus;
+use atrix_client::subagent::{Step, Thread as Disk};
+use futures::future::join_all;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{Selectable, SelectableText};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    Anchor, AnyElement, Context, FollowMode, ListAlignment, ListState, SharedString, Task, Window,
+    div, list, px, relative, rems,
+};
+
+use super::Chat;
+use crate::menu::Dropdown;
+use crate::style::Palette;
+use crate::transcript::{Item, Thread};
+use crate::{motion, smooth, spawn};
+
+const POLL: Duration = Duration::from_secs(1);
+
+const AWAIT: Duration = Duration::from_secs(120);
+
+const SHOWN: usize = 4;
+
+const HINT: usize = 80;
+
+const MISSES: u32 = 10;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Running,
+    Done,
+    Stopped,
+}
+
+#[derive(Clone, PartialEq)]
+enum Row {
+    User { text: String, via: bool },
+    Agent(String),
+    Tools(Vec<(String, Mark)>),
+}
+
+#[derive(Default)]
+struct Watch {
+    disk: Option<Disk>,
+    misses: u32,
+    awaiting: Option<Instant>,
+    sent: Vec<String>,
+}
+
+pub struct Subagents {
+    focus: Option<String>,
+    watch: HashMap<String, Watch>,
+    rows: Vec<Row>,
+    born: HashMap<usize, Instant>,
+    list: ListState,
+    poll: Option<Task<()>>,
+}
+
+impl Default for Subagents {
+    fn default() -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(1000.));
+        list.set_follow_mode(FollowMode::Tail);
+
+        Self {
+            focus: None,
+            watch: HashMap::new(),
+            rows: Vec::new(),
+            born: HashMap::new(),
+            list,
+            poll: None,
+        }
+    }
+}
+
+impl Chat {
+    pub(super) fn focused_thread(&self) -> Option<&Thread> {
+        let id = self.subagents.focus.as_ref()?;
+
+        self.transcript.threads.get(id)
+    }
+
+    fn disk(&self, id: &str) -> Option<&Disk> {
+        self.subagents.watch.get(id)?.disk.as_ref()
+    }
+
+    fn awaiting(&self, id: &str) -> bool {
+        self.subagents
+            .watch
+            .get(id)
+            .is_some_and(|watch| watch.awaiting.is_some())
+    }
+
+    fn searching(&self, id: &str) -> bool {
+        self.subagents
+            .watch
+            .get(id)
+            .is_none_or(|watch| watch.misses < MISSES)
+    }
+
+    fn thread_running(&self, thread: &Thread) -> bool {
+        if self.awaiting(&thread.id) {
+            return true;
+        }
+        match self.disk(&thread.id) {
+            Some(disk) => !disk.done,
+            None => thread.running() || (thread.background && self.searching(&thread.id)),
+        }
+    }
+
+    fn thread_time(&self, thread: &Thread) -> Option<Duration> {
+        let disk = self
+            .disk(&thread.id)
+            .and_then(|disk| disk.seconds)
+            .map(Duration::from_secs);
+        if self.thread_running(thread) {
+            thread.since.map(|since| since.elapsed()).or(disk)
+        } else {
+            thread.took.or(disk)
+        }
+    }
+
+    fn agent_of(&self, thread: &Thread) -> Option<String> {
+        self.disk(&thread.id)
+            .and_then(|disk| disk.agent.clone())
+            .or_else(|| thread.agent.clone())
+    }
+
+    fn kind_of(&self, thread: &Thread) -> Option<String> {
+        thread
+            .kind
+            .clone()
+            .or_else(|| self.disk(&thread.id).and_then(|disk| disk.kind.clone()))
+    }
+
+    pub(super) fn open_thread(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.subagents.focus == id {
+            return;
+        }
+        self.subagents.focus = id;
+        self.subagents.rows.clear();
+        self.subagents.born.clear();
+        self.subagents.list.reset(0);
+        self.threads_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn threads_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_thread();
+        self.poll_threads(cx);
+    }
+
+    pub(super) fn forward(&mut self, text: String, cx: &mut Context<Self>) -> String {
+        let Some(thread) = self.focused_thread().cloned() else {
+            return text;
+        };
+        if text.is_empty() {
+            return text;
+        }
+
+        let order = match (self.agent_of(&thread), thread.codex) {
+            (Some(agent), false) => format!("to subagent {agent} with SendMessage"),
+            (Some(agent), true) => format!("to sub-agent {agent} with send_input"),
+            (None, _) => format!("to your subagent \"{}\"", thread.title),
+        };
+        let watch = self.subagents.watch.entry(thread.id).or_default();
+        watch.sent.push(text.clone());
+        watch.awaiting = Some(Instant::now());
+        self.threads_changed(cx);
+
+        format!("Send this message {order}, word for word:\n\n{text}")
+    }
+
+    fn watched(&self, thread: &Thread) -> bool {
+        let open = match self.disk(&thread.id) {
+            Some(disk) => !disk.done,
+            None => self.searching(&thread.id),
+        };
+        let wanted =
+            open || self.awaiting(&thread.id) || self.subagents.focus.as_ref() == Some(&thread.id);
+
+        wanted && (!thread.codex || thread.agent.is_some())
+    }
+
+    fn wanted(&self) -> Vec<(String, String, String)> {
+        self.transcript
+            .threads
+            .list
+            .iter()
+            .filter(|thread| self.watched(thread))
+            .filter_map(|thread| {
+                let key = if thread.codex {
+                    thread.agent.clone()?
+                } else {
+                    thread.id.clone()
+                };
+                let hint: String = thread.prompt.trim().chars().take(HINT).collect();
+                Some((thread.id.clone(), key, hint))
+            })
+            .collect()
+    }
+
+    fn poll_threads(&mut self, cx: &mut Context<Self>) {
+        let idle = self
+            .transcript
+            .threads
+            .list
+            .iter()
+            .all(|t| !self.watched(t));
+        if self.subagents.poll.is_some() || idle {
+            return;
+        }
+
+        self.subagents.poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let asked = this.update(cx, |this, cx| {
+                    let wanted = this.wanted();
+                    if wanted.is_empty() {
+                        this.subagents.poll = None;
+                        return None;
+                    }
+                    let remote = this.remote.clone();
+                    let entry = this.entry.clone();
+                    Some(spawn(cx, async move {
+                        join_all(wanted.into_iter().map(|(id, key, hint)| {
+                            let (remote, entry) = (&remote, &entry);
+                            async move { (id, remote.subagent(entry, &key, &hint).await) }
+                        }))
+                        .await
+                    }))
+                });
+                let Ok(Some(asked)) = asked else {
+                    break;
+                };
+                if let Ok(answers) = asked.await
+                    && this
+                        .update(cx, |this, cx| this.absorb(answers, cx))
+                        .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(POLL).await;
+            }
+        }));
+    }
+
+    fn absorb(
+        &mut self,
+        answers: Vec<(String, anyhow::Result<Option<Disk>>)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (id, found) in answers {
+            let found = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    log::debug!("cannot read subagent {id}: {error:#}");
+                    continue;
+                }
+            };
+            let watch = self.subagents.watch.entry(id).or_default();
+            let restarted = found.as_ref().is_some_and(|disk| !disk.done);
+            let expired = watch.awaiting.is_some_and(|since| since.elapsed() > AWAIT);
+            if restarted || expired {
+                watch.awaiting = None;
+            }
+            match found {
+                Some(disk) => watch.disk = Some(disk),
+                None => watch.misses += 1,
+            }
+        }
+        self.refresh_thread();
+        cx.notify();
+    }
+
+    fn refresh_thread(&mut self) {
+        let rows = self
+            .focused_thread()
+            .map(|thread| self.thread_rows(thread))
+            .unwrap_or_default();
+        let old = self.subagents.rows.len();
+        let same = self
+            .subagents
+            .rows
+            .iter()
+            .zip(&rows)
+            .take_while(|(was, now)| was == now)
+            .count();
+        if same == old && same == rows.len() {
+            return;
+        }
+
+        self.subagents.list.splice(same..old, rows.len() - same);
+        if old > 0 {
+            let now = Instant::now();
+            self.subagents
+                .born
+                .extend((old..rows.len()).map(|ix| (ix, now)));
+        }
+        self.subagents
+            .born
+            .retain(|_, at| at.elapsed() < motion::ENTER);
+        self.subagents.rows = rows;
+    }
+
+    fn thread_rows(&self, thread: &Thread) -> Vec<Row> {
+        let running = self.thread_running(thread);
+        let mark = |done: bool| match (done, running) {
+            (true, _) => Mark::Done,
+            (false, true) => Mark::Running,
+            (false, false) => Mark::Stopped,
+        };
+        let mut rows = Vec::new();
+
+        match self.disk(&thread.id).filter(|disk| !disk.steps.is_empty()) {
+            Some(disk) => {
+                for step in &disk.steps {
+                    match step {
+                        Step::User(text) => rows.push(Row::User {
+                            text: text.clone(),
+                            via: false,
+                        }),
+                        Step::Relayed(text) => rows.push(Row::User {
+                            text: text.clone(),
+                            via: true,
+                        }),
+                        Step::Agent(text) => rows.push(Row::Agent(text.clone())),
+                        Step::Tool { title, done, .. } => tool_row(&mut rows, title, mark(*done)),
+                    }
+                }
+            }
+            None => {
+                if !thread.prompt.is_empty() {
+                    rows.push(Row::User {
+                        text: thread.prompt.clone(),
+                        via: false,
+                    });
+                }
+                for item in &thread.items {
+                    match item {
+                        Item::Agent { text, .. } => rows.push(Row::Agent(text.clone())),
+                        Item::Tool { title, status, .. } => {
+                            let done = !matches!(
+                                status,
+                                ToolCallStatus::Pending | ToolCallStatus::InProgress
+                            );
+                            tool_row(&mut rows, title, mark(done));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let sent = self
+            .subagents
+            .watch
+            .get(&thread.id)
+            .map(|watch| watch.sent.as_slice());
+        for text in sent.into_iter().flatten() {
+            let delivered = rows.iter().any(|row| match row {
+                Row::User { text: seen, .. } => seen.contains(text.as_str()),
+                _ => false,
+            });
+            if !delivered {
+                rows.push(Row::User {
+                    text: text.clone(),
+                    via: true,
+                });
+            }
+        }
+
+        rows
+    }
+
+    pub(super) fn render_view(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.focused_thread().map(|thread| thread.id.clone());
+        let phases = motion::presence_by("thread-view", Some((focus.clone(), focus)), window, cx);
+
+        motion::stage(phases, |focus| match focus {
+            None => self
+                .render_transcript(palette, window, cx)
+                .into_any_element(),
+            Some(id) => self.render_thread(id, palette, window, cx),
+        })
+        .into_any_element()
+    }
+
+    fn render_thread(
+        &self,
+        id: &str,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(thread) = self.transcript.threads.get(id) else {
+            return div().into_any_element();
+        };
+        let running = self.thread_running(thread);
+        let size = rems(0.875 * self.scales.1);
+
+        let bar = h_flex()
+            .w_full()
+            .max_w(rems(48.))
+            .mx_auto()
+            .px_6()
+            .when(self.back, |bar| bar.pl_4().pr_8())
+            .py_2()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("thread-back")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::ArrowLeft))
+                    .label("Main")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_thread(None, cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(palette.text)
+                    .child(SharedString::from(title(thread))),
+            )
+            .children(self.kind_of(thread).map(|kind| {
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(SharedString::from(kind))
+            }))
+            .child(self.render_state(thread, running, palette, window, cx));
+
+        v_flex()
+            .size_full()
+            .text_size(size)
+            .child(bar)
+            .child(
+                div().flex_1().min_h_0().relative().child(smooth::scroll(
+                    "thread-scroll",
+                    self.subagents.list.clone(),
+                    list(
+                        self.subagents.list.clone(),
+                        cx.processor(|this, ix: usize, window, cx| {
+                            this.render_thread_row(ix, window, cx)
+                        }),
+                    )
+                    .size_full(),
+                    window,
+                    cx,
+                )),
+            )
+            .into_any_element()
+    }
+
+    fn render_state(
+        &self,
+        thread: &Thread,
+        running: bool,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let time = self.thread_time(thread).map(clock).unwrap_or_default();
+        let state = motion::presence(
+            SharedString::from(format!("thread-state-{}", thread.id)),
+            Some(running),
+            window,
+            cx,
+        );
+
+        h_flex()
+            .flex_none()
+            .gap_1p5()
+            .text_sm()
+            .text_color(palette.muted)
+            .child(motion::slot(state, |running| {
+                if *running {
+                    Spinner::new()
+                        .xsmall()
+                        .color(palette.muted)
+                        .into_any_element()
+                } else {
+                    Icon::new(IconName::CircleCheck)
+                        .size_3p5()
+                        .text_color(palette.live)
+                        .into_any_element()
+                }
+            }))
+            .child(SharedString::from(time))
+            .into_any_element()
+    }
+
+    fn render_thread_row(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::of(cx);
+        let Some(row) = self.subagents.rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let size = rems(0.8125 * self.scales.1);
+
+        let body = match row {
+            Row::User { text, via } => h_flex()
+                .justify_end()
+                .child(
+                    v_flex()
+                        .max_w(relative(0.8))
+                        .items_end()
+                        .gap_1()
+                        .when(via, |column| {
+                            column.child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(Icon::new(IconName::Bot).size_3())
+                                    .child("Via main agent"),
+                            )
+                        })
+                        .child(div().px_3().py_2().rounded_xl().bg(palette.bubble).child(
+                            SelectableText::new(("thread-user", ix), SharedString::from(text)),
+                        )),
+                )
+                .into_any_element(),
+            Row::Agent(text) => TextView::markdown(("thread-agent", ix), text)
+                .w_full()
+                .line_height(relative(1.6))
+                .selectable(true)
+                .scrollable(false)
+                .into_any_element(),
+            Row::Tools(tools) => v_flex()
+                .gap_2()
+                .children(tools.into_iter().map(|(title, mark)| {
+                    h_flex()
+                        .gap_2()
+                        .pl_2()
+                        .text_size(size)
+                        .text_color(palette.muted)
+                        .child(Icon::new(IconName::Wrench).size_3p5())
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(mark_label(mark, &palette))
+                }))
+                .into_any_element(),
+        };
+
+        let row = div()
+            .w_full()
+            .max_w(rems(48.))
+            .mx_auto()
+            .px_6()
+            .pb_3()
+            .when(self.back, |row| row.pl_4().pr_8())
+            .when(ix == 0, |row| row.pt_2())
+            .child(body);
+        let row = h_flex().w_full().justify_center().child(row);
+
+        motion::arrive(row, self.subagents.born.get(&ix).copied(), window, cx).into_any_element()
+    }
+
+    pub(super) fn render_strip(
+        &self,
+        shown: bool,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let threads = &self.transcript.threads.list;
+        let mut order: Vec<usize> = (0..threads.len()).collect();
+        order.sort_by_key(|&ix| (!self.thread_running(&threads[ix]), usize::MAX - ix));
+        let (visible, rest) = order.split_at(order.len().min(SHOWN));
+        let mut visible = visible.to_vec();
+        visible.sort_unstable();
+
+        let chips = visible
+            .iter()
+            .filter(|_| shown)
+            .map(|&ix| {
+                let thread = &threads[ix];
+                let running = self.thread_running(thread);
+                let time = self.thread_time(thread).map(clock);
+                (
+                    thread.id.clone(),
+                    (thread.id.clone(), title(thread), running, time),
+                )
+            })
+            .collect();
+        let more = (shown && !rest.is_empty()).then(|| {
+            let listed: Vec<(String, String)> = rest
+                .iter()
+                .map(|&ix| (threads[ix].id.clone(), title(&threads[ix])))
+                .collect();
+            (rest.len(), listed)
+        });
+        let focus = self.subagents.focus.clone();
+        let view = cx.entity().downgrade();
+
+        let chips: Vec<AnyElement> = motion::presence_list("thread-chips", chips, window, cx)
+            .iter()
+            .map(|phase| {
+                let (id, label, running, time) = phase.value.clone();
+                let selected = focus.as_ref() == Some(&id);
+                let icon = if running {
+                    Spinner::new()
+                        .xsmall()
+                        .color(palette.muted)
+                        .into_any_element()
+                } else {
+                    Icon::new(IconName::Bot).size_3p5().into_any_element()
+                };
+                let chip = Button::new(SharedString::from(format!("thread-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .selected(selected)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(icon)
+                            .child(div().max_w(rems(12.)).truncate().child(label))
+                            .children(time.map(|time| {
+                                div()
+                                    .text_color(palette.muted)
+                                    .child(SharedString::from(time))
+                            })),
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = (!selected).then(|| id.clone());
+                        this.open_thread(next, cx);
+                    }));
+
+                motion::show(phase, chip).into_any_element()
+            })
+            .collect();
+
+        let more = motion::presence("thread-more", more, window, cx);
+        let more = motion::slot(more, |(count, listed)| {
+            let listed = listed.clone();
+            let view = view.clone();
+            Button::new("thread-more")
+                .ghost()
+                .xsmall()
+                .label(SharedString::from(format!("{count} more")))
+                .cursor_pointer()
+                .dropdown(Anchor::BottomLeft, move |mut menu, _, _| {
+                    menu = menu.min_w(px(240.));
+                    for (id, label) in &listed {
+                        let view = view.clone();
+                        let id = id.clone();
+                        menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                            move |_, _, cx| {
+                                let _ = view
+                                    .update(cx, |this, cx| this.open_thread(Some(id.clone()), cx));
+                            },
+                        ));
+                    }
+                    menu
+                })
+                .into_any_element()
+        });
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_1()
+            .when(!chips.is_empty(), |row| row.pb_1p5())
+            .children(chips)
+            .child(more)
+            .into_any_element()
+    }
+}
+
+fn tool_row(rows: &mut Vec<Row>, title: &str, mark: Mark) {
+    match rows.last_mut() {
+        Some(Row::Tools(tools)) => tools.push((title.to_owned(), mark)),
+        _ => rows.push(Row::Tools(vec![(title.to_owned(), mark)])),
+    }
+}
+
+fn title(thread: &Thread) -> String {
+    if thread.title.is_empty() {
+        "Subagent".to_owned()
+    } else {
+        thread.title.clone()
+    }
+}
+
+fn mark_label(mark: Mark, palette: &Palette) -> AnyElement {
+    match mark {
+        Mark::Running => h_flex()
+            .flex_none()
+            .gap_1p5()
+            .child(Spinner::new().xsmall().color(palette.muted))
+            .child("Running")
+            .into_any_element(),
+        Mark::Done => div()
+            .flex_none()
+            .text_color(palette.live)
+            .child("Done")
+            .into_any_element(),
+        Mark::Stopped => div()
+            .flex_none()
+            .text_color(palette.muted)
+            .child("Stopped")
+            .into_any_element(),
+    }
+}
+
+fn clock(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    }
+}

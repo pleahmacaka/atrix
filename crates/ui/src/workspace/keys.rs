@@ -72,6 +72,10 @@ impl Workspace {
 
         match self.page {
             Page::Chat(_) | Page::Channel(_) if !self.focus.is_focused(window) => cx.propagate(),
+            Page::Settings(Section::Agents) if let Some(config) = &self.agent_config => {
+                let search = config.read(cx).search().clone();
+                search.update(cx, |input, cx| input.focus(window, cx));
+            }
             Page::Settings(_) if nav => {
                 self.settings_filter
                     .update(cx, |input, cx| input.focus(window, cx));

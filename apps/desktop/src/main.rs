@@ -103,6 +103,8 @@ fn main() -> anyhow::Result<()> {
                     save_remote: None,
                 },
             );
+            #[cfg(windows)]
+            cx.set_global(atrix_ui::Topmost(instance::topmost));
 
             let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
             if let Err(error) = atrix_ui::open(cx, Some(local), Some(bounds), !probe()) {
@@ -132,6 +134,7 @@ async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()>
         token,
         owner,
         name: gethostname::gethostname().to_string_lossy().into_owned(),
+        speech: Some(Arc::new(Voice(dir.clone()))),
         dir,
         version: VERSION.to_owned(),
     })
@@ -143,6 +146,26 @@ async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()>
     }
 
     Ok(())
+}
+
+struct Voice(PathBuf);
+
+impl atrix_host::Recognizer for Voice {
+    fn installed(&self) -> bool {
+        atrix_ui::voice::ready(&self.0).is_some()
+    }
+
+    fn loaded(&self) -> bool {
+        atrix_ui::voice::loaded()
+    }
+
+    fn language(&self, wanted: Option<&str>) -> &'static str {
+        atrix_ui::voice::language(wanted)
+    }
+
+    fn recognize(&self, samples: &[f32], language: &str) -> anyhow::Result<String> {
+        atrix_ui::voice::recognize(&self.0, samples, language)
+    }
 }
 
 async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {

@@ -1,11 +1,16 @@
 mod agents;
 mod chosen;
 mod configs;
+mod extensions;
 mod harness;
 mod live;
+mod pairing;
+mod profiles;
 mod proxy;
 mod roster;
 mod search;
+mod speech;
+mod subagents;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -54,7 +59,10 @@ pub struct Config {
     pub name: String,
     pub dir: PathBuf,
     pub version: String,
+    pub speech: Option<Arc<dyn Recognizer>>,
 }
+
+pub use speech::Recognizer;
 
 pub struct Host {
     me: Remote,
@@ -73,6 +81,7 @@ pub struct Host {
     installing: tokio::sync::Mutex<()>,
     channels: Mutex<HashSet<Key>>,
     chosen: Mutex<chosen::Chosen>,
+    speech: speech::Speech,
     dir: PathBuf,
 }
 
@@ -121,6 +130,10 @@ enum Target {
     Version,
     Search(String),
     Tunnel(EndpointId),
+    Subagent(Key, String, String),
+    Speech,
+    Transcribe(speech::Request),
+    Profile(profiles::Request),
     Quit,
 }
 
@@ -149,6 +162,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         token: config.token,
         local: Some(config.port),
     };
+    profiles::init(&config.dir);
     let host = Arc::new(Host {
         roster: Mutex::new(Roster::load(&config.dir, &me)),
         me,
@@ -166,6 +180,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         installing: tokio::sync::Mutex::new(()),
         channels: Mutex::new(HashSet::new()),
         chosen: Mutex::new(chosen::Chosen::load(&config.dir)),
+        speech: speech::Speech::new(config.speech, &config.dir),
         dir: config.dir.clone(),
     });
 
@@ -304,8 +319,9 @@ impl Host {
                 }
                 Caller::Peer(_) => DENIED.to_owned(),
             },
-            Some(Target::Config(harness)) if local => configs::list(harness).await?,
-            Some(Target::ConfigSave(harness, path)) if local => {
+            Some(Target::Profile(request)) => self.profile(request, caller).await?,
+            Some(Target::Config(h)) if self.configurable(caller, &h) => configs::list(h).await?,
+            Some(Target::ConfigSave(harness, path)) if self.configurable(caller, &harness) => {
                 configs::save(&mut ws, harness, path).await?
             }
             Some(Target::Config(_) | Target::ConfigSave(..)) => DENIED.to_owned(),
@@ -316,6 +332,7 @@ impl Host {
                 mcp,
             }) => serde_json::to_string(&self.create(harness, cwd, config, mcp && local).await?)?,
             Some(Target::Search(query)) => serde_json::to_string(&self.search(query).await)?,
+            Some(Target::Subagent(key, agent, hint)) => subagents::serve(key, agent, hint).await?,
             Some(Target::Me) => match caller {
                 Caller::Local => {
                     serde_json::json!({ "link": self.me().link(), "version": self.version })
@@ -328,6 +345,11 @@ impl Host {
                 Caller::Peer(_) => DENIED.to_owned(),
             },
             Some(Target::Version) => self.version.clone(),
+            Some(Target::Speech) => serde_json::to_string(&self.speech.load(self.hears(caller)))?,
+            Some(Target::Transcribe(request)) if self.hears(caller) => {
+                self.speech.serve(&mut ws, request).await?
+            }
+            Some(Target::Transcribe(_)) => DENIED.to_owned(),
             Some(Target::Tunnel(id)) => match caller {
                 Caller::Local => atrix_client::tunnel(id).await?.to_string(),
                 Caller::Peer(_) => DENIED.to_owned(),
@@ -451,7 +473,14 @@ impl Host {
                 _ => Err(reject(StatusCode::BAD_REQUEST, "q is required")),
             },
             "tunnel" => Ok(Target::Tunnel(device()?)),
+            "speech" => Ok(Target::Speech),
+            "transcribe" => Ok(Target::Transcribe(speech::Request {
+                rate: params.get("rate").and_then(|rate| rate.parse().ok()),
+                language: params.get("language").cloned(),
+                live: params.get("live").is_some_and(|live| live == "1"),
+            })),
             "quit" => Ok(Target::Quit),
+            p if p.starts_with("profile") => profiles::request(p, &params).map(Target::Profile),
             "stamp" => Ok(Target::Stamp(key()?)),
             "retitle" => match params.get("title").map(|title| title.trim()) {
                 Some(title) if !title.is_empty() => Ok(Target::Retitle(key()?, title.to_owned())),
@@ -474,7 +503,23 @@ impl Host {
                 since: params.get("since").and_then(|value| value.parse().ok()),
                 mcp,
             }),
+            "subagent" => {
+                let param = |name: &str| params.get(name).cloned().unwrap_or_default();
+
+                Ok(Target::Subagent(key()?, param("agent"), param("hint")))
+            }
             _ => Err(reject(StatusCode::NOT_FOUND, "no such path")),
+        }
+    }
+
+    fn privileged(&self, caller: Caller) -> bool {
+        matches!(caller, Caller::Local) || lock(&self.roster).trusted(self.caller_id(caller))
+    }
+
+    fn hears(&self, caller: Caller) -> bool {
+        match caller {
+            Caller::Local => true,
+            Caller::Peer(_) => self.speech.shared() && self.privileged(caller),
         }
     }
 
@@ -512,148 +557,6 @@ impl Host {
             }
             _ => DENIED.to_owned(),
         }
-    }
-
-    fn pair(self: &Arc<Self>, link: &str) -> anyhow::Result<()> {
-        let device = Remote::parse(link).context("not a device link")?;
-        if device.id == self.me.id {
-            return Ok(());
-        }
-
-        let added = {
-            let mut roster = lock(&self.roster);
-            let added = roster.add(&device);
-            if added {
-                roster.save();
-            }
-            added
-        };
-
-        if added {
-            let host = self.clone();
-            tokio::spawn(async move {
-                let roster = lock(&host.roster).all();
-                match device.join(&roster).await {
-                    Ok(theirs) => host.absorb(device.id, &theirs),
-                    Err(error) => log::warn!("cannot pair with {}: {error:#}", device.name),
-                }
-                host.spread();
-            });
-        }
-
-        Ok(())
-    }
-
-    fn join(self: &Arc<Self>, incoming: &[Member]) -> Vec<Member> {
-        let roster = {
-            let mut roster = lock(&self.roster);
-            roster.adopt(incoming);
-            roster.save();
-            roster.all()
-        };
-        self.spread();
-
-        roster
-    }
-
-    fn sync(self: &Arc<Self>, caller: Caller, incoming: &[Member]) -> Option<Vec<Member>> {
-        let from = self.caller_id(caller);
-        if !lock(&self.roster).knows(from) {
-            return None;
-        }
-
-        self.absorb(from, incoming);
-
-        Some(lock(&self.roster).all())
-    }
-
-    fn absorb(self: &Arc<Self>, from: EndpointId, incoming: &[Member]) {
-        let changed = {
-            let mut roster = lock(&self.roster);
-            let trusted = roster.trusted(from);
-            let changed = roster.merge(incoming, trusted);
-            if changed {
-                roster.save();
-            }
-            changed
-        };
-
-        if changed {
-            self.spread();
-        }
-    }
-
-    fn trust(self: &Arc<Self>, caller: Caller, id: EndpointId) -> String {
-        let changed = {
-            let mut roster = lock(&self.roster);
-            if !roster.trusted(self.caller_id(caller)) {
-                return DENIED.to_owned();
-            }
-            let changed = roster.trust(id);
-            if changed {
-                roster.save();
-            }
-            changed
-        };
-
-        if changed {
-            self.spread();
-        }
-
-        "ok".to_owned()
-    }
-
-    fn unpair(self: &Arc<Self>, caller: Caller, id: EndpointId) -> String {
-        let removed = {
-            let mut roster = lock(&self.roster);
-            if id == self.me.id || !roster.trusted(self.caller_id(caller)) {
-                return DENIED.to_owned();
-            }
-            let removed = roster.unpair(id);
-            roster.save();
-            removed
-        };
-
-        if let Some(device) = removed {
-            self.send(device);
-            self.spread();
-        }
-
-        "ok".to_owned()
-    }
-
-    fn rename(self: &Arc<Self>, id: EndpointId, name: &str) {
-        let changed = {
-            let mut roster = lock(&self.roster);
-            let changed = roster.rename(id, name);
-            if changed {
-                roster.save();
-            }
-            changed
-        };
-
-        if changed {
-            self.spread();
-        }
-    }
-
-    fn spread(self: &Arc<Self>) {
-        let peers = lock(&self.roster).others();
-
-        for device in peers {
-            self.send(device);
-        }
-    }
-
-    fn send(self: &Arc<Self>, device: Remote) {
-        let host = self.clone();
-        tokio::spawn(async move {
-            let roster = lock(&host.roster).all();
-            match device.sync(&roster).await {
-                Ok(theirs) => host.absorb(device.id, &theirs),
-                Err(error) => log::debug!("cannot sync with {}: {error:#}", device.name),
-            }
-        });
     }
 
     async fn search(&self, query: String) -> Vec<Hit> {
@@ -790,10 +693,8 @@ impl Host {
             .map(|(key, _)| key.clone())
     }
 
-    fn servers(&self, mcp: bool, harness: &str, room: &str) -> Vec<McpServer> {
-        let Some(exe) = mcp.then(std::env::current_exe).and_then(Result::ok) else {
-            return Vec::new();
-        };
+    fn atrix_server(&self, mcp: bool, harness: &str, room: &str) -> Option<McpServer> {
+        let exe = mcp.then(std::env::current_exe).and_then(Result::ok)?;
         let home = std::path::absolute(&self.dir).unwrap_or_else(|_| self.dir.clone());
         let port = self.me.local.unwrap_or(atrix_client::PORT);
         let env = vec![
@@ -803,11 +704,11 @@ impl Host {
             EnvVariable::new("ATRIX_ROOM", room),
         ];
 
-        vec![McpServer::Stdio(
+        Some(McpServer::Stdio(
             McpServerStdio::new("atrix", exe)
                 .args(vec!["--mcp".to_owned()])
                 .env(env),
-        )]
+        ))
     }
 
     fn running(&self, harness: &str) -> bool {
@@ -878,6 +779,9 @@ impl Host {
             anyhow::bail!("{harness} did not start a session");
         };
 
+        let embeds = lock(&self.catalog)
+            .values()
+            .any(|known| known.harness == harness && known.embeds);
         let entry = SessionEntry {
             harness,
             id: id.0.to_string(),
@@ -886,6 +790,7 @@ impl Host {
             updated_at: None,
             open: true,
             live: false,
+            embeds,
         };
         let key = (entry.harness.clone(), entry.id.clone());
         if mcp {
@@ -921,7 +826,12 @@ impl Host {
                     )
                 })
                 .collect(),
-            mcp_servers: self.servers(mcp, harness, room),
+            mcp_servers: extensions::servers(
+                &self.dir,
+                harness,
+                self.atrix_server(mcp, harness, room),
+            ),
+            additional_directories: extensions::mount(&self.dir, harness),
             cancel: lock(&self.cancels)
                 .entry(room.to_owned())
                 .or_default()
@@ -938,7 +848,7 @@ impl Host {
         let (created, _) = tokio_tungstenite::connect_async(&options.url).await?;
         drop(created);
 
-        let transport = attach::spawnable(&attach::find(&harness)?)?;
+        let transport = attach::spawnable(&profiles::detect(&harness)?)?;
 
         Ok(tokio::spawn(async move {
             if let Err(error) = attach::run_reporting(options, harness, transport, started).await {

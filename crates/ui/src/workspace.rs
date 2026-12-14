@@ -5,12 +5,18 @@ mod devices;
 mod finder;
 mod general;
 mod keys;
+mod mcp_settings;
 mod outdated;
 mod pairing;
 mod panes;
+mod pip;
 mod preferences;
+mod profiles;
+mod recognition;
 mod sessions;
+mod shelf;
 mod sidebar;
+mod skills;
 mod titlebar;
 mod upgrade;
 mod voice;
@@ -198,6 +204,7 @@ impl Workspace {
                 this.change(window, cx, |settings| settings.accent = hex);
             }),
             cx.observe_global_in::<Settings>(window, |this, window, cx| {
+                this.sync_agent_inbox(cx);
                 let effective = Settings::get(cx).accent().unwrap_or(cx.theme().primary);
                 let shown = this.accent.read(cx).value().map(|color| color.to_hex());
                 if shown == Some(effective.to_hex()) {
@@ -206,6 +213,10 @@ impl Workspace {
 
                 this.accent
                     .update(cx, |state, cx| state.set_value(effective, window, cx));
+            }),
+            cx.observe_global::<crate::inbox::Inbox>(|_, cx| cx.notify()),
+            cx.observe_global_in::<crate::mention::Sessions>(window, |this, window, cx| {
+                this.follow_mention(window, cx);
             }),
             cx.subscribe_in(&link, window, |this, _, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -349,6 +360,7 @@ impl Workspace {
                     this.agents = Rc::new(agents);
                     this.upkeep
                         .retain(|_, upkeep| *upkeep != outdated::Upkeep::Failed);
+                    this.sync_agent_inbox(cx);
                     cx.notify();
                 }
                 Err(error) => log::info!("cannot list agents: {error:#}"),
@@ -369,11 +381,13 @@ impl Workspace {
             window,
             |this, compose, event, window, cx| match event {
                 ComposeEvent::Back => this.show(Page::Home, cx),
-                ComposeEvent::Started(device, entry, text) => {
+                ComposeEvent::Started(device, entry, text, mentions) => {
                     compose.update(cx, |compose, cx| compose.clear(window, cx));
                     this.select(*device, (**entry).clone(), window, cx);
                     if let Page::Chat(chat) = &this.page {
-                        chat.update(cx, |chat, cx| chat.queue(text.clone(), cx));
+                        chat.update(cx, |chat, cx| {
+                            chat.queue(text.clone(), mentions.clone(), cx)
+                        });
                     }
                     this.refresh(cx);
                 }

@@ -3,10 +3,13 @@ mod attach;
 mod blocks;
 mod draft;
 mod find;
+mod mention;
 mod outbox;
+mod place;
 mod rail;
 mod seek;
 mod slash;
+mod subagents;
 mod title;
 
 use std::collections::{HashMap, HashSet};
@@ -21,8 +24,7 @@ use futures::future::{Either, select};
 use futures::{FutureExt, StreamExt};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -36,11 +38,14 @@ use self::ask::Answers;
 use self::attach::Attachment;
 use self::find::Find;
 use self::outbox::Outbox;
+pub use self::place::Place;
 use self::rail::Marker;
 use self::seek::Seek;
-use self::slash::Slash;
+
+use self::subagents::Subagents;
 use self::title::Naming;
 use crate::autoscroll::{self, Autoscroll};
+use crate::compose::suggest::Suggest;
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::transcript::Transcript;
@@ -66,6 +71,7 @@ pub enum ChatEvent {
     Back,
     Closed,
     Renamed,
+    PopOut,
 }
 
 pub struct Chat {
@@ -93,11 +99,13 @@ pub struct Chat {
     answers: Answers,
     back: bool,
     shared: bool,
+    place: Place,
     opened: Option<Instant>,
     born: HashMap<usize, Instant>,
     autoscroll: Option<Autoscroll>,
-    slash: Slash,
-    queued: Option<String>,
+    slash: Suggest,
+    queued: Option<(String, Vec<Attachment>)>,
+    mentions: mention::Mentions,
     outbox: Outbox,
     started: Option<Instant>,
     ticker: Task<()>,
@@ -108,6 +116,7 @@ pub struct Chat {
     anchor: FocusHandle,
     mic: Entity<Mic>,
     kept: Task<()>,
+    subagents: Subagents,
     _subscription: Subscription,
     _intercept: Subscription,
     _mic: Subscription,
@@ -123,18 +132,8 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| menu::field("Ask anything...", window, cx));
-        let subscription =
-            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Focus => this.recent(cx),
-                InputEvent::Change => {
-                    this.slash.pick = 0;
-                    this.keep(cx);
-                    cx.notify();
-                }
-                _ => cx.notify(),
-            });
+        let input = cx.new(|cx| menu::field(place::PROMPT, window, cx));
+        let subscription = Self::listen(&input, window, cx);
         let mic = cx.new(|cx| Mic::new(input.clone(), cx));
         let heard_mic = cx.observe(&mic, |_, _, cx| cx.notify());
         let chat = cx.entity().downgrade();
@@ -152,8 +151,8 @@ impl Chat {
                     let _ = this.update(cx, |this, cx| {
                         this.room = Some(room);
                         this.opened = Some(Instant::now());
-                        if let Some(text) = this.queued.take() {
-                            this.post(text, Vec::new(), cx);
+                        if let Some((text, attachments)) = this.queued.take() {
+                            this.post(text, attachments, cx);
                         }
                         cx.notify();
                     });
@@ -207,11 +206,13 @@ impl Chat {
             answers: Answers::default(),
             back: false,
             shared: false,
+            place: Place::Fixed,
             opened: None,
             born: HashMap::new(),
             autoscroll: None,
-            slash: Slash::default(),
+            slash: Suggest::default(),
             queued: None,
+            mentions: mention::Mentions::default(),
             outbox: Outbox::default(),
             started: None,
             ticker: Task::ready(()),
@@ -222,6 +223,7 @@ impl Chat {
             anchor: cx.focus_handle(),
             mic,
             kept: Task::ready(()),
+            subagents: Subagents::default(),
             _subscription: subscription,
             _intercept: intercept,
             _mic: heard_mic,
@@ -295,6 +297,7 @@ impl Chat {
             Settings::remember(&self.entry.harness, &self.transcript.options, cx);
         }
         self.relist();
+        self.threads_changed(cx);
         if ended {
             self.flush(cx);
         }
@@ -342,6 +345,7 @@ impl Chat {
     fn idle(&self) -> bool {
         self.room.is_some()
             && !self.reloading
+            && !self.retitling
             && !self.transcript.running
             && self.heard.elapsed() >= FOLLOW.max(self.reload_cost * 2)
     }
@@ -419,6 +423,7 @@ impl Chat {
                     this.tick(cx);
                 }
                 this.relist();
+                this.threads_changed(cx);
                 this.reloading = false;
                 this.reload_cost = started.elapsed();
                 this.heard = Instant::now();
@@ -478,6 +483,7 @@ impl Chat {
     }
 
     pub fn set_shared(&mut self, shared: bool, cx: &mut Context<Self>) {
+        let shared = shared && self.place != Place::Window;
         if self.shared != shared {
             self.shared = shared;
             cx.notify();
@@ -499,7 +505,7 @@ impl Chat {
             .relative()
             .w_full()
             .px_6()
-            .children(self.render_commands(true, &palette, window, cx))
+            .children(self.render_commands(true, window, cx))
             .child(self.render_outbox(true, &palette, window, cx))
             .child(self.render_composer(&palette, window, cx))
             .into_any_element()
@@ -523,11 +529,17 @@ impl Chat {
             .unwrap_or_else(|| cx.global::<Profile>().me.clone())
     }
 
-    pub fn queue(&mut self, text: String, cx: &mut Context<Self>) {
+    pub fn queue(
+        &mut self,
+        text: String,
+        mentions: Vec<crate::mention::Target>,
+        cx: &mut Context<Self>,
+    ) {
+        let attachments = self.mentioned(mentions, cx);
         if self.room.is_some() {
-            self.post(text, Vec::new(), cx);
+            self.post(text, attachments, cx);
         } else {
-            self.queued = Some(text);
+            self.queued = Some((text, attachments));
         }
     }
 
@@ -563,6 +575,7 @@ impl Chat {
             return;
         }
 
+        let text = self.forward(text, cx);
         let attachments = std::mem::take(&mut self.attachments);
         if self.transcript.running || !self.outbox.is_empty() {
             self.outbox.push(text, attachments);
@@ -578,17 +591,26 @@ impl Chat {
     }
 
     fn post(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
-        let Some(room) = &self.room else {
-            return;
-        };
         if text.is_empty() && attachments.is_empty() {
+            return;
+        }
+        if !self.mentions_ready(&attachments, cx) {
+            self.outbox.defer(text, attachments);
+            cx.notify();
             return;
         }
 
         let agent = self.agent();
         let content = std::iter::once(format!("@{agent} {text}").into())
-            .chain(attachments.into_iter().map(|attachment| attachment.block))
-            .collect();
+            .chain(
+                attachments
+                    .into_iter()
+                    .flat_map(|attachment| self.blocks_of(attachment, cx)),
+            )
+            .collect::<Vec<_>>();
+        let Some(room) = &self.room else {
+            return;
+        };
         room.send(Event::Message {
             from: Participant::Human(self.me(cx)),
             content,
@@ -749,10 +771,11 @@ impl Render for Chat {
 
         let palette = Palette::of(cx);
         let title = self.render_title(&palette, window, cx);
-        let transcript = self.render_transcript(&palette, window, cx);
+        let transcript = self.render_view(&palette, window, cx);
         let rail = self.render_rail(&palette, window, cx);
-        let commands = self.render_commands(!self.shared, &palette, window, cx);
+        let commands = self.render_commands(!self.shared, window, cx);
         let outbox = self.render_outbox(!self.shared, &palette, window, cx);
+        let strip = self.render_strip(!self.shared, &palette, window, cx);
         let finder = self.render_find(&palette, window, cx);
         let autoscroll = autoscroll::overlay(
             self.autoscroll.as_ref(),
@@ -779,16 +802,26 @@ impl Render for Chat {
             }))
             .child(div().absolute().size_0().track_focus(&self.anchor))
             .children(autoscroll)
-            .child(header(title.flex_1()).h_10().when(self.back, |row| {
-                row.child(
-                    Button::new("find-open")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Search))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            .when(self.place != Place::Window, |column| {
+                column.child(
+                    header(title.flex_1())
+                        .h_10()
+                        .when(self.shared, |row| row.pr_10())
+                        .when(self.back, |row| {
+                            row.child(
+                                Button::new("find-open")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Search))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_find(window, cx)
+                                    })),
+                            )
+                        })
+                        .children(self.render_pop(cx)),
                 )
-            }))
+            })
             .child(
                 div()
                     .id("transcript")
@@ -804,8 +837,7 @@ impl Render for Chat {
                     )
                     .child(transcript)
                     .children(rail)
-                    .child(finder)
-                    .vertical_scrollbar(&self.list),
+                    .child(finder),
             )
             .child(
                 div()
@@ -817,6 +849,7 @@ impl Render for Chat {
                     .flex_none()
                     .pb_3()
                     .relative()
+                    .child(strip)
                     .children(commands)
                     .child(outbox)
                     .child(motion::dock(docked, |ask| match ask {

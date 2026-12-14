@@ -134,6 +134,7 @@ impl Workspace {
         let mode = match self.page {
             Page::Settings(section) => Mode::Settings(section),
             Page::Search => Mode::Search,
+            Page::Knowledge(_) => Mode::Knowledge,
             _ if self.chatting(cx) => Mode::Chat,
             _ => Mode::Sessions,
         };
@@ -160,6 +161,12 @@ impl Workspace {
                 .render_settings_nav(*section, &palette, window, cx)
                 .into_any_element(),
             Mode::Search => self.render_facets(&palette, window, cx).into_any_element(),
+            Mode::Knowledge => match self.knowledge.clone() {
+                Some(knowledge) => {
+                    knowledge.update(cx, |knowledge, cx| knowledge.render_nav(window, cx))
+                }
+                None => div().into_any_element(),
+            },
             Mode::Chat => self.render_channels(window, cx).into_any_element(),
             Mode::Sessions => sessions.take().unwrap_or_else(|| div().into_any_element()),
         });
@@ -349,6 +356,8 @@ impl Workspace {
                         this.show(Page::Home, cx)
                     }),
                 );
+                self._subscriptions
+                    .push(cx.observe(&knowledge, |_, _, cx| cx.notify()));
                 self.knowledge = Some(knowledge.clone());
                 knowledge
             }
@@ -391,6 +400,7 @@ enum Mode {
     Chat,
     Settings(Section),
     Search,
+    Knowledge,
 }
 
 pub(super) fn nav_item(

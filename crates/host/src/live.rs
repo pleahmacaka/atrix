@@ -8,8 +8,13 @@ pub(crate) fn live_sessions() -> HashSet<String> {
         return HashSet::new();
     };
 
-    let mut live = claude_live(&home.join(".claude").join("sessions"));
-    live.extend(codex_live(&home.join(".codex").join("thread-writer-locks")));
+    let mut live = HashSet::new();
+    for root in crate::profiles::homes("claude-code", &home, ".claude") {
+        live.extend(claude_live(&root.join("sessions")));
+    }
+    for root in crate::profiles::homes("codex", &home, ".codex") {
+        live.extend(codex_live(&root.join("thread-writer-locks")));
+    }
 
     live
 }
@@ -55,8 +60,9 @@ pub(crate) fn end_agent(session: &str) {
     let Some(home) = std::env::home_dir() else {
         return;
     };
-    let agents: Vec<sysinfo::Pid> = claude_records(&home.join(".claude").join("sessions"))
-        .into_iter()
+    let agents: Vec<sysinfo::Pid> = crate::profiles::homes("claude-code", &home, ".claude")
+        .iter()
+        .flat_map(|root| claude_records(&root.join("sessions")))
         .filter(|(_, id)| id == session)
         .map(|(pid, _)| pid)
         .collect();

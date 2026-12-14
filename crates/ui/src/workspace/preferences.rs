@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::slider::{Slider, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
@@ -11,6 +12,8 @@ use gpui_kit::{
     Anchor, AnyElement, App, Context, Entity, SharedString, Window, div, px, rems, rgb, rgba,
 };
 
+use super::mcp_settings::McpSettings;
+use super::skills::SkillsSettings;
 use super::{Page, Workspace, header};
 use super::{agent_config, outdated};
 use crate::invite::{Invite, Paired};
@@ -26,16 +29,20 @@ pub enum Section {
     General,
     Devices,
     Agents,
+    Mcp,
+    Skills,
     Sync,
     Appearance,
     Voice,
     Experimental,
 }
 
-pub(super) const SECTIONS: [(Section, IconName, &str); 7] = [
+pub(super) const SECTIONS: [(Section, IconName, &str); 9] = [
     (Section::General, IconName::Settings, "General"),
     (Section::Devices, IconName::Monitor, "Devices"),
     (Section::Agents, IconName::Bot, "Agents"),
+    (Section::Mcp, IconName::Plug, "MCP"),
+    (Section::Skills, IconName::Sparkles, "Skills"),
     (Section::Sync, IconName::ArrowLeftRight, "Sync"),
     (Section::Appearance, IconName::Palette, "Appearance"),
     (Section::Voice, IconName::Mic, "Voice"),
@@ -187,6 +194,7 @@ impl Workspace {
         };
         let body = v_flex()
             .id("settings-body")
+            .text_sm()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -238,6 +246,8 @@ impl Workspace {
             Section::General => self.render_general(&filter, palette, window, cx),
             Section::Devices => self.render_devices(&filter, palette, window, cx),
             Section::Agents => self.render_agents(&filter, palette, window, cx),
+            Section::Mcp => self.render_shelf::<McpSettings>(window, cx),
+            Section::Skills => self.render_shelf::<SkillsSettings>(window, cx),
             Section::Sync => self.render_sync(&filter, palette, window, cx),
             Section::Appearance => self.render_appearance(&filter, palette, window, cx),
             Section::Voice => self.render_voice(&filter, palette, window, cx),
@@ -262,15 +272,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = if super::MOBILE {
-            Vec::new()
-        } else {
-            self.outdated_rows(cx)
-        };
+        let rows = self.outdated_rows(cx);
+        self.ensure_profiles(cx);
+        let extra = self.profile_harnesses(cx);
         let view = cx.entity().downgrade();
         let list: Vec<_> = self
             .agents
             .iter()
+            .chain(&extra)
             .filter(|agent| filter.admits(&crate::agents::name(&agent.harness)))
             .cloned()
             .collect();
@@ -286,7 +295,19 @@ impl Workspace {
 
             Some(side.into_any_element())
         };
-        let cards = crate::agents::cards("settings-agent-cards", &list, palette, &side, window, cx);
+        let below = |agent: &atrix_client::Agent, window: &mut Window, cx: &mut App| {
+            super::profiles::rows(&agent.harness, &view, window, cx)
+        };
+        let cards = crate::agents::cards(
+            "settings-agent-cards",
+            &list,
+            palette,
+            &side,
+            &below,
+            window,
+            cx,
+        );
+        let add = super::profiles::add(&view, window, cx);
         let empty = motion::presence("agents-empty", list.is_empty().then_some(()), window, cx);
         let muted = palette.muted;
 
@@ -294,6 +315,7 @@ impl Workspace {
             .gap_2()
             .child(tools)
             .children(cards)
+            .child(add)
             .child(motion::band(empty, |_| {
                 div()
                     .py_2()
@@ -313,7 +335,7 @@ impl Workspace {
     }
 
     fn admits(&self, section: Section, cx: &App) -> bool {
-        if super::MOBILE && section == Section::Voice {
+        if super::MOBILE && matches!(section, Section::Voice | Section::Mcp | Section::Skills) {
             return false;
         }
         let filter = self.filter(section, cx);
@@ -323,6 +345,13 @@ impl Workspace {
                 .titles(section)
                 .iter()
                 .any(|title| filter.admits(title))
+            || (section == Section::Agents
+                && (self.agent_config.as_ref()).is_some_and(|config| {
+                    filter
+                        .0
+                        .as_deref()
+                        .is_some_and(|query| config.read(cx).matches(query))
+                }))
     }
 
     pub(super) fn follow_filter(&mut self, cx: &mut Context<Self>) {
@@ -346,7 +375,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        keep_if(title, filter.admits(title), element, window, cx)
+        reveal(
+            format!("keep/{title}"),
+            filter.admits(title),
+            element,
+            window,
+            cx,
+        )
     }
 
     fn titles(&self, section: Section) -> Vec<String> {
@@ -358,9 +393,10 @@ impl Workspace {
                 "Setup",
                 "Update automatically",
                 "Keep running in background",
-                "Atrix MCP",
                 "Reset settings",
             ],
+            Section::Mcp => &["Atrix MCP", "Add server"],
+            Section::Skills => &["Add skill"],
             Section::Sync => &["Pair a device", "Add device"],
             Section::Appearance => &[
                 "Acrylic window",
@@ -422,22 +458,7 @@ impl Workspace {
                 motion::row(phase, nav)
             })
             .collect();
-        let field = menu::editable(&self.settings_filter).child(menu::input(
-            &self.settings_filter,
-            window,
-            cx,
-            |input| {
-                input
-                    .rounded_lg()
-                    .px_2()
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size_4()
-                            .text_color(palette.muted),
-                    )
-                    .cleanable(true)
-            },
-        ));
+        let field = search(&self.settings_filter, palette, window, cx);
 
         v_flex()
             .flex_1()
@@ -702,11 +723,11 @@ pub(super) fn row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div>
     line(title)
         .border_t_1()
         .border_color(rgba(0xffffff0d))
-        .py_3()
+        .py_2p5()
 }
 
 fn child_row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
-    line(title).text_sm().pt_0p5().pb_3()
+    line(title).text_color(rgba(0xffffffb3)).pt_0p5().pb_2p5()
 }
 
 fn line(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
@@ -756,8 +777,8 @@ pub(super) fn nest(
     let mut children = Some(children);
 
     v_flex()
-        .child(keep_if(
-            title,
+        .child(reveal(
+            format!("keep/{title}"),
             matched || filter.admits(title),
             element,
             window,
@@ -779,24 +800,28 @@ pub(super) fn nest(
                         .rounded_full()
                         .bg(guide),
                 )
-                .children(
-                    rows.into_iter()
-                        .map(|(child, row)| keep_if(child, filter.admits(child), row, window, cx)),
-                )
+                .children(rows.into_iter().map(|(child, row)| {
+                    reveal(
+                        format!("keep/{child}"),
+                        filter.admits(child),
+                        row,
+                        window,
+                        cx,
+                    )
+                }))
                 .into_any_element()
         }))
         .into_any_element()
 }
 
-fn keep_if(
-    title: &str,
+pub(super) fn reveal(
+    id: impl Into<SharedString>,
     open: bool,
     element: impl IntoElement,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let id = SharedString::from(format!("keep/{title}"));
-    let shown = motion::presence(id, open.then_some(()), window, cx);
+    let shown = motion::presence(id.into(), open.then_some(()), window, cx);
     let mut element = Some(element.into_any_element());
 
     motion::band(shown, |_| {
@@ -813,22 +838,51 @@ pub(super) fn group(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let id = SharedString::from(format!("group/{key}"));
-    let shown = motion::presence(id, open.then_some(()), window, cx);
-    let mut body = Some(body.into_any_element());
+    let body = div().pb_3().child(card(palette, body));
 
-    motion::band(shown, |_| {
-        let body = body.take().unwrap_or_else(|| div().into_any_element());
+    reveal(format!("group/{key}"), open, body, window, cx)
+}
 
-        div().pb_4().child(card(palette, body)).into_any_element()
+pub(super) fn search(
+    state: &Entity<InputState>,
+    palette: &Palette,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let muted = palette.muted;
+
+    menu::editable(state).child(menu::input(state, window, cx, |input| {
+        input
+            .rounded_lg()
+            .px_2()
+            .prefix(Icon::new(IconName::Search).size_4().text_color(muted))
+            .cleanable(true)
+    }))
+}
+
+pub(super) fn failure(
+    id: &'static str,
+    error: Option<SharedString>,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let danger = palette.danger;
+
+    motion::band(motion::presence(id, error, window, cx), |error| {
+        div()
+            .text_sm()
+            .text_color(danger)
+            .child(error.clone())
+            .into_any_element()
     })
     .into_any_element()
 }
 
 pub(super) fn card(palette: &Palette, body: impl IntoElement) -> gpui_kit::Div {
     div()
-        .px_4()
-        .rounded_xl()
+        .px_3p5()
+        .rounded_lg()
         .border_1()
         .border_color(palette.selected)
         .bg(palette.hover)

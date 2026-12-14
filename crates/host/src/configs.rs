@@ -74,6 +74,9 @@ fn store(harness: &str, path: &str, sent: &ConfigSave) -> anyhow::Result<()> {
 }
 
 fn known(harness: &str) -> anyhow::Result<Vec<tackroom::ConfigFile>> {
+    if tackroom::split(harness).1.is_some() {
+        return Ok(crate::profiles::detect(harness)?.config_files());
+    }
     let found = tackroom::harness(harness)
         .with_context(|| format!("{harness} is unknown. Update Atrix."))?;
     let detected = tackroom::scan([found])

@@ -8,7 +8,8 @@ use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Context, SharedString, WeakEntity, Window, div, px};
 
-use super::Workspace;
+use super::{MOBILE, Workspace};
+use crate::inbox::{Inbox, Item, Kind, Progress, State};
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::{agents, motion, spawn};
@@ -42,10 +43,6 @@ pub(super) struct Row {
 }
 
 impl Row {
-    pub(super) fn harness(&self) -> &str {
-        &self.harness
-    }
-
     pub(super) fn version(&self, agent: &Agent) -> Option<String> {
         let current = agents::tag(agent.version.as_deref()?);
 
@@ -75,6 +72,9 @@ impl Row {
 
 impl Workspace {
     pub(super) fn outdated_rows(&self, cx: &App) -> Vec<Row> {
+        if MOBILE {
+            return Vec::new();
+        }
         let skipped = &Settings::get(cx).skipped;
 
         self.agents
@@ -121,11 +121,13 @@ impl Workspace {
                             this.upkeep.insert(harness, Upkeep::Failed);
                         }
                     }
+                    this.sync_agent_inbox(cx);
                     cx.notify();
                 });
             })
             .detach();
         }
+        self.sync_agent_inbox(cx);
         cx.notify();
     }
 }
@@ -243,7 +245,7 @@ pub(super) fn side(
             let _ = view.update(cx, |this, cx| this.run(job, vec![harness.clone()], cx));
         }
     };
-    let skip = row.as_ref().and_then(|row| row.update.clone());
+    let update = row.as_ref().and_then(|row| row.update.clone());
     let job = row.as_ref().map_or(Job::Restart, Row::job);
     let id = |name: &str| SharedString::from(format!("{name}/{}", agent.harness));
     let harness = agent.harness.clone();
@@ -260,15 +262,12 @@ pub(super) fn side(
                 .into_any_element(),
             Offer::Update => {
                 let harness = harness.clone();
-                let version = skip.clone().unwrap_or_default();
+                let version = update.clone().unwrap_or_default();
                 h_flex()
                     .gap_0p5()
                     .child(icon(id("skip"), IconName::CircleX, "Skip").on_click({
                         let skipped = skipped.clone();
-                        move |_, _, cx| {
-                            Settings::skip(&harness, &version, cx);
-                            let _ = skipped.update(cx, |_, cx| cx.notify());
-                        }
+                        move |_, _, cx| skip(&skipped, &harness, &version, cx)
                     }))
                     .child(
                         icon(id("update"), IconName::ArrowUp, "Update").on_click(act(Job::Update)),
@@ -287,4 +286,71 @@ pub(super) fn side(
         })
         .into_any_element(),
     )
+}
+
+impl Workspace {
+    pub(super) fn sync_agent_inbox(&self, cx: &mut Context<Self>) {
+        let rows = self.outdated_rows(cx);
+        let view = cx.entity().downgrade();
+        let items = self
+            .agents
+            .iter()
+            .filter_map(|agent| {
+                let row = rows.iter().find(|row| row.harness == agent.harness)?;
+                Some(agent_item(agent, row, &view))
+            })
+            .collect();
+
+        Inbox::sync("agent/", items, cx);
+    }
+}
+
+fn agent_item(agent: &Agent, row: &Row, view: &WeakEntity<Workspace>) -> Item {
+    let harness = agent.harness.clone();
+    let act = |job: Job| {
+        let view = view.clone();
+        let harness = harness.clone();
+        move |_: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.run(job, vec![harness.clone()], cx));
+        }
+    };
+    let item = |state: State| {
+        let item = Item::new(
+            format!("agent/{harness}"),
+            Kind::Agent(harness.clone()),
+            agents::name(&harness),
+            state,
+        );
+        match row.version(agent) {
+            Some(version) => item.detail(version),
+            None => item,
+        }
+    };
+
+    match row.offer() {
+        Offer::Busy(_) => item(State::Running).progress(Progress::Indeterminate),
+        Offer::Retry => item(State::Failed)
+            .detail("Cannot refresh the agent, check the host and retry.")
+            .action("retry", IconName::RotateCw, "Retry", act(row.job())),
+        Offer::Update => {
+            let (view, name) = (view.clone(), harness.clone());
+            let version = row.update.clone().unwrap_or_default();
+            item(State::Actionable)
+                .action("skip", IconName::CircleX, "Skip", move |_, cx| {
+                    skip(&view, &name, &version, cx);
+                })
+                .action("update", IconName::ArrowUp, "Update", act(Job::Update))
+        }
+        Offer::Restart => item(State::Actionable).action(
+            "restart",
+            IconName::RotateCw,
+            "Restart",
+            act(Job::Restart),
+        ),
+    }
+}
+
+fn skip(view: &WeakEntity<Workspace>, harness: &str, version: &str, cx: &mut App) {
+    Settings::skip(harness, version, cx);
+    let _ = view.update(cx, |_, cx| cx.notify());
 }

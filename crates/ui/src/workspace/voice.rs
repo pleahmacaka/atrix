@@ -1,20 +1,22 @@
 use std::collections::{HashMap, HashSet};
-use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytesize::ByteSize;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, SharedString, Task, Window, div, px, relative, rems, rgba, svg,
+    AnimationExt, AnyElement, Context, SharedString, Task, Window, div, px, relative, rems, rgba,
+    svg,
 };
 
 use super::Workspace;
 use super::preferences::{Filter, group, row};
+use crate::inbox::{Inbox, Item, Kind, Progress, State as Status};
 use crate::motion;
 use crate::settings::Settings;
 use crate::style::Palette;
@@ -22,7 +24,7 @@ use crate::voice::{self, Fetch, MODELS, Model};
 
 const PROGRESS: Duration = Duration::from_millis(250);
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum State {
     Idle,
     Fetching(u32),
@@ -30,8 +32,18 @@ enum State {
     Installed,
 }
 
+impl State {
+    fn key(self) -> Self {
+        match self {
+            Self::Fetching(_) => Self::Fetching(0),
+            state => state,
+        }
+    }
+}
+
 pub(super) struct Voice {
     fetches: HashMap<&'static str, Arc<Fetch>>,
+    failed: HashSet<&'static str>,
     installed: HashSet<&'static str>,
     leftovers: Vec<(String, u64)>,
     ticker: Task<()>,
@@ -49,6 +61,7 @@ impl Voice {
 
         Self {
             fetches: HashMap::new(),
+            failed: HashSet::new(),
             installed,
             leftovers: data.map(voice::leftovers).unwrap_or_default(),
             ticker: Task::ready(()),
@@ -62,47 +75,32 @@ impl Voice {
             self.installed.remove(model.repo);
         }
     }
-
-    fn busy(&self) -> bool {
-        self.fetches.values().any(|fetch| !fetch.finished())
-    }
 }
 
 impl Workspace {
     fn voice_state(&self, model: &Model) -> State {
         match self.voice.fetches.get(model.repo) {
-            Some(fetch) if !fetch.finished() => {
-                State::Fetching((fetch.progress() * 100.).floor() as u32)
-            }
-            Some(fetch) if fetch.failed().is_some() => State::Failed,
-            _ if self.voice.installed.contains(model.repo) => State::Installed,
-            _ => State::Idle,
+            Some(fetch) => State::Fetching((fetch.progress() * 100.).floor() as u32),
+            None if self.voice.failed.contains(model.repo) => State::Failed,
+            None if self.voice.installed.contains(model.repo) => State::Installed,
+            None => State::Idle,
         }
     }
 
     fn fetch(&mut self, data: PathBuf, model: &'static Model, cx: &mut Context<Self>) {
+        self.voice.failed.remove(model.repo);
         self.voice
             .fetches
             .insert(model.repo, voice::start(&data, model));
+        self.track_models(&data, cx);
         self.voice.ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(PROGRESS).await;
                 let busy = this.update(cx, |this, cx| {
-                    let done: Vec<&'static Model> = MODELS
-                        .iter()
-                        .filter(|model| {
-                            this.voice
-                                .fetches
-                                .get(model.repo)
-                                .is_some_and(|fetch| fetch.finished())
-                        })
-                        .collect();
-                    for model in done {
-                        this.voice.recheck(&data, model);
-                    }
+                    this.track_models(&data, cx);
                     cx.notify();
 
-                    this.voice.busy()
+                    !this.voice.fetches.is_empty()
                 });
                 if !matches!(busy, Ok(true)) {
                     break;
@@ -112,15 +110,73 @@ impl Workspace {
         cx.notify();
     }
 
+    fn track_models(&mut self, data: &Path, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+
+        for model in &MODELS {
+            let Some(fetch) = self.voice.fetches.get(model.repo).cloned() else {
+                continue;
+            };
+            let id = format!("model/{}", model.repo);
+            if !fetch.finished() {
+                let (done, total) = fetch.bytes();
+                let view = view.clone();
+                let item = Item::new(
+                    id,
+                    Kind::Model,
+                    format!("Downloading {}", model.name),
+                    Status::Running,
+                )
+                .action("cancel", IconName::X, "Cancel", move |_, cx| {
+                    let _ = view.update(cx, |this, cx| this.cancel(model, cx));
+                });
+                let item = if total == 0 {
+                    item.progress(Progress::Indeterminate)
+                } else {
+                    item.progress(Progress::Fraction(done as f32 / total as f32))
+                        .detail(format!("{} / {}", amount(done), amount(total)))
+                };
+                Inbox::put(item, cx);
+                continue;
+            }
+
+            self.voice.fetches.remove(model.repo);
+            self.voice.recheck(data, model);
+            if fetch.failed().is_some() {
+                self.voice.failed.insert(model.repo);
+                let view = view.clone();
+                let data = data.to_owned();
+                let item = Item::new(id, Kind::Model, model.name, Status::Failed)
+                    .detail("Cannot download the model, check the connection and retry.")
+                    .action("retry", IconName::RotateCw, "Retry", move |_, cx| {
+                        let _ = view.update(cx, |this, cx| this.fetch(data.clone(), model, cx));
+                    })
+                    .dismissible();
+                Inbox::put(item, cx);
+            } else {
+                let item = Item::new(
+                    id,
+                    Kind::Model,
+                    format!("{} installed", model.name),
+                    Status::Done,
+                )
+                .dismissible();
+                Inbox::put(item, cx);
+            }
+        }
+    }
+
     fn cancel(&mut self, model: &'static Model, cx: &mut Context<Self>) {
         if let Some(fetch) = self.voice.fetches.remove(model.repo) {
             fetch.cancel();
         }
+        Inbox::remove(&format!("model/{}", model.repo), cx);
         cx.notify();
     }
 
     fn uninstall(&mut self, data: PathBuf, model: &'static Model, cx: &mut Context<Self>) {
         self.voice.fetches.remove(model.repo);
+        self.voice.failed.remove(model.repo);
         let folder = data.clone();
         let removed = cx
             .background_executor()
@@ -214,7 +270,7 @@ impl Workspace {
             return div().into_any_element();
         };
 
-        let installed = !self.voice.installed.is_empty();
+        let installed = !self.voice.installed.is_empty() || voice::route::remote_ready(cx);
         let enable = row("Voice input").child(
             Switch::new("voice-input")
                 .checked(installed && Settings::get(cx).voice)
@@ -229,7 +285,7 @@ impl Workspace {
             let state = self.voice_state(model);
             let shown = motion::presence_by(
                 SharedString::from(format!("voice/{}", model.repo)),
-                Some((discriminant(&state), state)),
+                Some((state.key(), state)),
                 window,
                 cx,
             );
@@ -260,6 +316,7 @@ impl Workspace {
                 window,
                 cx,
             ))
+            .child(self.render_recognition(filter, palette, window, cx))
             .child(group(
                 "voice-models",
                 models_open,
@@ -311,7 +368,11 @@ impl Workspace {
                                 .h_full()
                                 .rounded_full()
                                 .bg(cx.theme().primary)
-                                .w(relative(*percent as f32 / 100.)),
+                                .with_spring(
+                                    id("progress"),
+                                    motion::spring(*percent as f32 / 100.),
+                                    |bar, width| bar.w(relative(width.clamp(0., 1.))),
+                                ),
                         ),
                 )
                 .child(
@@ -370,10 +431,15 @@ impl Workspace {
 }
 
 pub(super) fn names() -> Vec<String> {
-    std::iter::once("Voice input")
-        .chain(MODELS.iter().map(|model| model.name))
-        .map(str::to_owned)
-        .collect()
+    [
+        "Voice input",
+        super::recognition::DEVICE,
+        super::recognition::SHARE,
+    ]
+    .into_iter()
+    .chain(MODELS.iter().map(|model| model.name))
+    .map(str::to_owned)
+    .collect()
 }
 
 fn titled(
@@ -408,4 +474,8 @@ fn titled(
                 })
                 .child(div().min_w_0().truncate().child(name)),
         )
+}
+
+fn amount(bytes: u64) -> String {
+    ByteSize::b(bytes).display().si().to_string()
 }

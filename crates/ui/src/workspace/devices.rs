@@ -12,7 +12,7 @@ use gpui_kit::{Context, SharedString, Window, div, px};
 use super::{Page, Workspace};
 use crate::compose::Place;
 use crate::style::Palette;
-use crate::{Profile, Scanner, menu, motion, spawn};
+use crate::{Profile, Scanner, mention, menu, motion, spawn};
 
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -69,6 +69,35 @@ fn failure(error: &anyhow::Error) -> &'static str {
 }
 
 impl Workspace {
+    fn publish_sessions(&self, cx: &mut Context<Self>) {
+        let sessions = self
+            .devices
+            .iter()
+            .filter_map(|device| match &device.listing {
+                Listing::Ready(sessions) => Some(sessions.iter().map(|entry| mention::Target {
+                    remote: device.remote.clone(),
+                    entry: entry.clone(),
+                })),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        mention::publish(sessions, cx);
+    }
+
+    pub(super) fn follow_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = mention::asked(cx) else {
+            return;
+        };
+        let device = self
+            .devices
+            .iter()
+            .position(|device| device.remote.id == target.remote.id);
+        if let Some(device) = device {
+            self.select(device, target.entry, window, cx);
+        }
+    }
+
     pub(super) fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.link.read(cx).value().to_string();
         if !Remote::is_link(&text) {
@@ -189,7 +218,8 @@ impl Workspace {
 
         self.generation += 1;
         if self.devices.is_empty() {
-            self.devices.push(Device::new(remote));
+            self.devices.push(Device::new(remote.clone()));
+            crate::voice::route::track(vec![remote], cx);
         }
         for index in 0..self.devices.len() {
             self.load(index, cx);
@@ -268,6 +298,7 @@ impl Workspace {
                     this.apply_roster(members, cx);
                 }
                 this.sync_compose(cx);
+                this.publish_sessions(cx);
                 cx.notify();
             });
         })
@@ -292,6 +323,8 @@ impl Workspace {
             }
         }
         self.roster = members;
+        let remotes = self.devices.iter().map(|device| device.remote.clone());
+        crate::voice::route::track(remotes.collect(), cx);
     }
 
     pub(super) fn visible(&self, index: usize) -> bool {

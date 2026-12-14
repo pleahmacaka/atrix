@@ -6,12 +6,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use gpui_kit::App;
 use serde::Deserialize;
+
+use crate::Profile;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod engine;
 mod listen;
 pub mod mic;
+pub mod route;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use engine::{language, loaded, recognize};
 
 const HUB: &str = "https://huggingface.co";
 
@@ -59,16 +66,21 @@ pub struct Fetch {
 
 impl Fetch {
     pub fn progress(&self) -> f32 {
-        let total = self.total.load(Ordering::Relaxed);
-        if total == 0 {
-            return 0.;
+        match self.bytes() {
+            (_, 0) => 0.,
+            (done, total) => done as f32 / total as f32,
         }
-
-        self.done.load(Ordering::Relaxed) as f32 / total as f32
     }
 
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes(&self) -> (u64, u64) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
     }
 
     pub fn failed(&self) -> Option<String> {
@@ -99,10 +111,15 @@ pub fn installed(data: &Path, model: &Model) -> bool {
 }
 
 pub fn ready(data: &Path) -> Option<(&'static Model, PathBuf)> {
-    MODELS
-        .iter()
-        .find(|model| installed(data, model))
-        .map(|model| (model, folder(data, model)))
+    let model = MODELS.iter().find(|model| installed(data, model))?;
+
+    Some((model, folder(data, model)))
+}
+
+pub fn selected(cx: &App) -> Option<(&'static Model, PathBuf)> {
+    let data = cx.global::<Profile>().data_dir.as_deref()?;
+
+    ready(data)
 }
 
 pub fn remove(data: &Path, model: &Model) -> anyhow::Result<()> {
@@ -177,6 +194,13 @@ pub fn start(data: &Path, model: &'static Model) -> Arc<Fetch> {
     fetch
 }
 
+fn hub() -> String {
+    std::env::var("ATRIX_MODELS_URL")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .unwrap_or_else(|| HUB.to_owned())
+}
+
 fn download(model: &Model, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
     let repo = model.repo;
     let agent = ureq::Agent::config_builder()
@@ -185,7 +209,10 @@ fn download(model: &Model, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
         .build()
         .new_agent();
     let listing = agent
-        .get(&format!("{HUB}/api/models/{repo}/tree/main?recursive=true"))
+        .get(&format!(
+            "{}/api/models/{repo}/tree/main?recursive=true",
+            hub()
+        ))
         .call()?
         .body_mut()
         .read_to_string()?;
@@ -232,7 +259,7 @@ fn fetch_file(
     partial.push(format!(".{}.part", fetch.serial));
     let partial = PathBuf::from(partial);
     let mut response = agent
-        .get(&format!("{HUB}/{repo}/resolve/main/{}", file.path))
+        .get(&format!("{}/{repo}/resolve/main/{}", hub(), file.path))
         .call()?;
     let mut reader = response.body_mut().as_reader();
     if fetch.cancelled.load(Ordering::Relaxed) {

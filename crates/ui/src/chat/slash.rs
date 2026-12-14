@@ -1,54 +1,40 @@
 use gpui_kit::component::input::SelectAll;
-use gpui_kit::component::{StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{StyledExt, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Focusable, Global, KeystrokeEvent, ScrollHandle, SharedString,
-    WeakEntity, Window, div, px, rems,
+    AnyElement, App, Context, Focusable, Global, KeystrokeEvent, SharedString, WeakEntity, Window,
+    div,
 };
 
 use super::Chat;
-use crate::style::Palette;
+use crate::compose::suggest::Key;
 use crate::transcript::SlashCommand;
-use crate::{motion, smooth};
-
-#[derive(Default)]
-pub struct Slash {
-    pub pick: usize,
-    dismissed: Option<String>,
-    scroll: ScrollHandle,
-}
 
 struct Recent(WeakEntity<Chat>);
 
 impl Global for Recent {}
 
-pub fn hits(text: &str, commands: &[SlashCommand]) -> Vec<SlashCommand> {
-    let Some(typed) = text.strip_prefix('/') else {
-        return Vec::new();
-    };
-    if typed.contains(char::is_whitespace) {
-        return Vec::new();
-    }
-
-    let typed = typed.to_lowercase();
-    let mut hits = commands
-        .iter()
-        .filter(|command| command.name.to_lowercase().contains(&typed))
-        .cloned()
-        .collect::<Vec<_>>();
-    hits.sort_by_key(|command| !command.name.to_lowercase().starts_with(&typed));
-
-    hits
-}
-
 impl Chat {
     fn suggestions(&self, cx: &App) -> Vec<SlashCommand> {
         let text = self.input.read(cx).value();
-        if self.slash.dismissed.as_deref() == Some(text.as_ref()) {
+        let Some(typed) = text.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if !self.slash.open(&text) || typed.contains(char::is_whitespace) {
             return Vec::new();
         }
 
-        hits(&text, &self.transcript.commands)
+        let typed = typed.to_lowercase();
+        let mut hits = self
+            .transcript
+            .commands
+            .iter()
+            .filter(|command| command.name.to_lowercase().contains(&typed))
+            .cloned()
+            .collect::<Vec<_>>();
+        hits.sort_by_key(|command| !command.name.to_lowercase().starts_with(&typed));
+
+        hits
     }
 
     pub(super) fn recent(&self, cx: &mut Context<Self>) {
@@ -152,38 +138,34 @@ impl Chat {
         if !self.input.focus_handle(cx).is_focused(window) || event.keystroke.modifiers.modified() {
             return;
         }
-        let hits = self.suggestions(cx);
-        if hits.is_empty() {
-            return;
-        }
 
-        let pick = self.slash.pick.min(hits.len() - 1);
-        match event.keystroke.key.as_str() {
-            "up" => self.slash.pick = (pick + hits.len() - 1) % hits.len(),
-            "down" => self.slash.pick = (pick + 1) % hits.len(),
-            "tab" => self.complete(&hits[pick].name, window, cx),
-            "enter" => {
-                let typed = self
-                    .input
-                    .read(cx)
-                    .value()
-                    .trim_start_matches('/')
-                    .to_owned();
-                if typed == hits[pick].name {
-                    return;
+        let key = event.keystroke.key.as_str();
+        let text = self.input.read(cx).value().to_string();
+        let mut hits = self.suggestions(cx);
+        let handled = if hits.is_empty() {
+            self.mention_key(key, &text, window, cx)
+        } else {
+            match self.slash.key(key, &text, hits.len()) {
+                Key::Pass => false,
+                Key::Moved => true,
+                Key::Pick(ix) => {
+                    let name = hits.swap_remove(ix).name;
+                    let sent = key == "enter" && text.trim_start_matches('/') == name;
+                    if !sent {
+                        self.complete(&name, window, cx);
+                    }
+                    !sent
                 }
-                self.complete(&hits[pick].name, window, cx);
             }
-            "escape" => self.slash.dismissed = Some(self.input.read(cx).value().to_string()),
-            _ => return,
+        };
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
         }
-        self.slash.scroll.scroll_to_item(self.slash.pick);
-        cx.stop_propagation();
-        cx.notify();
     }
 
     fn complete(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.slash.pick = 0;
+        self.slash.reset();
         self.input.update(cx, |input, cx| {
             input.set_value(format!("/{name} "), window, cx);
             input.focus(window, cx);
@@ -193,71 +175,23 @@ impl Chat {
     pub(super) fn render_commands(
         &self,
         shown: bool,
-        palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let hits = self.suggestions(cx);
-        let pick = self.slash.pick.min(hits.len().saturating_sub(1));
-        let phases = motion::presence_by(
-            "slash-commands",
-            (shown && !hits.is_empty()).then_some(((), (hits, pick))),
+        let hits = if shown {
+            self.suggestions(cx)
+        } else {
+            Vec::new()
+        };
+        let mut popups = self.slash.render(
+            "slash",
+            hits,
+            self.inset(),
             window,
             cx,
-        );
-
-        phases
-            .into_iter()
-            .map(|phase| self.render_hits(phase, palette, window, cx))
-            .collect()
-    }
-
-    fn render_hits(
-        &self,
-        phase: motion::Phase<(Vec<SlashCommand>, usize)>,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (hits, pick) = phase.value;
-        let hover = palette.hover;
-
-        let body = v_flex()
-            .id(("slash-commands", usize::from(phase.leaving)))
-            .opacity(phase.level)
-            .mb(px(4. * (1. - phase.level)))
-            .absolute()
-            .bottom_full()
-            .left_0()
-            .right_0()
-            .mx(if self.back { rems(0.75) } else { rems(1.5) })
-            .max_h(rems(18.))
-            .overflow_y_scroll()
-            .track_scroll(&self.slash.scroll)
-            .occlude()
-            .p_1()
-            .rounded_xl()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.raised)
-            .shadow_lg()
-            .children(hits.into_iter().enumerate().map(|(n, command)| {
+            |row, command, palette, cx| {
                 let name = command.name.clone();
-                let (hot, track) = motion::hovering(("slash", n), window, cx);
-                let row = h_flex()
-                    .id(("slash", n))
-                    .relative()
-                    .gap_3()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .text_sm()
-                    .on_hover(track)
-                    .child(motion::highlight(
-                        ("slash-pick", n),
-                        n == pick || hot,
-                        hover,
-                    ))
+                row.gap_3()
                     .child(
                         div()
                             .flex_none()
@@ -272,16 +206,17 @@ impl Chat {
                             .text_color(palette.muted)
                             .child(SharedString::from(command.description)),
                     )
-                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.complete(&name, window, cx);
-                    }));
+                    }))
+            },
+        );
+        popups.extend(self.render_mentions(shown, window, cx));
 
-                motion::edge(div().child(row))
-            }));
+        popups
+    }
 
-        smooth::scroll("slash-scroll", self.slash.scroll.clone(), body, window, cx)
-            .surface(palette.raised)
-            .into_any_element()
+    pub(super) fn inset(&self) -> f32 {
+        if self.back { 0.75 } else { 1.5 }
     }
 }

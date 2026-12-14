@@ -16,8 +16,8 @@ use gpui_kit::{
     SharedString, StyleRefinement, Subscription, Window, div, px, rems,
 };
 
-use super::{Page, Workspace};
-use crate::chat::{Chat, ChatEvent};
+use super::{Page, Workspace, pip};
+use crate::chat::{Chat, ChatEvent, Place};
 use crate::motion;
 use crate::style::Palette;
 
@@ -143,8 +143,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
+        let key = self.session_key(device, &entry)?;
+        if pip::raise(&key, window.is_window_active(), cx) {
+            return None;
+        }
         let remote = self.devices.get(device)?.remote.clone();
         let chat = cx.new(|cx| Chat::new(remote, entry, false, window, cx));
+
+        Some(self.wrap(chat, window, cx))
+    }
+
+    pub(super) fn wrap(
+        &self,
+        chat: Entity<Chat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        chat.update(cx, |chat, cx| chat.set_place(Place::Pane, cx));
         let subscription =
             cx.subscribe_in(&chat, window, |this, chat, event, window, cx| match event {
                 ChatEvent::Renamed => this.refresh(cx),
@@ -154,14 +169,15 @@ impl Workspace {
                     this.remove_pane(chat.entity_id(), window, cx);
                     this.refresh(cx);
                 }
+                ChatEvent::PopOut => this.pop_out(chat.clone(), window, cx),
             });
 
-        Some(Pane {
+        Pane {
             chat,
             born: Instant::now(),
             replaced: None,
             _subscription: subscription,
-        })
+        }
     }
 
     fn session_key(&self, device: usize, entry: &SessionEntry) -> Option<(String, String, String)> {
@@ -189,10 +205,18 @@ impl Workspace {
             self.activate(chat, typing, window, cx);
             return;
         }
-        let Some(mut pane) = self.new_pane(device, entry, window, cx) else {
-            return;
-        };
+        if let Some(pane) = self.new_pane(device, entry, window, cx) {
+            self.place(pane, typing, window, cx);
+        }
+    }
 
+    pub(super) fn place(
+        &mut self,
+        mut pane: Pane,
+        typing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chat = pane.chat.clone();
         let split = self.pane_count() > 1 && !cx.reduce_motion();
         match self.active.and_then(|id| self.find_pane(id)) {
@@ -228,7 +252,12 @@ impl Workspace {
         }
     }
 
-    fn remove_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_pane(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((column, row)) = self.find_pane(id) else {
             return;
         };
@@ -671,7 +700,7 @@ impl Workspace {
             .into_iter()
             .find(|(device, entry)| {
                 self.session_key(*device, entry)
-                    .is_some_and(|key| self.pane_of(&key, cx).is_none())
+                    .is_some_and(|key| self.pane_of(&key, cx).is_none() && !pip::popped(&key, cx))
             });
         let Some((device, entry)) = fresh else {
             return;

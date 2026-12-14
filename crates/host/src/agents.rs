@@ -3,71 +3,97 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use atrix_client::{Agent as Installed, Limit};
+use atrix_client::{Agent as Installed, Limit, Spend};
 use semver::Version;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn harnesses() -> Vec<&'static str> {
-    let mut ids = Vec::new();
-
-    for detected in tackroom::scan(tackroom::HARNESSES.iter()) {
-        let id = detected.install.harness.id;
-        if detected.acp_command().is_some() && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-
-    ids
+pub fn harnesses() -> Vec<String> {
+    launchable().into_iter().map(|(id, _)| id).collect()
 }
 
-pub fn agents() -> Vec<Installed> {
+pub(crate) fn launchable() -> Vec<(String, tackroom::Detected)> {
+    global()
+        .into_iter()
+        .map(|detected| (detected.install.harness.id.to_owned(), detected))
+        .chain(crate::profiles::installed())
+        .collect()
+}
+
+fn global() -> Vec<tackroom::Detected> {
     let mut seen = HashSet::new();
-    let found: Vec<tackroom::Detected> = tackroom::scan(tackroom::HARNESSES.iter())
+
+    tackroom::scan(tackroom::HARNESSES.iter())
         .into_iter()
         .filter(|detected| detected.acp_command().is_some())
         .filter(|detected| seen.insert(detected.install.harness.id))
-        .collect();
+        .collect()
+}
 
+pub fn agents() -> Vec<Installed> {
+    parallel(&global(), |detected| {
+        std::thread::scope(|scope| {
+            let usage = scope.spawn(|| detected.usage());
+            let installed = describe(detected, detected.install.harness.id);
+
+            metered(installed, usage.join().ok().flatten())
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+pub(crate) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    read: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
     std::thread::scope(|scope| {
-        let reads: Vec<_> = found
+        let reads: Vec<_> = items
             .iter()
-            .map(|detected| {
-                scope.spawn(|| {
-                    let install = &detected.install;
-                    let newer = install
-                        .version
-                        .as_deref()
-                        .filter(|_| managed(install))
-                        .and_then(|version| newer(install.harness, version));
-                    (detected.account(), detected.usage(), newer)
-                })
-            })
+            .map(|item| scope.spawn(|| read(item)))
             .collect();
 
-        found
-            .iter()
-            .zip(reads)
-            .map(|(detected, read)| {
-                let (account, usage, update) = read.join().unwrap_or((None, None, None));
-                let account = account.unwrap_or(tackroom::Account {
-                    email: None,
-                    plan: None,
-                });
-                Installed {
-                    harness: detected.install.harness.id.to_owned(),
-                    version: detected.install.version.clone(),
-                    email: account.email,
-                    plan: account.plan,
-                    limits: usage
-                        .map(|usage| usage.windows.iter().map(limit).collect())
-                        .unwrap_or_default(),
-                    update,
-                    stale: false,
-                }
-            })
-            .collect()
+        reads.into_iter().map(|read| read.join().ok()).collect()
     })
+}
+
+pub(crate) fn describe(detected: &tackroom::Detected, harness: &str) -> Installed {
+    let install = &detected.install;
+    let account = detected.account().unwrap_or(tackroom::Account {
+        email: None,
+        plan: None,
+    });
+
+    Installed {
+        harness: harness.to_owned(),
+        version: install.version.clone(),
+        email: account.email,
+        plan: account.plan,
+        update: install
+            .version
+            .as_deref()
+            .filter(|_| managed(install))
+            .and_then(|version| newer(install.harness, version)),
+        skills: install.harness.takes_skills(),
+        ..Installed::default()
+    }
+}
+
+fn metered(installed: Installed, usage: Option<tackroom::Usage>) -> Installed {
+    let Some(usage) = usage else {
+        return installed;
+    };
+
+    Installed {
+        limits: usage.windows.iter().map(limit).collect(),
+        spend: usage.cost.map(|cost| Spend {
+            usd: cost.usd,
+            tokens: cost.tokens,
+            since: cost.since,
+        }),
+        ..installed
+    }
 }
 
 fn limit(window: &tackroom::UsageWindow) -> Limit {
@@ -88,6 +114,15 @@ fn limit(window: &tackroom::UsageWindow) -> Limit {
         label,
         used: window.used_percent,
         resets_at: window.resets_at,
+        minutes: Some(minutes(&window.kind)),
+    }
+}
+
+fn minutes(kind: &tackroom::WindowKind) -> u64 {
+    match kind {
+        tackroom::WindowKind::Session => 300,
+        tackroom::WindowKind::Weekly | tackroom::WindowKind::WeeklyModel(_) => 10_080,
+        tackroom::WindowKind::Minutes(minutes) => *minutes,
     }
 }
 

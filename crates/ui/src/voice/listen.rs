@@ -2,22 +2,50 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use atrix_client::Remote;
+
 use super::Model;
 
 #[derive(Clone, Copy)]
 pub enum Failure {
     Microphone,
+    Busy,
     Model,
+    Remote,
 }
 
 impl Failure {
-    pub fn message(self) -> &'static str {
+    pub fn notice(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Microphone => "Cannot use the microphone. Check your input device and try again.",
-            Self::Model => "Cannot load the voice model. Reinstall it in Settings.",
+            Self::Microphone => Some((
+                "No microphone found",
+                "Connect a microphone, then try again.",
+            )),
+            Self::Busy => Some((
+                "Microphone unavailable",
+                "Close other apps using the microphone, then try again.",
+            )),
+            Self::Model | Self::Remote => None,
+        }
+    }
+
+    pub fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Microphone | Self::Busy => None,
+            Self::Model => Some("Cannot load the voice model. Reinstall it in Settings."),
+            Self::Remote => {
+                Some("Cannot reach the recognition device. Check that it is online and try again.")
+            }
         }
     }
 }
+
+pub enum Target {
+    Local(PathBuf, &'static Model),
+    Remote(Remote, tokio::runtime::Handle),
+}
+
+pub type Resolve = Box<dyn FnOnce() -> Result<Target, Failure> + Send>;
 
 #[derive(Default)]
 pub struct Shared {
@@ -52,12 +80,12 @@ pub struct Dictation {
 }
 
 impl Dictation {
-    pub fn start(folder: PathBuf, model: &'static Model) -> Self {
+    pub fn start(resolve: Resolve, input: Option<String>) -> Self {
         let shared = Arc::new(Shared::default());
         let worker = shared.clone();
 
         std::thread::spawn(move || {
-            if let Err(failure) = run(folder, model, &worker)
+            if let Err(failure) = run(resolve, input.as_deref(), &worker)
                 && let Ok(mut failed) = worker.failed.lock()
             {
                 *failed = Some(failure);
@@ -103,11 +131,24 @@ impl Drop for Dictation {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn run(folder: PathBuf, model: &Model, shared: &Arc<Shared>) -> Result<(), Failure> {
-    super::engine::run(&folder, model, shared)
+fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
+    super::engine::run(resolve, input, shared)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn run(_: PathBuf, _: &Model, _: &Arc<Shared>) -> Result<(), Failure> {
+fn run(_: Resolve, _: Option<&str>, _: &Arc<Shared>) -> Result<(), Failure> {
     Err(Failure::Microphone)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use super::engine::{has_input, inputs};
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn inputs() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn has_input() -> bool {
+    false
 }

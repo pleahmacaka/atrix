@@ -9,22 +9,18 @@ use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use atrix_client::SessionEntry;
 
 pub(crate) async fn list_all() -> Vec<SessionEntry> {
-    let mut seen = Vec::new();
     let mut lists = Vec::new();
 
-    for detected in tackroom::scan(tackroom::HARNESSES.iter()) {
-        let id = detected.install.harness.id;
-        if seen.contains(&id) || detected.acp_command().is_none() {
-            continue;
-        }
-        seen.push(id);
-
+    for (id, detected) in crate::agents::launchable() {
         let Ok(transport) = attach::spawnable(&detected) else {
             continue;
         };
         lists.push(async move {
             match list(transport).await {
-                Ok(sessions) => sessions.into_iter().map(|info| entry(id, info)).collect(),
+                Ok((sessions, embeds)) => sessions
+                    .into_iter()
+                    .map(|info| entry(&id, info, embeds))
+                    .collect(),
                 Err(error) => {
                     log::warn!("cannot list {id} sessions: {error:#}");
                     Vec::new()
@@ -40,7 +36,7 @@ pub(crate) async fn list_all() -> Vec<SessionEntry> {
         .collect()
 }
 
-fn entry(harness: &str, info: SessionInfo) -> SessionEntry {
+fn entry(harness: &str, info: SessionInfo, embeds: bool) -> SessionEntry {
     SessionEntry {
         harness: harness.to_owned(),
         id: info.session_id.0.to_string(),
@@ -49,11 +45,12 @@ fn entry(harness: &str, info: SessionInfo) -> SessionEntry {
         updated_at: info.updated_at,
         open: false,
         live: false,
+        embeds,
     }
 }
 
 pub(crate) async fn retitle(harness: &str, id: &str, title: &str) -> anyhow::Result<()> {
-    let transport = attach::spawnable(&attach::find(harness)?)?;
+    let transport = attach::spawnable(&crate::profiles::detect(harness)?)?;
     let request = SetSessionTitleRequest::new(SessionId::new(id), title);
 
     Client
@@ -79,7 +76,7 @@ pub(crate) async fn retitle(harness: &str, id: &str, title: &str) -> anyhow::Res
     Ok(())
 }
 
-async fn list(transport: DynConnectTo<Client>) -> anyhow::Result<Vec<SessionInfo>> {
+async fn list(transport: DynConnectTo<Client>) -> anyhow::Result<(Vec<SessionInfo>, bool)> {
     let sessions = Client
         .v1()
         .name("atrix")
@@ -109,7 +106,10 @@ async fn list(transport: DynConnectTo<Client>) -> anyhow::Result<Vec<SessionInfo
                 }
             }
 
-            Ok(sessions)
+            Ok((
+                sessions,
+                init.agent_capabilities.prompt_capabilities.embedded_context,
+            ))
         })
         .await?;
 

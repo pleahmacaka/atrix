@@ -39,12 +39,25 @@ pub struct Outbox {
 
 impl Outbox {
     pub fn push(&mut self, text: String, attachments: Vec<Attachment>) {
+        let at = self.items.len();
+        self.insert(at, text, attachments);
+    }
+
+    pub fn defer(&mut self, text: String, attachments: Vec<Attachment>) {
+        self.insert(0, text, attachments);
+    }
+
+    fn insert(&mut self, at: usize, text: String, attachments: Vec<Attachment>) {
         self.serial += 1;
-        self.items.push(Outgoing {
-            id: self.serial,
-            text,
-            attachments,
-        });
+        let id = self.serial;
+        self.items.insert(
+            at,
+            Outgoing {
+                id,
+                text,
+                attachments,
+            },
+        );
     }
 
     pub fn is_empty(&self) -> bool {

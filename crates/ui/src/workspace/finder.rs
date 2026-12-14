@@ -371,6 +371,11 @@ impl Workspace {
                 query,
                 &palette,
             )))
+            .children(
+                atrix_client::split(&entry.harness)
+                    .1
+                    .map(|profile| agents::plan(profile.to_owned(), &palette, cx)),
+            )
             .child(
                 h_flex()
                     .flex_none()

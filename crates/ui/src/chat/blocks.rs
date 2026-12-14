@@ -13,8 +13,8 @@ use gpui_kit::{AnyElement, Context, Div, SharedString, Window, div, list, px, re
 
 use super::{Chat, rail};
 use crate::style::Palette;
-use crate::transcript::{Item, tidy};
-use crate::{menu, motion, smooth};
+use crate::transcript::{Item, Tidy, tidy};
+use crate::{mention, menu, motion, smooth};
 
 const HISTORY: Duration = Duration::from_millis(800);
 
@@ -160,8 +160,12 @@ impl Chat {
 
         match item {
             Item::User(text) => {
-                let (body, names) = tidy(text);
-                let chips: Vec<_> = names
+                let Tidy {
+                    body,
+                    files,
+                    sessions,
+                } = tidy(text);
+                let mut chips: Vec<_> = files
                     .into_iter()
                     .map(|name| {
                         h_flex()
@@ -174,8 +178,22 @@ impl Chat {
                             .text_color(palette.muted)
                             .child(Icon::new(IconName::Paperclip).size_3())
                             .child(SharedString::from(name))
+                            .into_any_element()
                     })
                     .collect();
+                chips.extend(sessions.into_iter().enumerate().map(|(n, (name, uri))| {
+                    let link = uri.to_string();
+                    let name = mention::find(&link, cx).map_or(name, |target| target.entry.label());
+                    mention::chip(&uri.harness, name, palette)
+                        .id(("mentioned", n))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(palette.raised)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| mention::ask(&link, cx))
+                        .into_any_element()
+                }));
 
                 h_flex()
                     .justify_end()

@@ -1,8 +1,10 @@
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use atrix_client::speech::{Segments, encode, loudness};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use sherpa_onnx::{
@@ -10,7 +12,7 @@ use sherpa_onnx::{
 };
 
 use super::Model;
-use super::listen::{Failure, Shared};
+use super::listen::{Failure, Resolve, Shared, Target};
 
 const RATE: i32 = 16_000;
 
@@ -18,13 +20,7 @@ const REFRESH: Duration = Duration::from_millis(800);
 
 const POLL: Duration = Duration::from_millis(40);
 
-const SEGMENT: usize = 24 * RATE as usize;
-
-const SEARCH: usize = 4 * RATE as usize;
-
-const WINDOW: usize = 480;
-
-const SPEECH: f32 = 0.001;
+const SEND: Duration = Duration::from_millis(120);
 
 const LANGUAGES: [&str; 14] = [
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
@@ -40,14 +36,21 @@ pub fn unload() {
     }
 }
 
-pub fn language() -> &'static str {
-    let locale = sys_locale::get_locale().unwrap_or_default().to_lowercase();
-    let code = locale.split(['-', '_']).next().unwrap_or_default();
+pub fn loaded() -> bool {
+    LOADED.lock().is_ok_and(|loaded| loaded.is_some())
+}
 
-    LANGUAGES
-        .iter()
-        .find(|known| **known == code)
-        .copied()
+fn code(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    let code = text.split(['-', '_']).next().unwrap_or_default();
+
+    LANGUAGES.iter().find(|known| **known == code).copied()
+}
+
+pub fn language(wanted: Option<&str>) -> &'static str {
+    wanted
+        .and_then(code)
+        .or_else(|| code(&sys_locale::get_locale().unwrap_or_default()))
         .unwrap_or("en")
 }
 
@@ -82,14 +85,7 @@ pub fn recognizer(folder: &Path, model: &Model) -> anyhow::Result<Arc<OfflineRec
     Ok(recognizer)
 }
 
-pub fn transcribe(recognizer: &OfflineRecognizer, samples: &[f32], language: &str) -> String {
-    if !samples
-        .chunks(WINDOW)
-        .any(|window| loudness(window) > SPEECH)
-    {
-        return String::new();
-    }
-
+fn transcribe(recognizer: &OfflineRecognizer, samples: &[f32], language: &str) -> String {
     let stream = recognizer.create_stream();
     stream.set_option("language", language);
     stream.accept_waveform(RATE, samples);
@@ -101,97 +97,142 @@ pub fn transcribe(recognizer: &OfflineRecognizer, samples: &[f32], language: &st
         .unwrap_or_default()
 }
 
-pub fn run(folder: &Path, model: &Model, shared: &Arc<Shared>) -> Result<(), Failure> {
+pub fn recognize(data: &Path, samples: &[f32], language: &str) -> anyhow::Result<String> {
+    let Some((model, folder)) = super::ready(data) else {
+        unload();
+        bail!("no voice model is installed");
+    };
+    let recognizer = recognizer(&folder, model)?;
+
+    Ok(transcribe(&recognizer, samples, language))
+}
+
+pub fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
     let raw = Arc::new(Mutex::new(Vec::new()));
-    let (stream, rate) = open(raw.clone(), shared).map_err(|error| {
+    let (stream, rate) = open(raw.clone(), input, shared).map_err(|error| {
         log::warn!("cannot open the microphone: {error:#}");
-        Failure::Microphone
-    })?;
-    let recognizer = recognizer(folder, model).map_err(|error| {
-        log::warn!("cannot load the voice model: {error:#}");
-        Failure::Model
+        if super::listen::has_input() {
+            Failure::Busy
+        } else {
+            Failure::Microphone
+        }
     })?;
     let resampler = match rate {
         RATE => None,
         rate => Some(LinearResampler::create(rate, RATE).ok_or(Failure::Microphone)?),
     };
-    let language = language();
-    let joiner = if matches!(language, "ja" | "zh") {
-        ""
-    } else {
-        " "
-    };
-
-    let mut committed: Vec<String> = Vec::new();
-    let mut samples = Vec::new();
-
-    loop {
-        let began = Instant::now();
+    let take = || {
         let stopping = shared.stopping();
         if stopping {
             let _ = stream.pause();
         }
-
         let chunk = raw
             .lock()
             .map(|mut raw| std::mem::take(&mut *raw))
             .unwrap_or_default();
-        match &resampler {
-            Some(resampler) => samples.extend(resampler.resample(&chunk, stopping)),
-            None => samples.extend(chunk),
-        }
+        let samples = match &resampler {
+            Some(resampler) => resampler.resample(&chunk, stopping),
+            None => chunk,
+        };
 
-        if samples.len() > SEGMENT {
-            let rest = samples.split_off(cut(&samples));
-            let text = transcribe(&recognizer, &samples, language);
-            if !text.is_empty() {
-                committed.push(text);
+        (samples, stopping)
+    };
+    let language = language(None);
+
+    match resolve()? {
+        Target::Local(folder, model) => {
+            let recognizer = recognizer(&folder, model).map_err(|error| {
+                log::warn!("cannot load the voice model: {error:#}");
+                Failure::Model
+            })?;
+            let mut segments = Segments::default();
+
+            loop {
+                let began = Instant::now();
+                let (samples, stopping) = take();
+                segments.push(&samples);
+                let text = segments
+                    .read(language, |samples| {
+                        Ok::<_, Infallible>(transcribe(&recognizer, samples, language))
+                    })
+                    .unwrap_or_else(|never| match never {});
+                shared.publish(text);
+
+                if stopping {
+                    return Ok(());
+                }
+                while began.elapsed() < REFRESH && !shared.stopping() {
+                    std::thread::sleep(POLL);
+                }
             }
-            samples = rest;
         }
+        Target::Remote(remote, runtime) => {
+            let (sender, audio) = tokio::sync::mpsc::unbounded_channel();
+            let worker = shared.clone();
+            let call = runtime.spawn(async move {
+                let partial = |text| worker.publish(text);
+                let heard = remote
+                    .hear(Some(RATE as u32), Some(language), true, audio, partial)
+                    .await;
+                (remote.name, heard)
+            });
 
-        let current = transcribe(&recognizer, &samples, language);
-        let text = committed
-            .iter()
-            .map(String::as_str)
-            .chain((!current.is_empty()).then_some(current.as_str()))
-            .collect::<Vec<_>>()
-            .join(joiner);
-        shared.publish(text);
+            loop {
+                let (samples, stopping) = take();
+                let sent = samples.is_empty() || sender.send(encode(&samples)).is_ok();
+                if stopping || !sent || call.is_finished() {
+                    break;
+                }
+                std::thread::sleep(SEND);
+            }
+            drop(sender);
 
-        if stopping {
-            break;
-        }
-        while began.elapsed() < REFRESH && !shared.stopping() {
-            std::thread::sleep(POLL);
+            match runtime.block_on(call) {
+                Ok((_, Ok(heard))) => {
+                    shared.publish(heard.text);
+                    Ok(())
+                }
+                Ok((name, Err(error))) => {
+                    log::warn!("cannot transcribe on {name}: {error:#}");
+                    Err(Failure::Remote)
+                }
+                Err(error) => {
+                    log::warn!("the transcription task failed: {error}");
+                    Err(Failure::Remote)
+                }
+            }
         }
     }
-
-    Ok(())
 }
 
-fn cut(samples: &[f32]) -> usize {
-    let from = samples.len().saturating_sub(SEARCH);
+pub fn inputs() -> Vec<(String, String)> {
+    let Ok(devices) = cpal::default_host().input_devices() else {
+        return Vec::new();
+    };
 
-    (from..samples.len().saturating_sub(WINDOW))
-        .step_by(WINDOW)
-        .min_by(|a, b| {
-            loudness(&samples[*a..*a + WINDOW]).total_cmp(&loudness(&samples[*b..*b + WINDOW]))
+    devices
+        .filter_map(|device| {
+            let id = device.id().ok()?.to_string();
+            let name = device.description().ok()?.name().to_owned();
+            Some((id, name))
         })
-        .map_or(samples.len(), |start| start + WINDOW / 2)
+        .collect()
 }
 
-fn loudness(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.;
-    }
-
-    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+pub fn has_input() -> bool {
+    cpal::default_host().default_input_device().is_some()
 }
 
-fn open(raw: Arc<Mutex<Vec<f32>>>, shared: &Arc<Shared>) -> anyhow::Result<(Stream, i32)> {
-    let device = cpal::default_host()
-        .default_input_device()
+fn open(
+    raw: Arc<Mutex<Vec<f32>>>,
+    input: Option<&str>,
+    shared: &Arc<Shared>,
+) -> anyhow::Result<(Stream, i32)> {
+    let host = cpal::default_host();
+    let device = input
+        .and_then(|id| id.parse().ok())
+        .and_then(|id| host.device_by_id(&id))
+        .or_else(|| host.default_input_device())
         .context("no input device")?;
     let supported = device.default_input_config()?;
     let rate = i32::try_from(supported.sample_rate())?;

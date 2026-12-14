@@ -11,8 +11,12 @@ pub(crate) fn transcripts() -> HashMap<String, PathBuf> {
         return files;
     };
 
-    collect(&home.join(".claude").join("projects"), 1, &mut files);
-    collect(&home.join(".codex").join("sessions"), 3, &mut files);
+    for root in crate::profiles::homes("claude-code", &home, ".claude") {
+        collect(&root.join("projects"), 1, &mut files);
+    }
+    for root in crate::profiles::homes("codex", &home, ".codex") {
+        collect(&root.join("sessions"), 3, &mut files);
+    }
 
     files
 }
@@ -100,9 +104,16 @@ fn around(text: &str, query: &str) -> Option<String> {
 pub(crate) fn transcript(id: &str) -> Option<PathBuf> {
     let home = std::env::home_dir()?;
     let name = format!("{id}.jsonl");
+    let claude = crate::profiles::homes("claude-code", &home, ".claude")
+        .into_iter()
+        .map(|root| (root.join("projects"), 1));
+    let codex = crate::profiles::homes("codex", &home, ".codex")
+        .into_iter()
+        .map(|root| (root.join("sessions"), 3));
 
-    find(&home.join(".claude").join("projects"), &name, 1)
-        .or_else(|| find(&home.join(".codex").join("sessions"), &name, 3))
+    claude
+        .chain(codex)
+        .find_map(|(dir, depth)| find(&dir, &name, depth))
 }
 
 fn find(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {

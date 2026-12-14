@@ -1,4 +1,7 @@
+pub mod suggest;
+
 use std::collections::BTreeMap;
+use std::hash::Hash;
 use std::rc::Rc;
 
 use agent_client_protocol::v1::schema::SessionConfigOption;
@@ -10,10 +13,13 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, Context, Div, Entity, EventEmitter, Focusable, PathPromptOptions,
-    SharedString, SpringAnimationElement, Subscription, Task, WeakEntity, Window, div, px, rems,
+    Anchor, AnimationExt, AnyElement, Context, Div, Entity, EventEmitter, Focusable,
+    KeystrokeEvent, PathPromptOptions, SharedString, SpringAnimationElement, Subscription, Task,
+    WeakEntity, Window, div, px, rems,
 };
 
+use self::suggest::{Key, Suggest};
+use crate::mention::{self, Target};
 use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
@@ -28,7 +34,7 @@ const FAILED: &str = "Cannot start a session. Check the folder path and try agai
 const UNREACHABLE: &str = "Cannot reach this device. Make sure Atrix is running on it.";
 
 pub enum ComposeEvent {
-    Started(usize, Box<SessionEntry>, String),
+    Started(usize, Box<SessionEntry>, String, Vec<Target>),
     Back,
 }
 
@@ -58,6 +64,8 @@ pub struct Compose {
     note: Option<SharedString>,
     back: bool,
     kept: Task<()>,
+    suggest: Suggest,
+    mentions: Vec<Target>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -79,7 +87,11 @@ impl Compose {
         });
         let path = cx.new(|cx| menu::field("Folder path", window, cx));
         let mic = cx.new(|cx| Mic::new(input.clone(), cx));
+        let compose = cx.entity().downgrade();
         let subscriptions = vec![
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let _ = compose.update(cx, |this, cx| this.intercept(event, window, cx));
+            }),
             cx.observe(&mic, |_, _, cx| cx.notify()),
             cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.start(cx),
@@ -117,6 +129,8 @@ impl Compose {
             note: None,
             back: false,
             kept: Task::ready(()),
+            suggest: Suggest::default(),
+            mentions: Vec::new(),
             _subscriptions: subscriptions,
         };
         compose.pick_place(place, cx);
@@ -301,7 +315,15 @@ impl Compose {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match created {
-                    Ok(entry) => cx.emit(ComposeEvent::Started(place, Box::new(entry), text)),
+                    Ok(entry) => {
+                        let mentions = std::mem::take(&mut this.mentions);
+                        cx.emit(ComposeEvent::Started(
+                            place,
+                            Box::new(entry),
+                            text,
+                            mentions,
+                        ));
+                    }
                     Err(error) => {
                         log::warn!("cannot start a session: {error:#}");
                         this.note = Some(FAILED.into());
@@ -316,7 +338,55 @@ impl Compose {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.mentions.clear();
         self.keep(cx);
+    }
+
+    fn intercept(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input.focus_handle(cx).is_focused(window) || event.keystroke.modifiers.modified() {
+            return;
+        }
+
+        let text = self.input.read(cx).value().to_string();
+        let mut hits = mention::hits(&self.suggest, &text, None, cx);
+        match self.suggest.key(&event.keystroke.key, &text, hits.len()) {
+            Key::Pass => return,
+            Key::Moved => {}
+            Key::Pick(ix) => self.mention(hits.swap_remove(ix), window, cx),
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn mention(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        mention::take_query(&self.input, window, cx);
+        if !self.mentions.contains(&target) {
+            self.mentions.push(target);
+        }
+        cx.notify();
+    }
+
+    fn unmention(&mut self, uri: &str, cx: &mut Context<Self>) {
+        self.mentions.retain(|target| target.uri() != uri);
+        cx.notify();
+    }
+
+    fn render_mentions(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let items = self
+            .mentions
+            .iter()
+            .map(|target| (target.uri(), target.clone()))
+            .collect();
+
+        chips("compose-mentions", items, window, cx, |target, cx| {
+            let palette = Palette::of(cx);
+            let uri = target.uri();
+            let label = mention::chip(&target.entry.harness, target.entry.label(), &palette);
+            let close = Button::new(SharedString::from(format!("unmention-{uri}")))
+                .on_click(cx.listener(move |this, _, _, cx| this.unmention(&uri, cx)));
+
+            chip(label.pl_1(), close, &palette)
+        })
     }
 
     fn keep(&mut self, cx: &mut Context<Self>) {
@@ -503,6 +573,46 @@ pub fn card(id: &'static str, focused: bool, palette: &Palette) -> SpringAnimati
         })
 }
 
+pub fn chip(label: impl IntoElement, close: Button, palette: &Palette) -> Div {
+    h_flex()
+        .gap_0p5()
+        .pl_1()
+        .pr_1()
+        .py_0p5()
+        .rounded_md()
+        .bg(palette.bubble)
+        .child(label)
+        .child(
+            close
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::X))
+                .cursor_pointer(),
+        )
+}
+
+pub fn chips<K: Hash + Eq + Clone + 'static, T: Clone + 'static, V: 'static>(
+    id: &'static str,
+    items: Vec<(K, T)>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    chip: impl Fn(&T, &mut Context<V>) -> Div,
+) -> Option<AnyElement> {
+    let row = motion::presence(
+        SharedString::from(format!("{id}-row")),
+        (!items.is_empty()).then_some(()),
+        window,
+        cx,
+    );
+    let chips: Vec<_> = motion::presence_list(id, items, window, cx)
+        .iter()
+        .map(|phase| motion::show(phase, chip(&phase.value, cx)))
+        .collect();
+
+    row.first()
+        .map(|phase| motion::row(phase, h_flex().flex_wrap().gap_2().pb_3().children(chips)))
+}
+
 pub fn pick<V: 'static>(
     view: WeakEntity<V>,
     configure: fn(&mut V, String, String, bool, &mut Context<V>),
@@ -557,11 +667,19 @@ impl Render for Compose {
             },
         );
 
+        let hits = if focused {
+            mention::hits(&self.suggest, &self.input.read(cx).value(), None, cx)
+        } else {
+            Vec::new()
+        };
+        let picker = mention::render(&self.suggest, hits, 0., window, cx, Self::mention);
         let composer = card("compose-focus", focused, &palette)
             .child(
-                menu::editable(&self.input)
-                    .min_h(rems(3.))
-                    .child(Input::new(&self.input).appearance(false).px_0()),
+                div().children(self.render_mentions(window, cx)).child(
+                    menu::editable(&self.input)
+                        .min_h(rems(3.))
+                        .child(Input::new(&self.input).appearance(false).px_0()),
+                ),
             )
             .child(
                 h_flex()
@@ -668,7 +786,10 @@ impl Render for Compose {
                             .w_full()
                             .max_w(rems(40.))
                             .gap_2()
-                            .child(motion::rise(div().w_full().child(composer), "compose"))
+                            .child(motion::rise(
+                                div().relative().w_full().children(picker).child(composer),
+                                "compose",
+                            ))
                             .child(h_flex().px_1().child(place))
                             .child(notes),
                     ),

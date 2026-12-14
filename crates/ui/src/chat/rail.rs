@@ -26,12 +26,13 @@ pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
         .enumerate()
         .filter_map(|(ix, start)| match items.get(*start) {
             Some(Item::User(text)) => {
-                let (body, names) = tidy(text);
-                let label = body
+                let tidy = tidy(text);
+                let label = tidy
+                    .body
                     .lines()
                     .find(|line| !line.trim().is_empty())
                     .map(|line| line.trim().to_owned())
-                    .or_else(|| names.into_iter().next())
+                    .or_else(|| tidy.files.into_iter().next())
                     .unwrap_or_default();
                 Some((ix, label))
             }
@@ -99,7 +100,8 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let shown = (self.markers.len() >= 2).then(|| ((), self.markers.clone()));
+        let shown = (self.markers.len() >= 2 && self.focused_thread().is_none())
+            .then(|| ((), self.markers.clone()));
 
         motion::presence_by("rail", shown, window, cx)
             .into_iter()

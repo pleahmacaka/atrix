@@ -1,5 +1,7 @@
 mod notes;
+mod profiles;
 mod room;
+mod speech;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,6 +10,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigSelectOptions,
 };
+use atrix_client::history::{self, SessionUri};
 use atrix_client::{Member, Remote, SessionEntry};
 use atrix_ui::Settings;
 use atrix_ui::notes::Actor;
@@ -40,22 +43,27 @@ pub async fn serve(port: u16, token: String, dir: PathBuf) -> anyhow::Result<()>
         anyhow::anyhow!("The Atrix host is not running ({error:#}); start Atrix and retry.")
     })?;
     let settings = Settings::load(Some(&dir));
-    let mut tools = Atrix::tool_router();
+    let mut tools = Atrix::tool_router() + Atrix::speech_router() + Atrix::profile_router();
     if settings.knowledge {
         tools += Atrix::note_router();
     }
 
-    Atrix {
+    let mut atrix = Atrix {
         host,
         notes: atrix_ui::notes::root(&dir),
         mcp: settings.atrix_mcp,
         remembered: settings.options,
         tools,
+    };
+    if !atrix.can_transcribe().await {
+        atrix.tools.remove_route("transcribe");
     }
-    .serve(rmcp::transport::stdio())
-    .await?
-    .waiting()
-    .await?;
+
+    atrix
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
 
     Ok(())
 }
@@ -79,12 +87,16 @@ struct DeviceArgs {
 
 #[derive(Deserialize, JsonSchema)]
 struct SessionArgs {
+    #[schemars(
+        description = "Session uri, like atrix://session/<device id>/<harness>/<session id> from a mention. Use it instead of device, harness and id."
+    )]
+    uri: Option<String>,
     #[schemars(description = DEVICE)]
     device: Option<String>,
     #[schemars(description = "Harness id of the session, like claude-code or codex.")]
-    harness: String,
+    harness: Option<String>,
     #[schemars(description = "Session id.")]
-    id: String,
+    id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -123,10 +135,8 @@ struct RenameArgs {
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
-    #[schemars(description = DEVICE)]
-    device: Option<String>,
-    harness: String,
-    id: String,
+    #[serde(flatten)]
+    session: SessionArgs,
     #[schemars(
         description = "Turns to return, counted back from `before`. Omit to fill max_chars."
     )]
@@ -143,10 +153,8 @@ struct ReadArgs {
 
 #[derive(Deserialize, JsonSchema)]
 struct SendArgs {
-    #[schemars(description = DEVICE)]
-    device: Option<String>,
-    harness: String,
-    id: String,
+    #[serde(flatten)]
+    session: SessionArgs,
     #[schemars(description = "Prompt for the session's agent.")]
     text: String,
     #[schemars(description = "Wait for the agent to finish its turn and return its reply.")]
@@ -159,7 +167,9 @@ struct SendArgs {
 struct NewArgs {
     #[schemars(description = DEVICE)]
     device: Option<String>,
-    #[schemars(description = "Harness id from list_harnesses, like claude-code or codex.")]
+    #[schemars(
+        description = "Harness id from list_harnesses, like claude-code or codex, or a profile id from list_profiles, like codex@work."
+    )]
     harness: String,
     #[schemars(description = "Absolute folder on that device.")]
     cwd: String,
@@ -298,13 +308,15 @@ impl Atrix {
         }))
     }
 
-    #[tool(description = "Get one session's title, folder, update time and open and live state.")]
+    #[tool(
+        description = "Get one session's title, folder, update time and open and live state, by uri or by device, harness and id."
+    )]
     async fn get_session(
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
-        let entry = self.find(&remote, &args.harness, &args.id).await?;
+        let (remote, session) = self.locate(args).await?;
+        let entry = self.find(&remote, &session.harness, &session.id).await?;
 
         json(&summary(&remote, &entry))
     }
@@ -369,9 +381,9 @@ impl Atrix {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
-        let entry = self.find(&remote, &args.harness, &args.id).await?;
-        let log = room::load(&remote, &entry, self.attach())
+        let (remote, session) = self.locate(args).await?;
+        let entry = self.find(&remote, &session.harness, &session.id).await?;
+        let log = history::load(&remote, &entry, self.attach())
             .await
             .map_err(fail("check the device with list_devices"))?;
         if log.agents.is_empty() {
@@ -395,9 +407,9 @@ impl Atrix {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
+        let (remote, session) = self.locate(args).await?;
         remote
-            .close(&entry(args.harness, args.id))
+            .close(&session)
             .await
             .map_err(fail("check the device with list_devices"))?;
 
@@ -405,20 +417,14 @@ impl Atrix {
     }
 
     #[tool(
-        description = "Send a prompt to a session's agent, resuming the session if needed. With wait, waits for the turn to end and returns the reply."
+        description = "Send a prompt to a session's agent, by uri or by device, harness and id, resuming the session if needed. With wait, waits for the turn to end and returns the reply."
     )]
     async fn send_message(&self, Parameters(args): Parameters<SendArgs>) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
+        let (remote, session) = self.locate(args.session).await?;
         let wait = args.wait.unwrap_or(false).then(|| wait(args.timeout));
-        let reply = room::send(
-            &remote,
-            &entry(args.harness, args.id),
-            &args.text,
-            wait,
-            self.attach(),
-        )
-        .await
-        .map_err(fail("check the session with get_session and retry"))?;
+        let reply = room::send(&remote, &session, &args.text, wait, self.attach())
+            .await
+            .map_err(fail("check the session with get_session and retry"))?;
 
         match reply {
             Some(reply) => json(&reply_json(&reply)),
@@ -427,37 +433,23 @@ impl Atrix {
     }
 
     #[tool(
-        description = "Read a session's transcript by turns, newest last. Page back with `before` set to the previous result's `from`."
+        description = "Read a session's transcript by turns, newest last, by uri or by device, harness and id. Page back with `before` set to the previous result's `from`."
     )]
     async fn read_session(&self, Parameters(args): Parameters<ReadArgs>) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
-        let log = room::load(&remote, &entry(args.harness, args.id), self.attach())
+        let (remote, session) = self.locate(args.session).await?;
+        let log = history::load(&remote, &session, self.attach())
             .await
             .map_err(fail("check the session with get_session"))?;
-        let turns = log.turns();
         let limit = args.max_chars.unwrap_or(READ_LIMIT).clamp(1, READ_MAX);
-        let to = args.before.unwrap_or(turns.len()).min(turns.len());
-        let mut from = args.turns.map_or(0, |count| to.saturating_sub(count));
-
-        let mut size: usize = turns[from..to]
-            .iter()
-            .map(|turn| turn.chars().count() + 2)
-            .sum();
-        while from + 1 < to && size > limit {
-            size -= turns[from].chars().count() + 2;
-            from += 1;
-        }
-        let transcript = turns[from..to].join("\n\n");
-        let truncated = transcript.chars().count() > limit;
-        let transcript = newest(&transcript, limit);
+        let window = log.window(args.turns, args.before, limit);
 
         json(&serde_json::json!({
-            "turns": turns.len(),
-            "from": from,
-            "to": to,
+            "turns": window.turns,
+            "from": window.from,
+            "to": window.to,
             "running": log.running,
-            "truncated": truncated,
-            "transcript": transcript,
+            "truncated": window.truncated,
+            "transcript": window.transcript,
         }))
     }
 
@@ -466,8 +458,8 @@ impl Atrix {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
-        let stopped = room::cancel(&remote, &entry(args.harness, args.id))
+        let (remote, session) = self.locate(args).await?;
+        let stopped = room::cancel(&remote, &session)
             .await
             .map_err(fail("check the session with get_session"))?;
 
@@ -481,8 +473,8 @@ impl Atrix {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<String, String> {
-        let remote = self.device(args.device.as_deref()).await?;
-        let log = room::load(&remote, &entry(args.harness, args.id), self.attach())
+        let (remote, session) = self.locate(args).await?;
+        let log = history::load(&remote, &session, self.attach())
             .await
             .map_err(fail("check the session with get_session"))?;
 
@@ -498,7 +490,7 @@ impl Atrix {
     ) -> Result<String, String> {
         let remote = self.device(args.device.as_deref()).await?;
         let session = entry(args.harness, args.id);
-        let log = room::load(&remote, &session, self.attach())
+        let log = history::load(&remote, &session, self.attach())
             .await
             .map_err(fail("check the session with get_session"))?;
         let (option, value) = pick(&log.options, &args.option, &args.value)?;
@@ -584,7 +576,7 @@ impl Atrix {
         if let Ok(room) = std::env::var("ATRIX_ROOM")
             && let Ok(Some((serving, id))) = self.host.room(&room).await
         {
-            model = room::load(&self.host, &entry(serving.clone(), id), None)
+            model = history::load(&self.host, &entry(serving.clone(), id), None)
                 .await
                 .ok()
                 .and_then(|log| model_of(&log.options));
@@ -626,6 +618,31 @@ impl Atrix {
                 remote.id.to_string() == wanted || remote.name.eq_ignore_ascii_case(wanted)
             })
             .ok_or_else(|| format!("No device is named {wanted}; call list_devices for the names."))
+    }
+
+    async fn locate(&self, args: SessionArgs) -> Result<(Remote, SessionEntry), String> {
+        let uri = args
+            .uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty());
+        let (device, harness, id) = match uri {
+            Some(uri) => {
+                let at = SessionUri::parse(uri).ok_or_else(|| {
+                    format!(
+                        "{uri} is not a session uri; pass atrix://session/<device id>/<harness>/<session id>."
+                    )
+                })?;
+                (Some(at.device), at.harness, at.id)
+            }
+            None => match (args.harness, args.id) {
+                (Some(harness), Some(id)) => (args.device, harness, id),
+                _ => return Err("Pass a session uri, or a harness and an id.".to_owned()),
+            },
+        };
+        let remote = self.device(device.as_deref()).await?;
+
+        Ok((remote, entry(harness, id)))
     }
 
     async fn find(&self, remote: &Remote, harness: &str, id: &str) -> Result<SessionEntry, String> {
@@ -671,11 +688,19 @@ fn entry(harness: String, id: String) -> SessionEntry {
         updated_at: None,
         open: false,
         live: false,
+        embeds: false,
     }
 }
 
 fn summary(remote: &Remote, entry: &SessionEntry) -> serde_json::Value {
+    let uri = SessionUri {
+        device: remote.id.to_string(),
+        harness: entry.harness.clone(),
+        id: entry.id.clone(),
+    };
+
     serde_json::json!({
+        "uri": uri.to_string(),
         "device": remote.name,
         "device_id": remote.id.to_string(),
         "harness": entry.harness,
@@ -735,16 +760,6 @@ fn reply_json(reply: &room::Reply) -> serde_json::Value {
         "stop": reply.stop,
         "reply": reply.text,
     })
-}
-
-fn newest(text: &str, limit: usize) -> &str {
-    let start = text
-        .char_indices()
-        .rev()
-        .nth(limit.saturating_sub(1))
-        .map_or(0, |(at, _)| at);
-
-    &text[start..]
 }
 
 fn choices(options: &SessionConfigSelectOptions) -> Vec<SessionConfigSelectOption> {

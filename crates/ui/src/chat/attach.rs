@@ -13,15 +13,15 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, ThemeStyled, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClipboardEntry, ClipboardItem, Context, ExternalPaths, Image, ImageFormat,
+    AnyElement, ClipboardEntry, ClipboardItem, Context, Div, ExternalPaths, Image, ImageFormat,
     ObjectFit, PathPromptOptions, SharedString, Window, div, img, px, rems,
 };
 use serde::{Deserialize, Serialize};
 
 use super::Chat;
-use crate::motion;
 use crate::pop::{self, Pop};
 use crate::style::Palette;
+use crate::{compose, mention};
 
 const ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024;
 
@@ -38,7 +38,7 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    fn new(id: usize, tag: String, name: String, block: ContentBlock) -> Self {
+    pub(super) fn new(id: usize, tag: String, name: String, block: ContentBlock) -> Self {
         let preview = preview(&block);
         Self {
             id,
@@ -190,7 +190,7 @@ impl Chat {
 
     fn untag(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
-        if text.contains(tag) {
+        if !tag.is_empty() && text.contains(tag) {
             let text = text.replace(tag, "");
             self.input
                 .update(cx, |input, cx| input.set_value(text, window, cx));
@@ -203,34 +203,23 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let row = motion::presence(
-            "chip-row",
-            (!self.attachments.is_empty()).then_some(()),
-            window,
-            cx,
-        );
-        let chips: Vec<_> = motion::presence_list(
-            "chips",
-            self.attachments
-                .iter()
-                .map(|attachment| {
-                    let chip = Chip {
-                        id: attachment.id,
-                        name: attachment.name.clone().into(),
-                        preview: attachment.preview.clone(),
-                    };
-                    (attachment.id, chip)
-                })
-                .collect(),
-            window,
-            cx,
-        )
-        .iter()
-        .map(|phase| motion::show(phase, chip(&phase.value, palette, cx)))
-        .collect();
+        let items = self
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let chip = Chip {
+                    id: attachment.id,
+                    name: attachment.name.clone().into(),
+                    preview: attachment.preview.clone(),
+                    harness: mention::uri_of(&attachment.block).map(|uri| uri.harness),
+                };
+                (attachment.id, chip)
+            })
+            .collect();
 
-        row.first()
-            .map(|phase| motion::row(phase, h_flex().flex_wrap().gap_2().pb_3().children(chips)))
+        compose::chips("chips", items, window, cx, |item, cx| {
+            chip(item, palette, cx)
+        })
     }
 }
 
@@ -239,30 +228,15 @@ struct Chip {
     id: usize,
     name: SharedString,
     preview: Option<Arc<Image>>,
+    harness: Option<String>,
 }
 
-fn chip(chip: &Chip, palette: &Palette, cx: &Context<Chat>) -> impl IntoElement {
+fn chip(chip: &Chip, palette: &Palette, cx: &Context<Chat>) -> Div {
     let id = chip.id;
-    let label = h_flex()
-        .gap_1p5()
-        .text_sm()
-        .child(match &chip.preview {
-            Some(image) => img(image.clone())
-                .size(rems(1.))
-                .rounded_sm()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => Icon::new(IconName::Paperclip)
-                .size_3p5()
-                .text_color(palette.muted)
-                .into_any_element(),
-        })
-        .child(
-            div()
-                .text_color(palette.muted)
-                .child(SharedString::from(format!("#{id}"))),
-        )
-        .child(div().max_w(rems(14.)).truncate().child(chip.name.clone()));
+    let label = match &chip.harness {
+        Some(harness) => mention::chip(harness, chip.name.clone(), palette),
+        None => file_chip(chip, palette),
+    };
     let label = match &chip.preview {
         Some(image) => {
             let image = image.clone();
@@ -293,22 +267,33 @@ fn chip(chip: &Chip, palette: &Palette, cx: &Context<Chat>) -> impl IntoElement 
         None => label.pl_1().into_any_element(),
     };
 
+    let close = Button::new(("detach", id))
+        .on_click(cx.listener(move |this, _, window, cx| this.detach(id, window, cx)));
+
+    compose::chip(label, close, palette)
+}
+
+fn file_chip(chip: &Chip, palette: &Palette) -> Div {
     h_flex()
-        .gap_0p5()
-        .pl_1()
-        .pr_1()
-        .py_0p5()
-        .rounded_md()
-        .bg(palette.bubble)
-        .child(label)
+        .gap_1p5()
+        .text_sm()
+        .child(match &chip.preview {
+            Some(image) => img(image.clone())
+                .size(rems(1.))
+                .rounded_sm()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => Icon::new(IconName::Paperclip)
+                .size_3p5()
+                .text_color(palette.muted)
+                .into_any_element(),
+        })
         .child(
-            Button::new(("detach", id))
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::X))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| this.detach(id, window, cx))),
+            div()
+                .text_color(palette.muted)
+                .child(SharedString::from(format!("#{}", chip.id))),
         )
+        .child(div().max_w(rems(14.)).truncate().child(chip.name.clone()))
 }
 
 fn preview(block: &ContentBlock) -> Option<Arc<Image>> {
