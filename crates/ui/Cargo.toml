@@ -7,7 +7,7 @@ edition.workspace = true
 acp-room = { version = "0.4.1" }
 agent-client-protocol = "5.6"
 anyhow = "1.0.105"
-atrix-client = { version = "0.4.1", path = "../client" }
+atrix-client = { version = "0.4.2", path = "../client" }
 base64 = "0.23.1"
 bytesize = "2.9.0"
 futures = "0.3.34"
