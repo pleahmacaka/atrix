@@ -11,11 +11,13 @@ use serde::Deserialize;
 
 use crate::Profile;
 
+pub mod call;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod engine;
 mod listen;
 pub mod mic;
 pub mod route;
+mod speak;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use engine::{language, loaded, recognize};

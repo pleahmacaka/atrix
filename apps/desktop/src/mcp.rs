@@ -1,5 +1,7 @@
+mod assets;
 mod notes;
 mod profiles;
+pub mod remote;
 mod room;
 mod speech;
 
@@ -43,7 +45,10 @@ pub async fn serve(port: u16, token: String, dir: PathBuf) -> anyhow::Result<()>
         anyhow::anyhow!("The Atrix host is not running ({error:#}); start Atrix and retry.")
     })?;
     let settings = Settings::load(Some(&dir));
-    let mut tools = Atrix::tool_router() + Atrix::speech_router() + Atrix::profile_router();
+    let mut tools = Atrix::tool_router()
+        + Atrix::speech_router()
+        + Atrix::profile_router()
+        + Atrix::asset_router();
     if settings.knowledge {
         tools += Atrix::note_router();
     }
@@ -51,6 +56,7 @@ pub async fn serve(port: u16, token: String, dir: PathBuf) -> anyhow::Result<()>
     let mut atrix = Atrix {
         host,
         notes: atrix_ui::notes::root(&dir),
+        home: dir.clone(),
         mcp: settings.atrix_mcp,
         remembered: settings.options,
         tools,
@@ -72,6 +78,7 @@ pub async fn serve(port: u16, token: String, dir: PathBuf) -> anyhow::Result<()>
 struct Atrix {
     host: Remote,
     notes: PathBuf,
+    home: PathBuf,
     mcp: bool,
     remembered: std::collections::BTreeMap<String, Vec<SessionConfigOption>>,
     tools: ToolRouter<Self>,
@@ -157,6 +164,10 @@ struct SendArgs {
     session: SessionArgs,
     #[schemars(description = "Prompt for the session's agent.")]
     text: String,
+    #[schemars(
+        description = "Asset refs from list_session_assets, from any session, to attach to the prompt."
+    )]
+    assets: Option<Vec<String>>,
     #[schemars(description = "Wait for the agent to finish its turn and return its reply.")]
     wait: Option<bool>,
     #[schemars(description = "Seconds to wait for the reply. Defaults to 120, at most 600.")]
@@ -352,7 +363,7 @@ impl Atrix {
             config.push(self.model_choice(&args.harness, &model));
         }
         let created = remote
-            .create(&args.harness, &args.cwd, &config, self.mcp)
+            .create(&args.harness, &args.cwd, &config, self.mcp, None)
             .await
             .map_err(fail(
                 "check the harness with list_harnesses and the folder path",
@@ -361,7 +372,7 @@ impl Atrix {
         let reply = match args.message.filter(|text| !text.trim().is_empty()) {
             Some(text) => {
                 let wait = args.wait.unwrap_or(false).then(|| wait(args.timeout));
-                room::send(&remote, &created, &text, wait, self.attach())
+                room::send(&remote, &created, &text, Vec::new(), wait, self.attach())
                     .await
                     .map_err(fail("read the session with read_session to see its state"))?
             }
@@ -417,12 +428,14 @@ impl Atrix {
     }
 
     #[tool(
-        description = "Send a prompt to a session's agent, by uri or by device, harness and id, resuming the session if needed. With wait, waits for the turn to end and returns the reply."
+        description = "Send a prompt to a session's agent, by uri or by device, harness and id, resuming the session if needed. `assets` attaches images and files from list_session_assets. With wait, waits for the turn to end and returns the reply."
     )]
     async fn send_message(&self, Parameters(args): Parameters<SendArgs>) -> Result<String, String> {
         let (remote, session) = self.locate(args.session).await?;
         let wait = args.wait.unwrap_or(false).then(|| wait(args.timeout));
-        let reply = room::send(&remote, &session, &args.text, wait, self.attach())
+        let refs = args.assets.unwrap_or_default();
+        let extra = self.forward(&remote, &session, &refs).await?;
+        let reply = room::send(&remote, &session, &args.text, extra, wait, self.attach())
             .await
             .map_err(fail("check the session with get_session and retry"))?;
 
@@ -689,6 +702,7 @@ fn entry(harness: String, id: String) -> SessionEntry {
         open: false,
         live: false,
         embeds: false,
+        remote: None,
     }
 }
 

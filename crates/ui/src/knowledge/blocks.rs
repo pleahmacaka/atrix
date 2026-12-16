@@ -221,3 +221,52 @@ pub(super) fn marker(text: &str) -> Option<(usize, String)> {
         format!("{pad}{}{delimiter} ", number + 1),
     ))
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Lead {
+    Heading(usize),
+    Bullet(usize),
+    Task(usize, bool),
+    Ordered(usize, String),
+    Quote,
+}
+
+pub(super) fn lead(text: &str) -> Option<(usize, Lead)> {
+    if let Some(level) = heading(text)
+        && text.len() > level
+    {
+        return Some((level + 1, Lead::Heading(level)));
+    }
+    if text.starts_with("> ") {
+        return Some((2, Lead::Quote));
+    }
+    let indent = text.len() - text.trim_start_matches(' ').len();
+    let rest = &text[indent..];
+    let depth = indent / 2;
+
+    for bullet in ["- ", "* ", "+ "] {
+        let Some(after) = rest.strip_prefix(bullet) else {
+            continue;
+        };
+        let at = indent + bullet.len();
+        for (task, done) in [("[ ] ", false), ("[x] ", true), ("[X] ", true)] {
+            if after.starts_with(task) {
+                return Some((at + task.len(), Lead::Task(depth, done)));
+            }
+        }
+        return Some((at, Lead::Bullet(depth)));
+    }
+
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let delimiter = rest[digits..].chars().next()?;
+    let label = &rest[..digits + delimiter.len_utf8()];
+    let spaced = rest[label.len()..].starts_with(' ');
+    if !(1..10).contains(&digits) || !matches!(delimiter, '.' | ')') || !spaced {
+        return None;
+    }
+
+    Some((
+        indent + label.len() + 1,
+        Lead::Ordered(depth, label.to_owned()),
+    ))
+}

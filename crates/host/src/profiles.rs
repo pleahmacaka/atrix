@@ -13,7 +13,9 @@ use crate::{Caller, Host, agents, reject};
 static STORE: OnceLock<tackroom::Profiles> = OnceLock::new();
 
 pub(crate) enum Request {
-    List,
+    List {
+        fresh: bool,
+    },
     Create {
         harness: String,
         name: String,
@@ -53,7 +55,14 @@ pub(crate) fn installed() -> Vec<(String, tackroom::Detected)> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|(_, detected)| detected.acp_command().is_some())
+        .filter(|(id, detected)| {
+            let ready = detected.acp_command().is_some();
+            if !ready {
+                agents::warn_stranded(id, detected);
+            }
+
+            ready
+        })
         .collect()
 }
 
@@ -70,7 +79,9 @@ pub(crate) fn request(
     };
 
     match path {
-        "profiles" => Ok(Request::List),
+        "profiles" => Ok(Request::List {
+            fresh: params.contains_key("fresh"),
+        }),
         "profile_create" => Ok(Request::Create {
             harness: given("harness")?,
             name: given("name")?,
@@ -91,12 +102,12 @@ impl Host {
     }
 
     pub(crate) async fn profile(&self, request: Request, caller: Caller) -> anyhow::Result<String> {
-        if !matches!(request, Request::List) && !self.privileged(caller) {
+        if !matches!(request, Request::List { .. }) && !self.privileged(caller) {
             return Ok(DENIED.to_owned());
         }
         let _installing = match request {
             Request::Install(_) | Request::Remove(_) => Some(self.installing.lock().await),
-            Request::List | Request::Create { .. } => None,
+            Request::List { .. } | Request::Create { .. } => None,
         };
         let done = tokio::task::spawn_blocking(move || answer(request)).await?;
 
@@ -108,7 +119,7 @@ fn answer(request: Request) -> anyhow::Result<String> {
     let store = store()?;
 
     Ok(match request {
-        Request::List => serde_json::to_string(&list(store))?,
+        Request::List { fresh } => serde_json::to_string(&list(store, fresh))?,
         Request::Create {
             harness,
             name,
@@ -131,10 +142,14 @@ fn answer(request: Request) -> anyhow::Result<String> {
     })
 }
 
-fn list(store: &tackroom::Profiles) -> Profiles {
+fn list(store: &tackroom::Profiles, fresh: bool) -> Profiles {
     let profiles = store.list();
     let agents = agents::parallel(&profiles, |profile| {
-        let detected = profile.detect()?;
+        let detected = if fresh {
+            profile.refresh()?
+        } else {
+            profile.detect()?
+        };
 
         Some(agents::describe(&detected, &profile.id()))
     });

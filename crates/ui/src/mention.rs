@@ -5,7 +5,7 @@ use agent_client_protocol::v1::schema::{
 };
 use atrix_client::history::{self, SessionUri};
 use atrix_client::{Remote, SessionEntry};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::{StyledExt, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Div, Entity, Global, SharedString, Window, div, rems};
@@ -147,7 +147,7 @@ fn query(text: &str) -> Option<&str> {
     (starts && !typed.contains(char::is_whitespace)).then_some(typed)
 }
 
-pub fn take_query(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+pub fn take_query(input: &Entity<TextareaState>, window: &mut Window, cx: &mut App) {
     input.update(cx, |input, cx| {
         let text = input.value().to_string();
         let Some(typed) = query(&text) else {

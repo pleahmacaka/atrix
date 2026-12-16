@@ -90,6 +90,8 @@ pub const EXIT: Duration = Duration::from_millis(160);
 
 pub const LIFT: f32 = 4.;
 
+const AXIS: f32 = 30.;
+
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Phase<T> {
@@ -365,6 +367,25 @@ pub fn band<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) 
     )
 }
 
+pub fn blend<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .children(phases.iter().map(|phase| {
+            let shell = div()
+                .id(("presence", phase.serial))
+                .w_full()
+                .opacity(phase.level)
+                .child(render(&phase.value));
+
+            if phase.overlay {
+                shell.absolute().top_0().left_0()
+            } else {
+                shell
+            }
+        }))
+}
+
 pub fn dock<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
     div()
         .relative()
@@ -387,6 +408,32 @@ pub fn stage<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement)
             .iter()
             .map(|phase| shell(phase, render(&phase.value), Fit::Fill)),
     )
+}
+
+pub fn axis<T>(
+    phases: Vec<Phase<T>>,
+    deeper: impl Fn(&T) -> bool,
+    mut render: impl FnMut(&T) -> AnyElement,
+) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .children(phases.iter().map(|phase| {
+            let side = if deeper(&phase.value) { 1. } else { -1. };
+
+            div()
+                .id(("axis", phase.serial))
+                .absolute()
+                .top_0()
+                .left(px(side * AXIS * (1. - phase.level)))
+                .size_full()
+                .opacity(phase.level)
+                .child(render(&phase.value))
+                .when(phase.leaving, |shell| {
+                    shell.child(div().absolute().inset_0().occlude())
+                })
+        }))
 }
 
 pub fn hovering(

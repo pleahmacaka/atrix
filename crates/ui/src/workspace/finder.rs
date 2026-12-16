@@ -20,6 +20,7 @@ use super::sidebar::nav_item;
 use super::{Page, Workspace, header};
 use crate::menu::Dropdown;
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{agents, menu, motion, smooth};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -304,6 +305,7 @@ impl Workspace {
                                     Button::new("back")
                                         .ghost()
                                         .small()
+                                        .touch()
                                         .icon(Icon::new(IconName::ArrowLeft))
                                         .cursor_pointer()
                                         .on_click(

@@ -13,8 +13,11 @@ use gpui_kit::{Bounds, px, size};
 
 #[cfg(windows)]
 mod instance;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod instance;
 mod mcp;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod tray;
 
 const HOST_FLAG: &str = "--host";
@@ -44,10 +47,13 @@ fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some(HOST_FLAG) => return runtime.block_on(serve(dir, token, me)),
         Some(MCP_FLAG) => return runtime.block_on(mcp::serve(port(), token, dir)),
+        Some(atrix_host::REMOTE_MCP_FLAG) => {
+            return runtime.block_on(mcp::remote::serve(port(), token));
+        }
         _ => {}
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if !probe() && !instance::claim() {
         instance::raise();
         return Ok(());
@@ -105,6 +111,16 @@ fn main() -> anyhow::Result<()> {
             );
             #[cfg(windows)]
             cx.set_global(atrix_ui::Topmost(instance::topmost));
+            #[cfg(target_os = "linux")]
+            {
+                instance::listen(cx);
+                if instance::pinnable() {
+                    cx.set_global(atrix_ui::Topmost(instance::topmost));
+                }
+            }
+            if probe() {
+                cx.set_global(atrix_ui::Parked);
+            }
 
             let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
             if let Err(error) = atrix_ui::open(cx, Some(local), Some(bounds), !probe()) {
@@ -121,7 +137,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let tray = (!probe()).then(|| {
         tray::spawn(
             tokio::runtime::Handle::current(),
@@ -136,11 +152,11 @@ async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()>
         name: gethostname::gethostname().to_string_lossy().into_owned(),
         speech: Some(Arc::new(Voice(dir.clone()))),
         dir,
-        version: VERSION.to_owned(),
+        version: build(),
     })
     .await?;
     host.stopped().await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(tray) = tray {
         tray.close();
     }
@@ -174,7 +190,7 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
             .sessions()
             .await
             .is_ok_and(|sessions| sessions.iter().any(|session| session.open));
-        if version == VERSION || busy {
+        if version == build() || busy {
             return Ok(host);
         }
 
@@ -186,6 +202,21 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
     wait(|| async { atrix_client::local(port(), token).await.is_ok() }).await?;
 
     Ok(atrix_client::local(port(), token).await?.0)
+}
+
+fn build() -> String {
+    if !cfg!(debug_assertions) {
+        return VERSION.to_owned();
+    }
+
+    let stamp = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs());
+
+    format!("{VERSION}+dev.{stamp}")
 }
 
 async fn keep_host(dir: PathBuf, token: String, stopping: Arc<AtomicBool>) {
@@ -255,6 +286,8 @@ fn launch(dir: &Path) -> anyhow::Result<()> {
         }
         command.creation_flags(flags);
     }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
 
     command.spawn()?;
 

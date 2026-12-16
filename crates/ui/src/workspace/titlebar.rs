@@ -10,6 +10,7 @@ use super::{Page, WIDE, Workspace, header, outdated, sidebar};
 use crate::inbox::{self, Inbox};
 use crate::pop::{self, Pop};
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{motion, smooth};
 
 impl Workspace {
@@ -76,6 +77,7 @@ impl Workspace {
             .child(
                 Button::new("inbox-open")
                     .ghost()
+                    .touch()
                     .icon(Icon::new(IconName::Inbox))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.show(Page::Inbox, cx))),
@@ -140,6 +142,7 @@ impl Workspace {
                             Button::new("back")
                                 .ghost()
                                 .small()
+                                .touch()
                                 .icon(Icon::new(IconName::ArrowLeft))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),

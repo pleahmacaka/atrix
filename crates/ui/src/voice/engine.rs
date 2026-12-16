@@ -205,6 +205,24 @@ pub fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Resul
     }
 }
 
+pub fn meter(input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    let (stream, _) = open(raw.clone(), input, shared).map_err(|error| {
+        log::warn!("cannot open the microphone: {error:#}");
+        Failure::Busy
+    })?;
+
+    while !shared.stopping() {
+        std::thread::sleep(POLL);
+        if let Ok(mut raw) = raw.lock() {
+            raw.clear();
+        }
+    }
+    drop(stream);
+
+    Ok(())
+}
+
 pub fn inputs() -> Vec<(String, String)> {
     let Ok(devices) = cpal::default_host().input_devices() else {
         return Vec::new();

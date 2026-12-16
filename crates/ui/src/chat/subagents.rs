@@ -13,13 +13,14 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, FollowMode, ListAlignment, ListState, SharedString, Task, Window,
-    div, list, px, relative, rems,
+    Anchor, AnyElement, Context, Div, FollowMode, ListAlignment, ListState, SharedString, Task,
+    Window, div, list, px, relative, rems,
 };
 
 use super::Chat;
 use crate::menu::Dropdown;
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::transcript::{Item, Thread};
 use crate::{motion, smooth, spawn};
 
@@ -27,11 +28,25 @@ const POLL: Duration = Duration::from_secs(1);
 
 const AWAIT: Duration = Duration::from_secs(120);
 
-const SHOWN: usize = 4;
+const SHOWN: usize = 3;
 
 const HINT: usize = 80;
 
 const MISSES: u32 = 10;
+
+const RELAY_HEAD: &str = "Send this message ";
+
+const RELAY_TAIL: &str = ", word for word:\n\n";
+
+const TO_CLAUDE: (&str, &str) = ("to subagent ", " with SendMessage");
+
+const TO_CODEX: (&str, &str) = ("to sub-agent ", " with send_input");
+
+const TO_TITLE: (&str, &str) = ("to your subagent \"", "\"");
+
+pub(super) fn relayed(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix(RELAY_HEAD)?.split_once(RELAY_TAIL)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mark {
@@ -165,17 +180,40 @@ impl Chat {
             return text;
         }
 
-        let order = match (self.agent_of(&thread), thread.codex) {
-            (Some(agent), false) => format!("to subagent {agent} with SendMessage"),
-            (Some(agent), true) => format!("to sub-agent {agent} with send_input"),
-            (None, _) => format!("to your subagent \"{}\"", thread.title),
+        let ((head, tail), name) = match (self.agent_of(&thread), thread.codex) {
+            (Some(agent), false) => (TO_CLAUDE, agent),
+            (Some(agent), true) => (TO_CODEX, agent),
+            (None, _) => (TO_TITLE, thread.title.clone()),
         };
         let watch = self.subagents.watch.entry(thread.id).or_default();
         watch.sent.push(text.clone());
         watch.awaiting = Some(Instant::now());
         self.threads_changed(cx);
 
-        format!("Send this message {order}, word for word:\n\n{text}")
+        format!("{RELAY_HEAD}{head}{name}{tail}{RELAY_TAIL}{text}")
+    }
+
+    pub(super) fn relay_target(&self, order: &str) -> (Option<String>, String) {
+        let unwrap = |(head, tail): (&str, &str)| order.strip_prefix(head)?.strip_suffix(tail);
+        let agent = unwrap(TO_CLAUDE).or_else(|| unwrap(TO_CODEX));
+        let title = unwrap(TO_TITLE);
+        let thread = self
+            .transcript
+            .threads
+            .list
+            .iter()
+            .find(|thread| match agent {
+                Some(agent) => self.agent_of(thread).as_deref() == Some(agent),
+                None => title == Some(thread.title.as_str()),
+            });
+        let name = thread
+            .map(|thread| thread.title.as_str())
+            .filter(|title| !title.is_empty())
+            .or(agent)
+            .or(title)
+            .unwrap_or(order);
+
+        (thread.map(|thread| thread.id.clone()), name.to_owned())
     }
 
     fn watched(&self, thread: &Thread) -> bool {
@@ -423,19 +461,13 @@ impl Chat {
                 Button::new("thread-back")
                     .ghost()
                     .small()
+                    .touch()
                     .icon(Icon::new(IconName::ArrowLeft))
                     .label("Main")
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.open_thread(None, cx))),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(palette.text)
-                    .child(SharedString::from(title(thread))),
-            )
+            .child(div().flex_1())
             .children(self.kind_of(thread).map(|kind| {
                 div()
                     .flex_none()
@@ -531,7 +563,6 @@ impl Chat {
                                     .gap_1()
                                     .text_xs()
                                     .text_color(palette.muted)
-                                    .child(Icon::new(IconName::Bot).size_3())
                                     .child("Via main agent"),
                             )
                         })
@@ -575,65 +606,55 @@ impl Chat {
         motion::arrive(row, self.subagents.born.get(&ix).copied(), window, cx).into_any_element()
     }
 
-    pub(super) fn render_strip(
+    pub(super) fn render_tree(
         &self,
-        shown: bool,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let threads = &self.transcript.threads.list;
-        let mut order: Vec<usize> = (0..threads.len()).collect();
-        order.sort_by_key(|&ix| (!self.thread_running(&threads[ix]), usize::MAX - ix));
-        let (visible, rest) = order.split_at(order.len().min(SHOWN));
-        let mut visible = visible.to_vec();
-        visible.sort_unstable();
+        let focus = self.subagents.focus.clone();
+        let newest = (0..threads.len()).rev();
+        let mut shown: Vec<usize> = newest
+            .clone()
+            .filter(|&ix| self.thread_running(&threads[ix]))
+            .take(SHOWN)
+            .collect();
+        let focused = newest
+            .clone()
+            .find(|&ix| focus.as_ref() == Some(&threads[ix].id));
+        if let Some(ix) = focused.filter(|ix| !shown.contains(ix)) {
+            shown.push(ix);
+        }
+        shown.sort_unstable();
 
-        let chips = visible
+        let rows = shown
             .iter()
-            .filter(|_| shown)
             .map(|&ix| {
                 let thread = &threads[ix];
-                let running = self.thread_running(thread);
                 let time = self.thread_time(thread).map(clock);
-                (
-                    thread.id.clone(),
-                    (thread.id.clone(), title(thread), running, time),
-                )
+                (thread.id.clone(), (thread.id.clone(), title(thread), time))
             })
             .collect();
-        let more = (shown && !rest.is_empty()).then(|| {
-            let listed: Vec<(String, String)> = rest
-                .iter()
-                .map(|&ix| (threads[ix].id.clone(), title(&threads[ix])))
-                .collect();
-            (rest.len(), listed)
-        });
-        let focus = self.subagents.focus.clone();
-        let view = cx.entity().downgrade();
+        let rest: Vec<(String, String)> = newest
+            .filter(|ix| !shown.contains(ix))
+            .map(|ix| (threads[ix].id.clone(), title(&threads[ix])))
+            .collect();
+        let more = (!rest.is_empty()).then_some(((), (shown.is_empty(), rest)));
 
-        let chips: Vec<AnyElement> = motion::presence_list("thread-chips", chips, window, cx)
+        let rows: Vec<AnyElement> = motion::presence_list("thread-tree", rows, window, cx)
             .iter()
             .map(|phase| {
-                let (id, label, running, time) = phase.value.clone();
+                let (id, label, time) = phase.value.clone();
                 let selected = focus.as_ref() == Some(&id);
-                let icon = if running {
-                    Spinner::new()
-                        .xsmall()
-                        .color(palette.muted)
-                        .into_any_element()
-                } else {
-                    Icon::new(IconName::Bot).size_3p5().into_any_element()
-                };
-                let chip = Button::new(SharedString::from(format!("thread-{id}")))
+                let open = Button::new(SharedString::from(format!("thread-{id}")))
                     .ghost()
                     .xsmall()
                     .selected(selected)
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .child(icon)
-                            .child(div().max_w(rems(12.)).truncate().child(label))
+                            .gap_2()
+                            .child(div().max_w(rems(28.)).truncate().child(label))
                             .children(time.map(|time| {
                                 div()
                                     .text_color(palette.muted)
@@ -646,21 +667,28 @@ impl Chat {
                         this.open_thread(next, cx);
                     }));
 
-                motion::show(phase, chip).into_any_element()
+                motion::row(phase, branch(open, palette))
             })
             .collect();
 
-        let more = motion::presence("thread-more", more, window, cx);
-        let more = motion::slot(more, |(count, listed)| {
+        let view = cx.entity().downgrade();
+        let more = motion::presence_by("thread-more", more, window, cx);
+        let more = motion::band(more, |(alone, listed)| {
+            let count = listed.len();
+            let label = match (alone, count) {
+                (false, _) => format!("{count} more"),
+                (true, 1) => "1 subagent".to_owned(),
+                (true, _) => format!("{count} subagents"),
+            };
             let listed = listed.clone();
             let view = view.clone();
-            Button::new("thread-more")
+            let open = Button::new("thread-more")
                 .ghost()
                 .xsmall()
-                .label(SharedString::from(format!("{count} more")))
+                .label(SharedString::from(label))
                 .cursor_pointer()
-                .dropdown(Anchor::BottomLeft, move |mut menu, _, _| {
-                    menu = menu.min_w(px(240.));
+                .dropdown(Anchor::TopLeft, move |mut menu, _, _| {
+                    menu = menu.min_w(px(240.)).max_h(px(360.)).scrollable(true);
                     for (id, label) in &listed {
                         let view = view.clone();
                         let id = id.clone();
@@ -672,19 +700,29 @@ impl Chat {
                         ));
                     }
                     menu
-                })
-                .into_any_element()
+                });
+
+            branch(open, palette).into_any_element()
         });
 
-        h_flex()
+        v_flex()
             .w_full()
-            .flex_wrap()
-            .gap_1()
-            .when(!chips.is_empty(), |row| row.pb_1p5())
-            .children(chips)
+            .flex_none()
+            .pl_6()
+            .pr_5()
+            .text_sm()
+            .children(rows)
             .child(more)
             .into_any_element()
     }
+}
+
+fn branch(child: impl IntoElement, palette: &Palette) -> Div {
+    h_flex()
+        .gap_1()
+        .items_center()
+        .child(div().text_color(palette.muted).child("└"))
+        .child(child)
 }
 
 fn tool_row(rows: &mut Vec<Row>, title: &str, mark: Mark) {
@@ -725,9 +763,9 @@ fn mark_label(mark: Mark, palette: &Palette) -> AnyElement {
 
 fn clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
     }
 }

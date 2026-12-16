@@ -38,6 +38,8 @@ pub struct Settings {
     pub share_speech: bool,
     pub speech_device: Option<String>,
     pub microphone: Option<String>,
+    pub intro: Option<String>,
+    pub voice_instruction: Option<String>,
 }
 
 impl Default for Settings {
@@ -69,6 +71,8 @@ impl Default for Settings {
             share_speech: true,
             speech_device: None,
             microphone: None,
+            intro: None,
+            voice_instruction: None,
         }
     }
 }
@@ -154,6 +158,10 @@ impl Settings {
         settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
 
         settings
+    }
+
+    pub fn store(cx: &mut App, edit: impl FnOnce(&mut Self)) {
+        Self::persist(cx, edit);
     }
 
     pub fn change(window: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Self)) {

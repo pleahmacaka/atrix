@@ -3,11 +3,12 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, FollowMode, SharedString, Window, div, px, rems,
+    AnimationExt, AnyElement, Context, Div, FollowMode, SharedString, Window, div, px, rems,
 };
 
 use super::Chat;
 use super::seek::{Seek, Target};
+use super::subagents::relayed;
 use crate::style::Palette;
 use crate::transcript::{Item, tidy};
 use crate::{motion, smooth};
@@ -18,6 +19,12 @@ const LABEL_STAGGER: f32 = 0.035;
 
 const LABEL_STAGGER_MAX: f32 = 0.45;
 
+const RAIL_WIDTH: f32 = 2.75;
+
+const RAIL_GAP: f32 = 0.5;
+
+const COLUMN: f32 = 45.;
+
 pub type Marker = (usize, String);
 
 pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
@@ -26,7 +33,7 @@ pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
         .enumerate()
         .filter_map(|(ix, start)| match items.get(*start) {
             Some(Item::User(text)) => {
-                let tidy = tidy(text);
+                let tidy = tidy(relayed(text).map_or(text, |(_, body)| body));
                 let label = tidy
                     .body
                     .lines()
@@ -42,6 +49,21 @@ pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
 }
 
 impl Chat {
+    fn rail_inset(&self) -> f32 {
+        if self.back { 0.25 } else { 1. }
+    }
+
+    pub(super) fn lane(&self, row: Div) -> Div {
+        let left = if self.back { 1. } else { 1.5 };
+        let right = self.rail_inset() + RAIL_WIDTH + RAIL_GAP;
+
+        row.w_full()
+            .max_w(rems(left + COLUMN + right))
+            .mx_auto()
+            .pl(rems(left))
+            .pr(rems(right))
+    }
+
     fn current_marker(&self, markers: &[Marker]) -> Option<usize> {
         if self.list.is_following_tail() {
             return markers.len().checked_sub(1);
@@ -110,8 +132,7 @@ impl Chat {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .when(self.back, |rail| rail.right_1())
-                    .when(!self.back, |rail| rail.right_4())
+                    .right(rems(self.rail_inset()))
                     .flex()
                     .items_center()
                     .child(motion::show(

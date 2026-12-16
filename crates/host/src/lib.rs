@@ -1,19 +1,23 @@
 mod agents;
+mod assets;
+mod bot;
 mod chosen;
 mod configs;
 mod extensions;
 mod harness;
 mod live;
+mod notes;
 mod pairing;
 mod profiles;
 mod proxy;
+mod remote;
 mod roster;
 mod search;
 mod speech;
 mod subagents;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -23,6 +27,7 @@ use agent_client_protocol::v1::schema::{
     EnvVariable, McpServer, McpServerStdio, SessionConfigId, SessionConfigOptionValue, SessionId,
 };
 use anyhow::Context;
+use atrix_client::remote::Workspace;
 use atrix_client::{
     ALPN, Agent as Installed, DENIED, Hit, INVITE_LIFETIME, Member, Remote, SessionEntry,
 };
@@ -62,6 +67,7 @@ pub struct Config {
     pub speech: Option<Arc<dyn Recognizer>>,
 }
 
+pub use remote::FLAG as REMOTE_MCP_FLAG;
 pub use speech::Recognizer;
 
 pub struct Host {
@@ -82,6 +88,7 @@ pub struct Host {
     channels: Mutex<HashSet<Key>>,
     chosen: Mutex<chosen::Chosen>,
     speech: speech::Speech,
+    remotes: remote::Remotes,
     dir: PathBuf,
 }
 
@@ -124,7 +131,9 @@ enum Target {
         cwd: PathBuf,
         config: Vec<(String, String)>,
         mcp: bool,
+        remote: Option<String>,
     },
+    Remote(remote::Request),
     Me,
     Room(String),
     Version,
@@ -134,6 +143,9 @@ enum Target {
     Speech,
     Transcribe(speech::Request),
     Profile(profiles::Request),
+    Notes(notes::Request),
+    Asset(assets::Request),
+    Bot(bot::Request),
     Quit,
 }
 
@@ -163,6 +175,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         local: Some(config.port),
     };
     profiles::init(&config.dir);
+    bot::seed(&config.dir, &me.id.to_string(), &me.name);
     let host = Arc::new(Host {
         roster: Mutex::new(Roster::load(&config.dir, &me)),
         me,
@@ -181,6 +194,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
         channels: Mutex::new(HashSet::new()),
         chosen: Mutex::new(chosen::Chosen::load(&config.dir)),
         speech: speech::Speech::new(config.speech, &config.dir),
+        remotes: remote::Remotes::new(&config.dir),
         dir: config.dir.clone(),
     });
 
@@ -210,6 +224,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
     });
 
     host.spread();
+    host.replicate();
 
     Ok(host)
 }
@@ -320,6 +335,9 @@ impl Host {
                 Caller::Peer(_) => DENIED.to_owned(),
             },
             Some(Target::Profile(request)) => self.profile(request, caller).await?,
+            Some(Target::Notes(request)) => self.notes(request, caller, &mut ws).await?,
+            Some(Target::Asset(request)) => self.asset(request, caller).await?,
+            Some(Target::Bot(request)) => self.bot(request, caller).await,
             Some(Target::Config(h)) if self.configurable(caller, &h) => configs::list(h).await?,
             Some(Target::ConfigSave(harness, path)) if self.configurable(caller, &harness) => {
                 configs::save(&mut ws, harness, path).await?
@@ -330,7 +348,16 @@ impl Host {
                 cwd,
                 config,
                 mcp,
-            }) => serde_json::to_string(&self.create(harness, cwd, config, mcp && local).await?)?,
+                remote,
+            }) => match self
+                .create(harness, cwd, config, mcp && local, remote)
+                .await
+            {
+                Ok(entry) => serde_json::to_string(&entry)?,
+                Err(error) => format!("{}{error:#}", atrix_client::FAILED),
+            },
+            Some(Target::Remote(request)) if local => self.remotes.serve(request, &mut ws).await?,
+            Some(Target::Remote(_)) => DENIED.to_owned(),
             Some(Target::Search(query)) => serde_json::to_string(&self.search(query).await)?,
             Some(Target::Subagent(key, agent, hint)) => subagents::serve(key, agent, hint).await?,
             Some(Target::Me) => match caller {
@@ -356,6 +383,7 @@ impl Host {
             },
             Some(Target::Quit) => match caller {
                 Caller::Local => {
+                    self.remotes.manager.close_all().await;
                     self.quit();
                     "ok".to_owned()
                 }
@@ -454,6 +482,7 @@ impl Host {
                         .and_then(|config| serde_json::from_str(config).ok())
                         .unwrap_or_default(),
                     mcp: mcp == Some(true),
+                    remote: params.get("remote").cloned(),
                 }),
                 _ => Err(reject(
                     StatusCode::BAD_REQUEST,
@@ -481,6 +510,10 @@ impl Host {
             })),
             "quit" => Ok(Target::Quit),
             p if p.starts_with("profile") => profiles::request(p, &params).map(Target::Profile),
+            p if p.starts_with("replica") => notes::request(p, &params).map(Target::Notes),
+            p if p.starts_with("asset") => assets::request(p, &params).map(Target::Asset),
+            p if p.starts_with("bot") => bot::request(p, &params).map(Target::Bot),
+            p if p.starts_with("remote") => remote::request(p, &params).map(Target::Remote),
             "stamp" => Ok(Target::Stamp(key()?)),
             "retitle" => match params.get("title").map(|title| title.trim()) {
                 Some(title) if !title.is_empty() => Ok(Target::Retitle(key()?, title.to_owned())),
@@ -583,9 +616,10 @@ impl Host {
     }
 
     fn close(&self, key: &Key) {
-        let Some((_, task)) = lock(&self.attached).remove(key) else {
+        let Some((room, task)) = lock(&self.attached).remove(key) else {
             return;
         };
+        self.remotes.forget(&room);
 
         // on Windows the protocol crate kills only the launcher, so npx leaves the real agent running
         live::end_agent(&key.1);
@@ -636,6 +670,7 @@ impl Host {
                 entry.live = live.contains(&entry.id);
             }
         }
+        self.remotes.tag(&mut sessions).await;
 
         *lock(&self.catalog) = sessions
             .iter()
@@ -662,7 +697,7 @@ impl Host {
 
     async fn resume(&self, key: &Key, room: String) -> anyhow::Result<String> {
         let known = lock(&self.catalog).get(key).cloned();
-        let entry = match known {
+        let mut entry = match known {
             Some(entry) => entry,
             None => {
                 self.refresh().await;
@@ -673,10 +708,14 @@ impl Host {
             }
         };
 
-        let mcp = lock(&self.channels).contains(key);
+        let mcp = bot::claim(&self.dir, &mut entry) || lock(&self.channels).contains(key);
         let session = Some(SessionId::new(entry.id));
         let config = lock(&self.chosen).get(&key.0, &key.1);
-        let options = self.options(&room, &entry.harness, entry.cwd, session, config, mcp);
+        let mut options = self.options(&room, &entry.harness, entry.cwd, session, config, mcp);
+        if let Some(workspace) = self.remotes.of(&options.cwd) {
+            self.prepare_remote(&mut options, &workspace, &entry.harness, &room)
+                .await?;
+        }
         let task = self
             .launch(entry.harness, options, oneshot::channel().0)
             .await?;
@@ -694,21 +733,48 @@ impl Host {
     }
 
     fn atrix_server(&self, mcp: bool, harness: &str, room: &str) -> Option<McpServer> {
-        let exe = mcp.then(std::env::current_exe).and_then(Result::ok)?;
-        let home = std::path::absolute(&self.dir).unwrap_or_else(|_| self.dir.clone());
-        let port = self.me.local.unwrap_or(atrix_client::PORT);
         let env = vec![
-            EnvVariable::new("ATRIX_HOME", home.to_string_lossy()),
-            EnvVariable::new("ATRIX_PORT", port.to_string()),
             EnvVariable::new("ATRIX_HARNESS", harness),
             EnvVariable::new("ATRIX_ROOM", room),
         ];
 
+        mcp.then(|| self.child_server("atrix", "--mcp", env))
+            .flatten()
+    }
+
+    fn child_server(&self, name: &str, flag: &str, env: Vec<EnvVariable>) -> Option<McpServer> {
+        let exe = std::env::current_exe().ok()?;
+        let home = std::path::absolute(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let port = self.me.local.unwrap_or(atrix_client::PORT);
+        let mut all = vec![
+            EnvVariable::new("ATRIX_HOME", home.to_string_lossy()),
+            EnvVariable::new("ATRIX_PORT", port.to_string()),
+        ];
+        all.extend(env);
+
         Some(McpServer::Stdio(
-            McpServerStdio::new("atrix", exe)
-                .args(vec!["--mcp".to_owned()])
-                .env(env),
+            McpServerStdio::new(name, exe)
+                .args(vec![flag.to_owned()])
+                .env(all),
         ))
+    }
+
+    async fn prepare_remote(
+        &self,
+        options: &mut attach::Options,
+        workspace: &Workspace,
+        harness: &str,
+        room: &str,
+    ) -> anyhow::Result<()> {
+        let env = vec![
+            EnvVariable::new("ATRIX_REMOTE", &workspace.id),
+            EnvVariable::new("ATRIX_ROOM", room),
+        ];
+        let server = self.child_server(remote::SERVER, remote::FLAG, env);
+
+        self.remotes
+            .prepare(options, workspace, harness, room, server)
+            .await
     }
 
     fn running(&self, harness: &str) -> bool {
@@ -767,12 +833,27 @@ impl Host {
         cwd: PathBuf,
         config: Vec<(String, String)>,
         mcp: bool,
+        remote: Option<String>,
     ) -> anyhow::Result<SessionEntry> {
-        anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
+        let workspace = remote
+            .map(|id| {
+                self.remotes
+                    .find(&id)
+                    .context("This SSH workspace no longer exists.")
+            })
+            .transpose()?;
+        if workspace.is_none() {
+            anyhow::ensure!(cwd.is_dir(), "{} is not a folder", cwd.display());
+        }
 
         let room = uuid();
         let (started_tx, started) = oneshot::channel();
-        let options = self.options(&room, &harness, cwd.clone(), None, config, mcp);
+        let mut options = self.options(&room, &harness, cwd, None, config, mcp);
+        if let Some(workspace) = &workspace {
+            self.prepare_remote(&mut options, workspace, &harness, &room)
+                .await?;
+        }
+        let cwd = options.cwd.clone();
         let task = self.launch(harness.clone(), options, started_tx).await?;
         let Ok(Ok(id)) = tokio::time::timeout(START_TIMEOUT, started).await else {
             task.abort();
@@ -791,6 +872,12 @@ impl Host {
             open: true,
             live: false,
             embeds,
+            remote: workspace.map(|workspace| {
+                Box::new(Workspace {
+                    connected: true,
+                    ..workspace
+                })
+            }),
         };
         let key = (entry.harness.clone(), entry.id.clone());
         if mcp {
@@ -832,6 +919,9 @@ impl Host {
                 self.atrix_server(mcp, harness, room),
             ),
             additional_directories: extensions::mount(&self.dir, harness),
+            meta: None,
+            system_prompt: None,
+            intro: setting(&self.dir, "intro"),
             cancel: lock(&self.cancels)
                 .entry(room.to_owned())
                 .or_default()
@@ -848,7 +938,9 @@ impl Host {
         let (created, _) = tokio_tungstenite::connect_async(&options.url).await?;
         drop(created);
 
-        let transport = attach::spawnable(&profiles::detect(&harness)?)?;
+        let mut detected = profiles::detect(&harness)?;
+        self.remotes.dress(&mut detected, &options.url);
+        let transport = attach::spawnable(&detected)?;
 
         Ok(tokio::spawn(async move {
             if let Err(error) = attach::run_reporting(options, harness, transport, started).await {
@@ -856,6 +948,14 @@ impl Host {
             }
         }))
     }
+}
+
+fn setting(dir: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let settings = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let value = settings.get(key)?.as_str()?.trim();
+
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn uuid() -> String {

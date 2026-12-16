@@ -19,6 +19,7 @@ mod seen;
 mod settings;
 mod smooth;
 mod style;
+mod touch;
 mod transcript;
 mod update;
 pub mod voice;
@@ -32,8 +33,9 @@ use atrix_client::Remote;
 use futures::channel::oneshot;
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Edges, Entity, Global, IntoElement, KeyBinding, Pixels,
-    Render, StyleRefinement, Styled, Window, WindowBounds, WindowOptions,
+    App, AppContext, Bounds, Context, Edges, Entity, Global, IntoElement, KeyBinding,
+    ParentElement, Pixels, Render, StyleRefinement, Styled, Window, WindowBounds, WindowOptions,
+    div, prelude::FluentBuilder,
 };
 
 gpui_kit::actions!(
@@ -140,6 +142,10 @@ pub struct Topmost(pub fn(&Window, bool));
 
 impl Global for Topmost {}
 
+pub struct Parked;
+
+impl Global for Parked {}
+
 pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
     gpui_kit::init(cx);
     cx.bind_keys([
@@ -171,7 +177,6 @@ pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
         KeyBinding::new(primary!("0"), ResetZoom, None),
         KeyBinding::new("f11", ToggleFullscreen, None),
     ]);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     style::load_fonts(cx);
     let settings = Settings::load(profile.data_dir.as_ref());
     style::apply_theme(&settings, cx);
@@ -221,6 +226,7 @@ fn window_options(cx: &App, bounds: Option<Bounds<Pixels>>, focus: bool) -> Wind
         window_bounds: bounds.map(WindowBounds::Windowed),
         focus,
         window_background: Settings::get(cx).background(),
+        app_id: Some("atrix".into()),
         ..TitleBar::window_options()
     };
     if let Some(titlebar) = options.titlebar.as_mut() {
@@ -234,9 +240,14 @@ struct Frame(Entity<Workspace>);
 
 impl Render for Frame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .clone()
-            .cached(StyleRefinement::default().size_full())
+        div()
+            .size_full()
+            .child(
+                self.0
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .when(touch::MOBILE, |frame| frame.child(touch::release()))
     }
 }
 

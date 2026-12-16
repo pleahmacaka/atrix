@@ -27,7 +27,15 @@ pub fn split(harness: &str) -> (&str, Option<&str>) {
 
 impl Remote {
     pub async fn profiles(&self) -> anyhow::Result<Profiles> {
-        let answer = self.ask("profiles", &[]).await?;
+        self.listed(&[]).await
+    }
+
+    pub async fn refresh_profiles(&self) -> anyhow::Result<Profiles> {
+        self.listed(&[("fresh", "1")]).await
+    }
+
+    async fn listed(&self, params: &[(&str, &str)]) -> anyhow::Result<Profiles> {
+        let answer = self.ask("profiles", params).await?;
 
         Ok(serde_json::from_str(self.answered(&answer)?)?)
     }

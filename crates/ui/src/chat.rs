@@ -1,6 +1,7 @@
 mod ask;
 mod attach;
 mod blocks;
+mod call;
 mod draft;
 mod find;
 mod mention;
@@ -11,6 +12,7 @@ mod seek;
 mod slash;
 mod subagents;
 mod title;
+mod tool;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ use futures::future::{Either, select};
 use futures::{FutureExt, StreamExt};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -49,7 +51,8 @@ use crate::compose::suggest::Suggest;
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::transcript::Transcript;
-use crate::voice::mic::Mic;
+use crate::voice::call::Call;
+use crate::voice::mic::{Bar, Mic};
 use crate::workspace::header;
 use crate::{Profile, compose, spawn};
 use crate::{menu, motion, options, smooth};
@@ -81,7 +84,7 @@ pub struct Chat {
     room: Option<RoomSender>,
     failed: Option<SharedString>,
     transcript: Transcript,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     list: ListState,
     blocks: Vec<usize>,
     extent: usize,
@@ -96,6 +99,7 @@ pub struct Chat {
     attachments: Vec<Attachment>,
     numbered: usize,
     open: HashSet<usize>,
+    expanded: HashSet<String>,
     answers: Answers,
     back: bool,
     shared: bool,
@@ -115,11 +119,12 @@ pub struct Chat {
     find: Option<Find>,
     anchor: FocusHandle,
     mic: Entity<Mic>,
+    call: Entity<Call>,
     kept: Task<()>,
     subagents: Subagents,
     _subscription: Subscription,
     _intercept: Subscription,
-    _mic: Subscription,
+    _mic: [Subscription; 2],
 }
 
 impl EventEmitter<ChatEvent> for Chat {}
@@ -132,10 +137,12 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| menu::field(place::PROMPT, window, cx));
+        let input = cx.new(|cx| menu::prompt(place::PROMPT, window, cx));
         let subscription = Self::listen(&input, window, cx);
         let mic = cx.new(|cx| Mic::new(input.clone(), cx));
-        let heard_mic = cx.observe(&mic, |_, _, cx| cx.notify());
+        let weak = cx.entity().downgrade();
+        let call = cx.new(|_| Call::new(weak));
+        let heard_mic = Self::hear(&mic, window, cx);
         let chat = cx.entity().downgrade();
         let intercept = cx.intercept_keystrokes(move |event, window, cx| {
             let _ = chat.update(cx, |this, cx| this.intercept(event, window, cx));
@@ -203,6 +210,7 @@ impl Chat {
             attachments: Vec::new(),
             numbered: 0,
             open: HashSet::new(),
+            expanded: HashSet::new(),
             answers: Answers::default(),
             back: false,
             shared: false,
@@ -222,6 +230,7 @@ impl Chat {
             find: None,
             anchor: cx.focus_handle(),
             mic,
+            call,
             kept: Task::ready(()),
             subagents: Subagents::default(),
             _subscription: subscription,
@@ -643,9 +652,45 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        let dictating = self.mic.read(cx).active();
+        let controls = motion::presence("controls", Some(dictating), window, cx);
+
+        let chat = cx.entity().downgrade();
+        let input = menu::editable(&self.input).child(
+            Textarea::new(&self.input)
+                .appearance(false)
+                .px_0()
+                .on_paste(move |clipboard, window, cx| {
+                    chat.update(cx, |this, cx| this.paste(clipboard, window, cx))
+                        .unwrap_or(false)
+                }),
+        );
+
+        compose::card("composer-focus", focused, palette)
+            .child(
+                div()
+                    .children(self.render_chips(palette, window, cx))
+                    .child(input),
+            )
+            .child(motion::blend(controls, |dictating| {
+                if *dictating {
+                    Bar::new(&self.mic).into_any_element()
+                } else {
+                    self.render_controls(palette, window, cx)
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_controls(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let running = self.transcript.running;
         let ready = self.room.is_some();
-        let focused = self.input.focus_handle(cx).is_focused(window);
 
         let status = if let Some(failed) = &self.failed {
             Some((true, failed.clone()))
@@ -707,52 +752,33 @@ impl Chat {
             },
         );
 
-        let chat = cx.entity().downgrade();
-        let input = menu::editable(&self.input).child(
-            Input::new(&self.input).appearance(false).px_0().on_paste(
-                move |clipboard, window, cx| {
-                    chat.update(cx, |this, cx| this.paste(clipboard, window, cx))
-                        .unwrap_or(false)
-                },
-            ),
-        );
-
-        compose::card("composer-focus", focused, palette)
+        h_flex()
+            .justify_between()
+            .items_center()
             .child(
-                div()
-                    .children(self.render_chips(palette, window, cx))
-                    .child(input),
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(
+                        Button::new("attach")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Paperclip))
+                            .tooltip("Attach files")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+                    )
+                    .child(pickers)
+                    .child(status),
             )
             .child(
                 h_flex()
-                    .justify_between()
+                    .gap_2()
                     .items_center()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(palette.muted)
-                            .child(
-                                Button::new("attach")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(IconName::Paperclip))
-                                    .tooltip("Attach files")
-                                    .cursor_pointer()
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.browse(window, cx)),
-                                    ),
-                            )
-                            .child(pickers)
-                            .child(status),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(self.mic.clone())
-                            .child(action),
-                    ),
+                    .child(self.mic.clone())
+                    .child(self.call.clone())
+                    .child(action),
             )
             .into_any_element()
     }
@@ -775,7 +801,7 @@ impl Render for Chat {
         let rail = self.render_rail(&palette, window, cx);
         let commands = self.render_commands(!self.shared, window, cx);
         let outbox = self.render_outbox(!self.shared, &palette, window, cx);
-        let strip = self.render_strip(!self.shared, &palette, window, cx);
+        let tree = self.render_tree(&palette, window, cx);
         let finder = self.render_find(&palette, window, cx);
         let autoscroll = autoscroll::overlay(
             self.autoscroll.as_ref(),
@@ -822,6 +848,7 @@ impl Render for Chat {
                         .children(self.render_pop(cx)),
                 )
             })
+            .child(tree)
             .child(
                 div()
                     .id("transcript")
@@ -849,7 +876,6 @@ impl Render for Chat {
                     .flex_none()
                     .pb_3()
                     .relative()
-                    .child(strip)
                     .children(commands)
                     .child(outbox)
                     .child(motion::dock(docked, |ask| match ask {

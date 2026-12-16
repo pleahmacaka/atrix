@@ -20,6 +20,7 @@ use crate::invite::{Invite, Paired};
 use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{menu, motion, smooth};
 
 const SETTLE: f32 = 0.55;
@@ -29,23 +30,27 @@ pub enum Section {
     General,
     Devices,
     Agents,
+    Instructions,
     Mcp,
     Skills,
     Sync,
     Appearance,
     Voice,
+    Knowledge,
     Experimental,
 }
 
-pub(super) const SECTIONS: [(Section, IconName, &str); 9] = [
+pub(super) const SECTIONS: [(Section, IconName, &str); 11] = [
     (Section::General, IconName::Settings, "General"),
     (Section::Devices, IconName::Monitor, "Devices"),
     (Section::Agents, IconName::Bot, "Agents"),
+    (Section::Instructions, IconName::ScrollText, "Instructions"),
     (Section::Mcp, IconName::Plug, "MCP"),
     (Section::Skills, IconName::Sparkles, "Skills"),
     (Section::Sync, IconName::ArrowLeftRight, "Sync"),
     (Section::Appearance, IconName::Palette, "Appearance"),
     (Section::Voice, IconName::Mic, "Voice"),
+    (Section::Knowledge, IconName::Library, "Knowledge"),
     (
         Section::Experimental,
         IconName::FlaskConical,
@@ -101,7 +106,7 @@ impl Workspace {
             cx,
         );
 
-        motion::stage(page, |page| match page {
+        motion::axis(page, Option::is_some, |page| match page {
             Some(section) => self.render_section_page(*section, true, window, cx),
             None => self.render_settings_list(window, cx),
         })
@@ -126,6 +131,7 @@ impl Workspace {
                         Button::new("back")
                             .ghost()
                             .small()
+                            .touch()
                             .icon(Icon::new(IconName::ArrowLeft))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
@@ -215,6 +221,7 @@ impl Workspace {
                             Button::new("back")
                                 .ghost()
                                 .small()
+                                .touch()
                                 .icon(Icon::new(IconName::ArrowLeft))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -246,12 +253,16 @@ impl Workspace {
             Section::General => self.render_general(&filter, palette, window, cx),
             Section::Devices => self.render_devices(&filter, palette, window, cx),
             Section::Agents => self.render_agents(&filter, palette, window, cx),
+            Section::Instructions => super::instructions::section(window, cx),
             Section::Mcp => self.render_shelf::<McpSettings>(window, cx),
             Section::Skills => self.render_shelf::<SkillsSettings>(window, cx),
             Section::Sync => self.render_sync(&filter, palette, window, cx),
             Section::Appearance => self.render_appearance(&filter, palette, window, cx),
             Section::Voice => self.render_voice(&filter, palette, window, cx),
             Section::Experimental => self.render_experimental(&filter, palette, window, cx),
+            Section::Knowledge => {
+                crate::knowledge::settings::section(self.remote.clone(), window, cx)
+            }
         };
         let body = div().mt_2().child(body);
 
@@ -335,6 +346,9 @@ impl Workspace {
     }
 
     fn admits(&self, section: Section, cx: &App) -> bool {
+        if section == Section::Knowledge && !Settings::get(cx).knowledge {
+            return false;
+        }
         if super::MOBILE && matches!(section, Section::Voice | Section::Mcp | Section::Skills) {
             return false;
         }
@@ -395,6 +409,7 @@ impl Workspace {
                 "Keep running in background",
                 "Reset settings",
             ],
+            Section::Instructions => &super::instructions::TITLES,
             Section::Mcp => &["Atrix MCP", "Add server"],
             Section::Skills => &["Add skill"],
             Section::Sync => &["Pair a device", "Add device"],
@@ -410,7 +425,7 @@ impl Workspace {
                 "Animations",
             ],
             Section::Experimental => &["Bot", "Bot harness", "Knowledge"],
-            Section::Devices | Section::Agents | Section::Voice => &[],
+            Section::Devices | Section::Agents | Section::Voice | Section::Knowledge => &[],
         };
         let dynamic: Vec<String> = match section {
             Section::Devices => (self.devices.iter())
@@ -668,7 +683,7 @@ impl Workspace {
         v_flex()
             .child(group(
                 "experimental-bot",
-                !super::MOBILE && filter.any(&["Bot", "Bot harness"]),
+                filter.any(&["Bot", "Bot harness"]),
                 palette,
                 bot,
                 window,

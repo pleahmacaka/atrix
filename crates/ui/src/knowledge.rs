@@ -1,9 +1,21 @@
 mod blocks;
+mod body;
+mod borrow;
 mod doc;
 mod graph;
+mod history;
+mod live;
+mod menus;
 mod nav;
 mod page;
+mod search;
+pub mod settings;
 pub mod store;
+mod suggest;
+mod sync;
+mod toc;
+mod trash;
+mod tree;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -14,13 +26,16 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, Global, SharedString, Subscription,
+    AnyElement, App, Context, Div, Entity, EventEmitter, Global, SharedString, Subscription, Task,
     Window, div,
 };
 
+use self::history::History;
 use self::page::Page;
-use self::store::{Doc, Vault};
+use self::store::{Doc, Trashed, Vault};
+use self::tree::Naming;
 use crate::style::Palette;
+use crate::touch::{MOBILE, Touch};
 use crate::{Profile, motion};
 
 #[derive(Default)]
@@ -45,12 +60,24 @@ pub struct Knowledge {
     collapsed: HashSet<String>,
     page: Option<Page>,
     search: Option<Entity<InputState>>,
-    tag: Option<String>,
+    hint: usize,
+    holders: borrow::Holders,
+    lent: std::collections::BTreeMap<String, String>,
     note: Option<SharedString>,
     graph: graph::Layout,
     followed: u64,
     back: bool,
     browsing: bool,
+    trash: Vec<Trashed>,
+    trash_open: bool,
+    armed: Option<(String, Task<()>)>,
+    naming: Option<Naming>,
+    failure: Option<SharedString>,
+    conflict: Option<Doc>,
+    history: Option<History>,
+    cleared: bool,
+    remote: Option<atrix_client::Remote>,
+    serial: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -84,15 +111,28 @@ impl Knowledge {
             collapsed: HashSet::new(),
             page: None,
             search: None,
-            tag: None,
+            hint: 0,
+            holders: Default::default(),
+            lent: Default::default(),
             note: None,
             graph: graph::Layout::default(),
             followed,
             back: false,
             browsing: false,
+            trash: Vec::new(),
+            trash_open: false,
+            armed: None,
+            naming: None,
+            failure: None,
+            conflict: None,
+            history: None,
+            cleared: false,
+            remote: None,
+            serial: 0,
             _subscriptions: vec![following],
         };
         knowledge.reload(cx);
+        knowledge.watch(cx);
 
         knowledge
     }
@@ -103,22 +143,39 @@ impl Knowledge {
             return;
         };
         self.flush(cx);
+        let opened = self.current().map(|doc| doc.id.clone());
 
         let loading = cx
             .background_executor()
-            .spawn(async move { store::load(&root) });
+            .spawn(async move { (store::load(&root), store::trashed(&root)) });
         cx.spawn(async move |this, cx| {
-            let vault = loading.await;
+            let (mut vault, trash) = loading.await;
             let _ = this.update(cx, |this, cx| {
+                this.lend_into(&mut vault);
                 this.vault = vault;
+                this.serial += 1;
+                this.trash = trash;
                 this.loaded = true;
                 this.page = None;
                 this.note = None;
+                this.conflict = None;
+                this.history = None;
+                if let Some(doc) = opened.and_then(|id| this.doc(&id)) {
+                    this.open = Some(doc.key.clone());
+                }
                 this.graph.sync(&this.vault.docs);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.commit(cx);
+        self.flush(cx);
+        self.naming = None;
+        self.cleared = true;
+        cx.notify();
     }
 
     fn doc(&self, id: &str) -> Option<&Doc> {
@@ -156,11 +213,17 @@ impl Knowledge {
         self.open = Some(key);
         self.page = None;
         self.note = None;
+        self.conflict = None;
+        self.history = None;
         cx.notify();
     }
 
     pub fn set_device(&mut self, name: String) {
         self.device = name;
+    }
+
+    pub fn set_remote(&mut self, remote: Option<atrix_client::Remote>) {
+        self.remote = remote;
     }
 
     pub fn set_back(&mut self, back: bool) {
@@ -184,6 +247,7 @@ impl Knowledge {
     }
 
     fn replace(&mut self, doc: Doc, cx: &mut Context<Self>) {
+        self.serial += 1;
         match self
             .vault
             .docs
@@ -200,30 +264,36 @@ impl Knowledge {
         cx.notify();
     }
 
-    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn created(&mut self, doc: Doc, window: &mut Window, cx: &mut Context<Self>) {
+        let key = doc.key.clone();
+        self.replace(doc, cx);
+        self.select(key, cx);
+        self.ensure_page(window, cx);
+        if let Some(page) = self.page.as_ref() {
+            page.title.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+    }
+
+    fn create(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else {
             return;
         };
-        let folder = self
-            .current()
-            .map(|doc| doc.folder().to_owned())
-            .unwrap_or_default();
+        let folder = folder
+            .or_else(|| self.current().map(|doc| doc.folder().to_owned()))
+            .unwrap_or_else(|| self.writable());
+
+        if self.lent(&format!("{folder}/")) {
+            self.create_lent(folder, window, cx);
+            return;
+        }
 
         match store::create(&root, &folder, "Untitled", &self.actor()) {
-            Ok(doc) => {
-                let key = doc.key.clone();
-                self.replace(doc, cx);
-                self.select(key, cx);
-                self.ensure_page(window, cx);
-                if let Some(page) = self.page.as_ref() {
-                    page.title.update(cx, |input, cx| {
-                        input.focus(window, cx);
-                        input.select_all(window, cx);
-                    });
-                }
-            }
+            Ok(doc) => self.created(doc, window, cx),
             Err(error) => {
-                self.note = Some(format!("{error:#}").into());
+                self.failure = Some(format!("{error:#}").into());
                 cx.notify();
             }
         }
@@ -244,6 +314,7 @@ impl Knowledge {
                     .justify_center()
                     .rounded_lg()
                     .text_sm()
+                    .when(MOBILE, |tab| tab.h_10())
                     .text_color(if active { text } else { muted })
                     .child(motion::highlight("kg-view", active, palette.selected))
                     .child(div().relative().child(label))
@@ -313,6 +384,7 @@ impl Render for Knowledge {
                     Button::new("kg-back")
                         .ghost()
                         .small()
+                        .touch()
                         .icon(Icon::new(IconName::ArrowLeft))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -322,31 +394,42 @@ impl Render for Knowledge {
                         })),
                 )
             })
-            .child(div().font_semibold().child("Knowledge"));
-        let header = crate::workspace::header(
-            h_flex().flex_1().justify_between().child(title).child(
+            .min_w_0()
+            .child(div().truncate().font_semibold().child("Knowledge"));
+        let header =
+            crate::workspace::header(
                 h_flex()
-                    .gap_1()
-                    .child(self.render_switch(&palette, window, cx))
+                    .flex_1()
+                    .gap_2()
+                    .justify_between()
+                    .child(title)
                     .child(
-                        Button::new("kg-new")
-                            .ghost()
-                            .icon(Icon::new(IconName::Plus))
-                            .disabled(self.root.is_none())
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
-                    )
-                    .child(
-                        Button::new("kg-reload")
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                        h_flex()
+                            .gap_1()
+                            .child(self.render_switch(&palette, window, cx))
+                            .child(
+                                Button::new("kg-new")
+                                    .ghost()
+                                    .touch()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .disabled(self.root.is_none())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create(None, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("kg-reload")
+                                    .ghost()
+                                    .touch()
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                            ),
                     ),
-            ),
-        )
-        .border_b_1()
-        .border_color(palette.border);
+            )
+            .border_b_1()
+            .border_color(palette.border);
 
         let body = if self.back {
             let shown = motion::presence("kg-narrow", Some(self.listing()), window, cx);

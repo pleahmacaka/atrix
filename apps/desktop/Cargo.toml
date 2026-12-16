@@ -8,6 +8,7 @@ agent-client-protocol = "5.6"
 anyhow = "1.0.105"
 atrix-client = { version = "0.4.4", path = "../../crates/client" }
 atrix-host = { version = "0.4.4", path = "../../crates/host" }
+atrix-remote = { version = "0.4.4", path = "../../crates/remote" }
 atrix-ui = { version = "0.4.4", path = "../../crates/ui" }
 base64 = "0.23.1"
 dirs = "7.0.0"
@@ -15,18 +16,22 @@ env_logger = "0.11.12"
 gethostname = "1.1.0"
 gpui-kit = { version = "=0.9.1", default-features = false, features = ["assets", "component"] }
 gpui-pre = { version = "=0.3.12", default-features = false, features = ["hot-reload"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = "1.1.1"
 log = "0.4.35"
+raw-window-handle = "0.6.2"
 rmcp = { version = "3.13.0", default-features = false, features = ["server", "macros", "transport-io"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [features]
 hot-reload = ["dep:gpui-pre"]
 
 [target."cfg(windows)".dependencies]
-raw-window-handle = "0.6.2"
-tray-icon = "0.28.0"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13.2"

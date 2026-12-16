@@ -1,12 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use atrix_client::{Agent as Installed, Limit, Spend};
 use semver::Version;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const LATEST_TTL: Duration = Duration::from_secs(3600);
+
+type Latest = BTreeMap<&'static str, (Instant, Option<String>)>;
+
+static LATEST: Mutex<Latest> = Mutex::new(BTreeMap::new());
+
+static STRANDED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub fn harnesses() -> Vec<String> {
     launchable().into_iter().map(|(id, _)| id).collect()
@@ -22,12 +31,37 @@ pub(crate) fn launchable() -> Vec<(String, tackroom::Detected)> {
 
 fn global() -> Vec<tackroom::Detected> {
     let mut seen = HashSet::new();
-
-    tackroom::scan(tackroom::HARNESSES.iter())
+    let (ready, stranded): (Vec<_>, Vec<_>) = tackroom::scan(tackroom::HARNESSES.iter())
         .into_iter()
-        .filter(|detected| detected.acp_command().is_some())
+        .partition(|detected| detected.acp_command().is_some());
+    let ready: Vec<_> = ready
+        .into_iter()
         .filter(|detected| seen.insert(detected.install.harness.id))
-        .collect()
+        .collect();
+
+    for detected in &stranded {
+        if !seen.contains(detected.install.harness.id) {
+            warn_stranded(detected.install.harness.id, detected);
+        }
+    }
+
+    ready
+}
+
+pub(crate) fn warn_stranded(id: &str, detected: &tackroom::Detected) {
+    let tackroom::Acp::Adapter { bin, .. } = detected.install.harness.acp else {
+        return;
+    };
+    let fresh = STRANDED
+        .lock()
+        .is_ok_and(|mut warned| warned.insert(id.to_owned()));
+
+    if fresh {
+        log::warn!(
+            "{id} is installed at {} but its ACP adapter {bin} was not found, so its sessions are not listed",
+            detected.install.bin.display()
+        );
+    }
 }
 
 pub fn agents() -> Vec<Installed> {
@@ -171,6 +205,24 @@ fn newer(harness: &tackroom::Harness, installed: &str) -> Option<String> {
 }
 
 fn latest(harness: &tackroom::Harness) -> Option<String> {
+    let known = LATEST.lock().ok().and_then(|cache| {
+        let (at, latest) = cache.get(harness.id)?;
+
+        (at.elapsed() < LATEST_TTL).then(|| latest.clone())
+    });
+    if let Some(latest) = known {
+        return latest;
+    }
+
+    let latest = lookup(harness);
+    if let Ok(mut cache) = LATEST.lock() {
+        cache.insert(harness.id, (Instant::now(), latest.clone()));
+    }
+
+    latest
+}
+
+fn lookup(harness: &tackroom::Harness) -> Option<String> {
     let (url, field) = match harness.package {
         tackroom::Package::Npm(package) => (
             format!("https://registry.npmjs.org/{package}/latest"),

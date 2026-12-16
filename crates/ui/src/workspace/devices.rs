@@ -397,22 +397,24 @@ impl Workspace {
             return;
         };
 
-        let name = device.remote.name.clone();
-        let input = cx.new(|cx| {
-            let mut input = menu::field("Device name", window, cx);
-            input.set_value(name, window, cx);
-            input
-        });
         let id = device.remote.id.to_string();
-        self.rename_subscription =
-            Some(
-                cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.finish_rename(window, cx);
-                    }
-                }),
-            );
-        input.update(cx, |input, cx| input.focus(window, cx));
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|(renaming, _)| *renaming == id)
+        {
+            return;
+        }
+        let input = menu::rename_field("Device name", device.remote.name.clone(), window, cx);
+        self.rename_subscription = Some(cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.finish_rename(window, cx),
+                InputEvent::Change => cx.notify(),
+                InputEvent::Focus => {}
+            },
+        ));
         self.renaming = Some((id, input));
         cx.notify();
     }
@@ -593,7 +595,7 @@ fn recent_folders(listing: &Listing) -> Vec<String> {
     };
     let mut folders: Vec<String> = Vec::new();
 
-    for entry in sessions.iter() {
+    for entry in sessions.iter().filter(|entry| entry.remote.is_none()) {
         let folder = entry.cwd.display().to_string();
         if !folders.contains(&folder) {
             folders.push(folder);

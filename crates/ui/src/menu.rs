@@ -1,18 +1,20 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{self, Input, InputState};
+use gpui_kit::component::input::{self, Input, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, Animation, AnimationExt, App, Bounds, ClipboardItem, Context, DismissEvent, Div,
-    ElementId, Entity, Focusable, Pixels, SharedString, SpringAnimationElement, Window, anchored,
-    canvas, deferred, div, ease_out_quint, px,
+    ElementId, Entity, Focusable, Pixels, Rems, SharedString, SpringAnimationElement, Stateful,
+    Window, anchored, canvas, deferred, div, ease_out_quint, px, rems,
 };
 
 use crate::motion;
@@ -51,11 +53,116 @@ pub fn field(
         .context_menu(false)
 }
 
-pub fn editable(state: &Entity<InputState>) -> ContextMenu<Div> {
+pub fn prompt(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) -> TextareaState {
+    TextareaState::new(window, cx)
+        .auto_grow(1, 10)
+        .submit_on_enter(true)
+        .placeholder(placeholder)
+        .context_menu(false)
+}
+
+pub fn rename_field(
+    placeholder: &'static str,
+    value: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    let state = cx.new(|cx| field(placeholder, window, cx));
+    state.update(cx, |state, cx| {
+        state.set_value(value, window, cx);
+        state.focus(window, cx);
+        state.select_all(window, cx);
+    });
+
+    state
+}
+
+pub fn inline_name(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    editing: Option<&Entity<InputState>>,
+    size: Rems,
+    cancel: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let line = Palette::of(cx).text.opacity(0.45);
+    let shown = editing.map_or(label, |state| state.read(cx).value());
+    let underline = ElementId::NamedChild(Arc::new(id.clone()), "underline".into());
+
+    div()
+        .id(id)
+        .relative()
+        .min_w_0()
+        .text_size(size)
+        .line_height(rems(1.25))
+        .child(
+            div()
+                .truncate()
+                .when(editing.is_some(), |text| {
+                    text.invisible().min_w(rems(2.)).pr(px(2.))
+                })
+                .child(shown),
+        )
+        .children(editing.map(|state| {
+            div()
+                .absolute()
+                .inset_0()
+                .capture_action(move |_: &input::Escape, window, cx| cancel(window, cx))
+                .child(
+                    editable(state).size_full().child(
+                        Input::new(state)
+                            .appearance(false)
+                            .xsmall()
+                            .px_0()
+                            .py_0()
+                            .h_full()
+                            .text_size(size),
+                    ),
+                )
+        }))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(-1.))
+                .h(px(1.))
+                .rounded_full()
+                .bg(line)
+                .with_spring(
+                    underline,
+                    motion::spring(editing.is_some()),
+                    |line, phase| line.opacity(phase.0.clamp(0., 1.)),
+                ),
+        )
+}
+
+pub trait Editable: Focusable + 'static {
+    fn copyable(&self) -> bool;
+}
+
+impl Editable for InputState {
+    fn copyable(&self) -> bool {
+        self.is_copyable()
+    }
+}
+
+impl Editable for TextareaState {
+    fn copyable(&self) -> bool {
+        self.is_copyable()
+    }
+}
+
+pub fn editable<T: Editable>(state: &Entity<T>) -> ContextMenu<Div> {
     let state = state.clone();
 
     div().cursor_text().context_menu(move |menu, _, cx| {
-        let empty = !state.read(cx).is_copyable();
+        let empty = !state.read(cx).copyable();
 
         menu.action_context(state.focus_handle(cx))
             .menu_with_icon_and_disabled("Cut", IconName::Scissors, Box::new(input::Cut), empty)

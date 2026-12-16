@@ -3,8 +3,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use serde_json::{Map, Value, json};
+
+mod archive;
+
+pub use archive::{Trashed, Version, history, purge, restore, trash, trashed};
 
 const FENCE: &str = "---\n";
 
@@ -104,10 +108,23 @@ pub struct Doc {
     meta: Map<String, Value>,
 }
 
+#[derive(Debug)]
+pub struct Conflict(pub Box<Doc>);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The note changed on disk. Reload it and try again.")
+    }
+}
+
+impl std::error::Error for Conflict {}
+
 #[derive(Debug, Clone, Default)]
 pub struct Vault {
     pub docs: Vec<Doc>,
     pub folders: Vec<String>,
+    pub vaults: Vec<atrix_client::vaults::Vault>,
+    pub remote: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,15 +139,24 @@ pub struct Edit {
     pub body: String,
 }
 
+pub(super) fn guard(root: &Path, key: &str) -> anyhow::Result<()> {
+    atrix_client::vaults::guard(root, key)
+}
+
 pub fn root(data_dir: &Path) -> PathBuf {
-    data_dir.join("kg").join("data").join("atrix-kg")
+    (atrix_client::replica::NOTES.root)(data_dir)
 }
 
 pub fn load(root: &Path) -> Vault {
     let mut vault = Vault::default();
+    if let Err(error) = atrix_client::vaults::migrate(root) {
+        log::warn!("cannot prepare the vaults: {error:#}");
+    }
     walk(root, "", &mut vault);
     vault.docs.sort_by(|a, b| a.key.cmp(&b.key));
     vault.folders.sort();
+    vault.vaults = atrix_client::vaults::list(root);
+    vault.remote = atrix_client::replica::remote_folders(root);
 
     vault
 }
@@ -294,6 +320,10 @@ impl Doc {
         self.key.rsplit_once('/').map_or("", |(folder, _)| folder)
     }
 
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
     pub fn version(&self) -> String {
         let mut hasher = DefaultHasher::new();
         self.raw.hash(&mut hasher);
@@ -315,24 +345,29 @@ impl Doc {
     }
 }
 
-pub fn linked_markdown(body: &str, title: impl Fn(&str) -> Option<String>) -> String {
+pub fn linked_markdown(body: &str, lookup: impl Fn(&str) -> Option<(String, String)>) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
 
-    while let Some(start) = rest.find("[[kg_") {
+    while let Some(start) = rest.find("[[") {
         let after = &rest[start + 2..];
-        let Some(end) = after.find("]]") else {
+        let Some(end) = after.find("]]").filter(|end| !after[..*end].contains('\n')) else {
             break;
         };
         let inner = &after[..end];
-        let (id, alias) = inner.split_once('|').unwrap_or((inner, ""));
-        let label = if alias.is_empty() {
-            title(id).unwrap_or_else(|| id.to_owned())
-        } else {
-            alias.to_owned()
-        };
+        let (target, alias) = inner.split_once('|').unwrap_or((inner, ""));
         out.push_str(&rest[..start]);
-        out.push_str(&format!("[{label}]({id})"));
+        match lookup(target.trim()) {
+            Some((id, title)) => {
+                let label = if alias.is_empty() {
+                    title
+                } else {
+                    alias.to_owned()
+                };
+                out.push_str(&format!("[{label}]({id})"));
+            }
+            None => out.push_str(&rest[start..start + 4 + end]),
+        }
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -365,12 +400,51 @@ fn serialize(meta: &Map<String, Value>, body: &str) -> anyhow::Result<String> {
 }
 
 pub fn save(root: &Path, doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result<Doc> {
+    write(root, doc, edit, actor, false)
+}
+
+pub fn replace(root: &Path, doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result<Doc> {
+    write(root, doc, edit, actor, true)
+}
+
+pub fn revert(root: &Path, doc: &Doc, version: &Version, actor: &Actor) -> anyhow::Result<Doc> {
+    let edit = Edit {
+        created: doc.created.clone(),
+        updated: doc.updated.clone(),
+        ..version.doc.edit()
+    };
+
+    replace(root, doc, edit, actor)
+}
+
+fn write(root: &Path, doc: &Doc, edit: Edit, actor: &Actor, force: bool) -> anyhow::Result<Doc> {
+    guard(root, &doc.key)?;
     let path = root.join(&doc.key);
     let current = std::fs::read_to_string(&path).context("cannot read the note")?;
     if current != doc.raw {
-        bail!("The note changed on disk. Reload and try again.");
+        return Err(match parse(&doc.key, current, &path) {
+            Some(theirs) => Conflict(Box::new(theirs)).into(),
+            None => anyhow!("The note on disk has broken properties. Fix the file and reload."),
+        });
     }
 
+    let Some(text) = compose(doc, edit, actor)? else {
+        return Ok(doc.clone());
+    };
+    archive::keep(root, doc, (!force).then_some(actor))?;
+    let temp = path.with_file_name(format!(".{}.tmp", doc.key.replace('/', "_")));
+    std::fs::write(&temp, &text)
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .context("cannot save the note")?;
+
+    parse(&doc.key, text, &path).context("cannot read the saved note")
+}
+
+pub fn borrowed(key: &str, text: String) -> Option<Doc> {
+    parse(key, text, Path::new(""))
+}
+
+pub fn compose(doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result<Option<String>> {
     let before = doc.edit();
     let content = Edit {
         created: before.created.clone(),
@@ -379,7 +453,7 @@ pub fn save(root: &Path, doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result
     } != before;
     let missing = !doc.meta.contains_key("created_at");
     if edit == before && !missing {
-        return Ok(doc.clone());
+        return Ok(None);
     }
 
     let mut meta = doc.meta.clone();
@@ -406,7 +480,161 @@ pub fn save(root: &Path, doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result
         meta.insert("updated_at".into(), checked(&edit.updated)?.into());
     }
 
-    let text = serialize(&meta, &edit.body)?;
+    serialize(&meta, &edit.body).map(Some)
+}
+
+pub fn named(folder: &str, title: &str) -> String {
+    join(folder, &format!("{}{DOCUMENT}", clean(title)))
+}
+
+fn forbidden(c: char) -> bool {
+    matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+fn clean(title: &str) -> String {
+    let base: String = title.chars().filter(|c| !forbidden(*c)).collect();
+
+    match base.trim().trim_start_matches('.').trim() {
+        "" => "Untitled".to_owned(),
+        base => base.to_owned(),
+    }
+}
+
+fn free_name(dir: &Path, base: &str) -> anyhow::Result<String> {
+    (1..)
+        .map(|n| match n {
+            1 => format!("{base}{DOCUMENT}"),
+            n => format!("{base} {n}{DOCUMENT}"),
+        })
+        .find(|name| !dir.join(name).exists())
+        .context("no free name")
+}
+
+fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+fn folder_name(name: &str) -> anyhow::Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('.') || name.chars().any(forbidden) {
+        bail!(
+            "A folder name cannot start with a dot or hold / \\ : * ? \" < > |. Choose another name."
+        );
+    }
+
+    Ok(name)
+}
+
+pub fn create_folder(root: &Path, parent: &str, name: &str) -> anyhow::Result<String> {
+    guard(root, &format!("{parent}/"))?;
+    let name = folder_name(name)?;
+    let path = join(parent, name);
+    let dir = root.join(&path);
+    if dir.exists() {
+        bail!("A folder named {name} already exists. Choose another name.");
+    }
+    std::fs::create_dir_all(dir).context("cannot create the folder")?;
+
+    Ok(path)
+}
+
+pub fn rename_folder(root: &Path, path: &str, name: &str, actor: &Actor) -> anyhow::Result<String> {
+    guard(root, &format!("{path}/"))?;
+    let name = folder_name(name)?;
+    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let target = join(parent, name);
+    if target == path {
+        return Ok(target);
+    }
+    if root.join(&target).exists() {
+        bail!("A folder named {name} already exists. Choose another name.");
+    }
+    std::fs::rename(root.join(path), root.join(&target)).context("cannot rename the folder")?;
+    let nested = format!("{target}/");
+    for doc in load(root).docs {
+        if doc.key.starts_with(&nested) {
+            touch(root, doc, actor)?;
+        }
+    }
+    relink(root, path, &target, actor);
+
+    Ok(target)
+}
+
+fn sweep(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                sweep(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+pub fn delete_folder(root: &Path, path: &str, docs: &[Doc]) -> anyhow::Result<()> {
+    guard(root, &format!("{path}/"))?;
+    let nested = format!("{path}/");
+    for doc in docs.iter().filter(|doc| doc.key.starts_with(&nested)) {
+        trash(root, doc)?;
+    }
+    sweep(&root.join(path));
+
+    Ok(())
+}
+
+pub fn move_doc(root: &Path, doc: &Doc, folder: &str, actor: &Actor) -> anyhow::Result<Doc> {
+    guard(root, &doc.key)?;
+    guard(root, &format!("{folder}/"))?;
+    if doc.folder() == folder {
+        return Ok(doc.clone());
+    }
+    let dir = root.join(folder);
+    std::fs::create_dir_all(&dir).context("cannot move the note")?;
+    let file = doc.key.rsplit('/').next().unwrap_or(&doc.key);
+    let name = free_name(&dir, file.trim_end_matches(DOCUMENT))?;
+    std::fs::rename(root.join(&doc.key), dir.join(&name)).context("cannot move the note")?;
+    let moved = Doc {
+        key: join(folder, &name),
+        ..doc.clone()
+    };
+    let moved = touch(root, moved, actor)?;
+    relink(root, &doc.key, &moved.key, actor);
+
+    Ok(moved)
+}
+
+pub fn rename_doc(root: &Path, doc: &Doc, title: &str, actor: &Actor) -> anyhow::Result<Doc> {
+    guard(root, &doc.key)?;
+    let edit = Edit {
+        title: title.trim().to_owned(),
+        ..doc.edit()
+    };
+    let saved = save(root, doc, edit, actor)?;
+    let base = clean(title);
+    if saved.key.rsplit('/').next() == Some(format!("{base}{DOCUMENT}").as_str()) {
+        return Ok(saved);
+    }
+    let folder = saved.folder().to_owned();
+    let dir = root.join(&folder);
+    let name = free_name(&dir, &base)?;
+    std::fs::rename(root.join(&saved.key), dir.join(&name)).context("cannot rename the note")?;
+    let key = join(&folder, &name);
+    relink(root, &saved.key, &key, actor);
+
+    Ok(Doc { key, ..saved })
+}
+
+fn touch(root: &Path, doc: Doc, actor: &Actor) -> anyhow::Result<Doc> {
+    let mut meta = doc.meta.clone();
+    meta.insert("updated_at".into(), now().into());
+    meta.insert("updated_by".into(), actor.to_value());
+    let text = serialize(&meta, &doc.body)?;
+    let path = root.join(&doc.key);
     let temp = path.with_file_name(format!(".{}.tmp", doc.key.replace('/', "_")));
     std::fs::write(&temp, &text)
         .and_then(|()| std::fs::rename(&temp, &path))
@@ -415,34 +643,7 @@ pub fn save(root: &Path, doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result
     parse(&doc.key, text, &path).context("cannot read the saved note")
 }
 
-pub fn create(root: &Path, folder: &str, title: &str, actor: &Actor) -> anyhow::Result<Doc> {
-    let dir = if folder.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(folder)
-    };
-    std::fs::create_dir_all(&dir).context("cannot create the folder")?;
-
-    let base: String = title
-        .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
-    let base = match base.trim() {
-        "" => "Untitled",
-        base => base,
-    };
-    let name = (1..)
-        .map(|n| match n {
-            1 => format!("{base}.md"),
-            n => format!("{base} {n}.md"),
-        })
-        .find(|name| !dir.join(name).exists())
-        .context("no free name")?;
-    let key = if folder.is_empty() {
-        name.clone()
-    } else {
-        format!("{folder}/{name}")
-    };
+fn fresh(title: &str, actor: &Actor) -> anyhow::Result<String> {
     let stamp = now();
     let mut meta = Map::new();
     meta.insert("title".into(), title.into());
@@ -457,7 +658,31 @@ pub fn create(root: &Path, folder: &str, title: &str, actor: &Actor) -> anyhow::
     meta.insert("created_by".into(), actor.to_value());
     meta.insert("updated_by".into(), actor.to_value());
 
-    let text = serialize(&meta, "")?;
+    serialize(&meta, "")
+}
+
+pub fn draft(folder: &str, title: &str, actor: &Actor) -> anyhow::Result<Doc> {
+    let key = named(folder, title);
+    let text = fresh(title, actor)?;
+
+    borrowed(&key, text).context("cannot read the new note")
+}
+
+pub fn create(root: &Path, folder: &str, title: &str, actor: &Actor) -> anyhow::Result<Doc> {
+    guard(root, &format!("{folder}/"))?;
+    if folder.split('/').any(|part| part.starts_with('.')) {
+        bail!("A folder name cannot start with a dot. Choose another folder.");
+    }
+    let dir = if folder.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(folder)
+    };
+    std::fs::create_dir_all(&dir).context("cannot create the folder")?;
+
+    let name = free_name(&dir, &clean(title))?;
+    let key = join(folder, &name);
+    let text = fresh(title, actor)?;
     let path = dir.join(&name);
     std::fs::OpenOptions::new()
         .write(true)
@@ -467,4 +692,61 @@ pub fn create(root: &Path, folder: &str, title: &str, actor: &Actor) -> anyhow::
         .context("cannot create the note")?;
 
     parse(&key, text, &path).context("cannot read the new note")
+}
+
+fn retarget(body: &str, from: &str, to: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    let mut changed = false;
+
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]").filter(|end| !after[..*end].contains('\n')) else {
+            break;
+        };
+        let inner = &after[..end];
+        let (target, alias) = inner
+            .split_once('|')
+            .map_or((inner, None), |(t, a)| (t, Some(a)));
+        let target = target.trim();
+        let path = target.strip_suffix(DOCUMENT).unwrap_or(target);
+        let head = path
+            .get(..from.len())
+            .filter(|head| head.eq_ignore_ascii_case(from));
+        let tail = &path[head.map_or(0, str::len)..];
+        out.push_str(&rest[..start + 2]);
+        if head.is_some() && (tail.is_empty() || tail.starts_with('/')) {
+            out.push_str(to);
+            out.push_str(tail);
+            if let Some(alias) = alias {
+                out.push('|');
+                out.push_str(alias);
+            }
+            changed = true;
+        } else {
+            out.push_str(inner);
+        }
+        out.push_str("]]");
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+
+    changed.then_some(out)
+}
+
+pub fn relink(root: &Path, from: &str, to: &str, actor: &Actor) {
+    let from = from.strip_suffix(DOCUMENT).unwrap_or(from);
+    let to = to.strip_suffix(DOCUMENT).unwrap_or(to);
+    if from.eq_ignore_ascii_case(to) {
+        return;
+    }
+    for doc in load(root).docs {
+        let Some(body) = retarget(&doc.body, from, to) else {
+            continue;
+        };
+        let edit = Edit { body, ..doc.edit() };
+        if let Err(error) = save(root, &doc, edit, actor) {
+            log::debug!("cannot relink {}: {error:#}", doc.key);
+        }
+    }
 }

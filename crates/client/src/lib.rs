@@ -1,9 +1,14 @@
+pub mod assets;
+pub mod bot;
 pub mod extensions;
 pub mod history;
 mod profiles;
+pub mod remote;
+pub mod replica;
 pub mod speech;
 pub mod subagent;
 mod tunnel;
+pub mod vaults;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -279,6 +284,8 @@ pub struct SessionEntry {
     pub live: bool,
     #[serde(default)]
     pub embeds: bool,
+    #[serde(default)]
+    pub remote: Option<Box<remote::Workspace>>,
 }
 
 impl SessionEntry {
@@ -292,6 +299,9 @@ impl SessionEntry {
 
     #[must_use]
     pub fn folder(&self) -> String {
+        if let Some(workspace) = &self.remote {
+            return workspace.name();
+        }
         let path = self.cwd.to_string_lossy();
 
         path.rsplit(['/', '\\'])
@@ -616,15 +626,19 @@ impl Remote {
         cwd: &str,
         config: &[(String, String)],
         mcp: bool,
+        remote: Option<&str>,
     ) -> anyhow::Result<SessionEntry> {
         let config = serde_json::to_string(config)?;
         let mut params = vec![("harness", harness), ("cwd", cwd), ("config", &config)];
         if mcp {
             params.push(("mcp", "1"));
         }
+        if let Some(remote) = remote {
+            params.push(("remote", remote));
+        }
         let answer = self.ask("new", &params).await?;
 
-        Ok(serde_json::from_str(&answer)?)
+        Ok(serde_json::from_str(self.answered(&answer)?)?)
     }
 
     pub async fn stamp(&self, entry: &SessionEntry) -> anyhow::Result<String> {

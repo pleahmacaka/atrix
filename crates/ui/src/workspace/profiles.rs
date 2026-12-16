@@ -24,6 +24,7 @@ use crate::{agents, motion, spawn};
 struct Book {
     lists: Vec<(Remote, Profiles)>,
     loading: bool,
+    generation: u64,
     busy: HashSet<String>,
     form: Option<Form>,
 }
@@ -97,17 +98,30 @@ impl Workspace {
         if book(cx).is_some_and(|book| book.loading) {
             return;
         }
-        edit(cx, |book| book.loading = true);
+        let mut generation = 0;
+        edit(cx, |book| {
+            book.loading = true;
+            book.generation += 1;
+            generation = book.generation;
+        });
         let remotes: Vec<Remote> = (self.devices.iter())
             .map(|device| device.remote.clone())
             .collect();
         let listed = spawn(
             cx,
-            futures::future::join_all(remotes.into_iter().map(|remote| async move {
+            futures::future::join_all(remotes.clone().into_iter().map(|remote| async move {
                 let profiles = remote.profiles().await.unwrap_or_default();
 
                 (remote, profiles)
             })),
+        );
+        let refreshed = spawn(
+            cx,
+            futures::future::join_all(
+                remotes
+                    .into_iter()
+                    .map(|remote| async move { remote.refresh_profiles().await.ok() }),
+            ),
         );
 
         cx.spawn(async move |this, cx| {
@@ -116,6 +130,21 @@ impl Workspace {
                 edit(cx, |book| {
                     book.lists = lists;
                     book.loading = false;
+                });
+                cx.notify();
+            });
+
+            let fresh = refreshed.await.unwrap_or_default();
+            let _ = this.update(cx, |_, cx| {
+                edit(cx, |book| {
+                    if book.generation != generation {
+                        return;
+                    }
+                    for (slot, fresh) in book.lists.iter_mut().zip(fresh) {
+                        if let Some(fresh) = fresh {
+                            slot.1 = fresh;
+                        }
+                    }
                 });
                 cx.notify();
             });
@@ -317,15 +346,16 @@ pub(super) fn rows(
         .collect();
     let any = !shown.is_empty();
     let palette = Palette::of(cx);
-    let rows: Vec<AnyElement> = motion::presence_list(
+    let phases = motion::presence_list(
         SharedString::from(format!("profiles/{harness}")),
         shown,
         window,
         cx,
-    )
-    .iter()
-    .map(|phase| motion::row(phase, row(&phase.value, view, &palette, cx)))
-    .collect();
+    );
+    let rows: Vec<AnyElement> = phases
+        .iter()
+        .map(|phase| motion::row(phase, row(&phase.value, view, &palette, window, cx)))
+        .collect();
 
     (any || !rows.is_empty()).then(|| v_flex().gap_1().children(rows).into_any_element())
 }
@@ -506,26 +536,40 @@ fn bare(harness: &str) -> Agent {
     }
 }
 
-fn row(shown: &Shown, view: &View, palette: &Palette, cx: &App) -> AnyElement {
+fn row(
+    shown: &Shown,
+    view: &View,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let profile = &shown.profile;
     let id = |part: &str| SharedString::from(format!("{part}/{}/{}", shown.device, profile.name));
     let agent = profile.agent.as_ref();
-    let state: AnyElement = match (shown.busy, agent) {
-        (true, _) => ShimmerText::new("Working").into_any_element(),
-        (false, Some(agent)) => {
+    let text = match agent {
+        Some(agent) => {
             let version = agent
                 .version
                 .as_deref()
                 .map(agents::tag)
                 .unwrap_or_default();
-            let text = match &agent.update {
+            match &agent.update {
                 Some(update) => format!("{version} → {}", agents::tag(update)),
                 None => version,
-            };
-            div().child(SharedString::from(text)).into_any_element()
+            }
         }
-        (false, None) => div().child("Not installed").into_any_element(),
+        None => "Not installed".to_owned(),
     };
+    let state = motion::presence(id("state"), Some((shown.busy, text)), window, cx);
+    let state = motion::slot(state, |(busy, text)| {
+        if *busy {
+            ShimmerText::new("Working").into_any_element()
+        } else {
+            div()
+                .child(SharedString::from(text.clone()))
+                .into_any_element()
+        }
+    });
     let install = (!shown.busy && agent.is_none_or(|agent| agent.update.is_some())).then(|| {
         let tip = if agent.is_some() { "Update" } else { "Install" };
         let (view, device, name) = (view.clone(), shown.device, profile.name.clone());

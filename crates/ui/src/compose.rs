@@ -1,3 +1,5 @@
+mod mark;
+mod ssh;
 pub mod suggest;
 
 use std::collections::BTreeMap;
@@ -8,7 +10,7 @@ use agent_client_protocol::v1::schema::SessionConfigOption;
 use atrix_client::{Remote, SessionEntry};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -23,8 +25,10 @@ use crate::mention::{self, Target};
 use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::voice::mic::Mic;
-use crate::workspace::header;
+use crate::touch::Touch;
+use crate::voice::call;
+use crate::voice::mic::{Bar, Mic, MicEvent};
+use crate::workspace::{MOBILE, header};
 use crate::{agents, draft, menu, motion, options, spawn};
 
 const DRAFT: &str = "home";
@@ -35,6 +39,7 @@ const UNREACHABLE: &str = "Cannot reach this device. Make sure Atrix is running 
 
 pub enum ComposeEvent {
     Started(usize, Box<SessionEntry>, String, Vec<Target>),
+    Call,
     Back,
 }
 
@@ -55,17 +60,19 @@ pub struct Compose {
     harnesses: Harnesses,
     harness: Option<String>,
     folder: Option<String>,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     path: Entity<InputState>,
     mic: Entity<Mic>,
     typing_path: bool,
     chosen: BTreeMap<(String, String), String>,
     busy: bool,
+    calling: bool,
     note: Option<SharedString>,
     back: bool,
     kept: Task<()>,
     suggest: Suggest,
     mentions: Vec<Target>,
+    ssh: ssh::Ssh,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -79,7 +86,7 @@ impl Compose {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut input = menu::field("Ask anything...", window, cx);
+            let mut input = menu::prompt("Ask anything...", window, cx);
             if let Some(text) = draft::load::<String>(DRAFT, cx) {
                 input.set_value(text, window, cx);
             }
@@ -93,6 +100,7 @@ impl Compose {
                 let _ = compose.update(cx, |this, cx| this.intercept(event, window, cx));
             }),
             cx.observe(&mic, |_, _, cx| cx.notify()),
+            cx.subscribe(&mic, |this, _, _: &MicEvent, cx| this.start(cx)),
             cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.start(cx),
                 InputEvent::Change => {
@@ -113,6 +121,7 @@ impl Compose {
                 }
             }),
         ];
+        let ssh = ssh::Ssh::new(window, cx);
 
         let mut compose = Self {
             places,
@@ -126,14 +135,17 @@ impl Compose {
             typing_path: false,
             chosen: BTreeMap::new(),
             busy: false,
+            calling: false,
             note: None,
             back: false,
             kept: Task::ready(()),
             suggest: Suggest::default(),
             mentions: Vec::new(),
+            ssh,
             _subscriptions: subscriptions,
         };
         compose.pick_place(place, cx);
+        compose.load_workspaces(cx);
 
         compose
     }
@@ -194,11 +206,12 @@ impl Compose {
                 }
                 match listed {
                     Ok(harnesses) => {
+                        let allowed = this.allowed(&harnesses);
                         let keep = this
                             .harness
                             .clone()
-                            .filter(|harness| harnesses.contains(harness));
-                        let harness = keep.or_else(|| harnesses.first().cloned());
+                            .filter(|harness| allowed.contains(harness));
+                        let harness = keep.or_else(|| allowed.first().cloned());
                         this.harnesses = Harnesses::Ready(harnesses);
                         this.pick_harness(harness, cx);
                     }
@@ -286,14 +299,17 @@ impl Compose {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        let (Some(harness), Some(folder), Some(place)) = (
-            self.harness.clone(),
-            self.folder.clone(),
-            self.places.get(self.place),
-        ) else {
+        let workspace = self.ssh.current().cloned();
+        let folder = match &workspace {
+            Some(workspace) => Some(workspace.root.clone()),
+            None => self.folder.clone(),
+        };
+        let (Some(harness), Some(folder), Some(place)) =
+            (self.harness.clone(), folder, self.places.get(self.place))
+        else {
             return;
         };
-        if text.is_empty() || self.busy {
+        if (text.is_empty() && !self.calling) || self.busy || self.ssh.busy {
             return;
         }
 
@@ -305,8 +321,11 @@ impl Compose {
         self.note = None;
         cx.notify();
 
+        let ssh = workspace.as_ref().map(|workspace| workspace.id.clone());
         let created = spawn(cx, async move {
-            remote.create(&harness, &folder, &config, mcp).await
+            remote
+                .create(&harness, &folder, &config, mcp, ssh.as_deref())
+                .await
         });
         cx.spawn(async move |this, cx| {
             let Ok(created) = created.await else {
@@ -323,16 +342,32 @@ impl Compose {
                             text,
                             mentions,
                         ));
+                        if std::mem::take(&mut this.calling) {
+                            cx.emit(ComposeEvent::Call);
+                        }
                     }
                     Err(error) => {
+                        this.calling = false;
                         log::warn!("cannot start a session: {error:#}");
-                        this.note = Some(FAILED.into());
+                        this.note = Some(match &workspace {
+                            Some(_) => format!(
+                                "Cannot start the session: {error:#}. Connect again and retry."
+                            )
+                            .into(),
+                            None => FAILED.into(),
+                        });
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn call(&mut self, cx: &mut Context<Self>) {
+        self.calling = true;
+        self.start(cx);
+        self.calling &= self.busy;
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -398,7 +433,7 @@ impl Compose {
 
     fn agent_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = match &self.harnesses {
-            Harnesses::Ready(list) => list.clone(),
+            Harnesses::Ready(list) => self.allowed(list),
             _ => Vec::new(),
         };
         let label = match (&self.harnesses, &self.harness) {
@@ -455,20 +490,37 @@ impl Compose {
             .map(|place| place.remote.name.clone())
             .collect();
         let current = self.place;
+        let chosen = self.ssh.chosen.clone();
         let view = cx.entity().downgrade();
-        let label = motion::presence(
-            "place-label",
-            Some(names.get(current).cloned().unwrap_or_default()),
-            window,
-            cx,
-        );
+        let shown = match self.ssh.current() {
+            Some(workspace) => (IconName::Server, workspace.label()),
+            None => (
+                IconName::Monitor,
+                names.get(current).cloned().unwrap_or_default(),
+            ),
+        };
+        let label = motion::presence("place-label", Some(shown), window, cx);
+        let workspaces: Vec<(String, String)> = match self.local_host() {
+            Some(_) => self
+                .ssh
+                .list
+                .iter()
+                .map(|workspace| (workspace.id.clone(), workspace.name()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let ssh = self.local_host().is_some();
 
         Button::new("place")
             .ghost()
             .xsmall()
-            .icon(Icon::new(IconName::Monitor))
-            .child(motion::slot(label, |label| {
-                SharedString::from(label.clone()).into_any_element()
+            .child(motion::slot(label, |(icon, label)| {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Icon::new(*icon).size_3p5())
+                    .child(SharedString::from(label.clone()))
+                    .into_any_element()
             }))
             .cursor_pointer()
             .dropdown(Anchor::TopLeft, move |mut menu, _, _| {
@@ -477,13 +529,41 @@ impl Compose {
                     let view = view.clone();
                     menu = menu.item(
                         PopupMenuItem::new(name.clone())
-                            .checked(index == current)
+                            .icon(Icon::new(IconName::Monitor))
+                            .checked(chosen.is_none() && index == current)
                             .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |this, cx| this.pick_place(index, cx));
+                                let _ = view.update(cx, |this, cx| {
+                                    this.leave_workspace();
+                                    this.pick_place(index, cx);
+                                });
                             }),
                     );
                 }
-                menu
+                if !ssh {
+                    return menu;
+                }
+                menu = menu.separator();
+                for (id, name) in &workspaces {
+                    let view = view.clone();
+                    let picked = id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .icon(Icon::new(IconName::Server))
+                            .checked(chosen.as_ref() == Some(id))
+                            .on_click(move |_, _, cx| {
+                                let picked = picked.clone();
+                                let _ = view.update(cx, |this, cx| this.pick_workspace(picked, cx));
+                            }),
+                    );
+                }
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new("Add SSH workspace")
+                        .icon(Icon::new(IconName::ServerPlus))
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.open_form(window, cx));
+                        }),
+                )
             })
     }
 
@@ -629,14 +709,15 @@ fn short(path: &str) -> String {
         .to_owned()
 }
 
-impl Render for Compose {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Compose {
+    fn render_controls(
+        &self,
+        ready: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = Palette::of(cx);
-        let focused = self.input.focus_handle(cx).is_focused(window);
-        let typed = !self.input.read(cx).value().trim().is_empty();
-        let ready = typed && self.harness.is_some() && self.folder.is_some() && !self.busy;
         let pick = pick(cx.entity().downgrade(), Self::configure);
-
         let options = self.options(cx);
         let defaults = self
             .harness
@@ -667,6 +748,49 @@ impl Render for Compose {
             },
         );
 
+        h_flex()
+            .justify_between()
+            .items_center()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .child(self.agent_picker(window, cx))
+                    .child(motion::slot(choices, |(harness, options)| {
+                        options::render(
+                            format!("compose-option/{harness}"),
+                            options,
+                            &defaults,
+                            &pick,
+                            &palette,
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(self.mic.clone())
+                    .child(call::launcher("compose-call", window, cx, Self::call))
+                    .child(send),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Compose {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        let typed = !self.input.read(cx).value().trim().is_empty();
+        let placed = self.folder.is_some() || self.ssh.chosen.is_some();
+        let ready = typed && self.harness.is_some() && placed && !self.busy && !self.ssh.busy;
+        let dictating = self.mic.read(cx).active();
+        let controls = motion::presence("compose-controls", Some(dictating), window, cx);
+
         let hits = if focused {
             mention::hits(&self.suggest, &self.input.read(cx).value(), None, cx)
         } else {
@@ -678,50 +802,26 @@ impl Render for Compose {
                 div().children(self.render_mentions(window, cx)).child(
                     menu::editable(&self.input)
                         .min_h(rems(3.))
-                        .child(Input::new(&self.input).appearance(false).px_0()),
+                        .child(Textarea::new(&self.input).appearance(false).px_0()),
                 ),
             )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .min_w_0()
-                            .child(self.agent_picker(window, cx))
-                            .child(motion::slot(choices, |(harness, options)| {
-                                options::render(
-                                    format!("compose-option/{harness}"),
-                                    options,
-                                    &defaults,
-                                    &pick,
-                                    &palette,
-                                    window,
-                                    cx,
-                                )
-                                .into_any_element()
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(self.mic.clone())
-                            .child(send),
-                    ),
-            );
+            .child(motion::blend(controls, |dictating| {
+                if *dictating {
+                    Bar::new(&self.mic).into_any_element()
+                } else {
+                    self.render_controls(ready, window, cx)
+                }
+            }));
 
-        let typing = motion::presence("compose-folder", Some(self.typing_path), window, cx);
-        let folder = motion::slot(typing, |typing| {
-            if *typing {
-                div()
-                    .w(rems(18.))
-                    .child(menu::input(&self.path, window, cx, |input| input.xsmall()))
-                    .into_any_element()
-            } else {
-                self.folder_picker(window, cx).into_any_element()
-            }
+        let root = self.ssh.current().map(|workspace| workspace.root.clone());
+        let typing = motion::presence("compose-folder", Some((self.typing_path, root)), window, cx);
+        let folder = motion::slot(typing, |(typing, root)| match (typing, root) {
+            (_, Some(root)) => self.render_root(root, window, cx),
+            (true, None) => div()
+                .w(rems(18.))
+                .child(menu::input(&self.path, window, cx, |input| input.xsmall()))
+                .into_any_element(),
+            (false, None) => self.folder_picker(window, cx).into_any_element(),
         });
         let place = h_flex()
             .gap_0p5()
@@ -757,6 +857,23 @@ impl Render for Compose {
             },
         );
 
+        let body = v_flex()
+            .w_full()
+            .max_w(rems(40.))
+            .gap_2()
+            .child(motion::rise(
+                div().relative().w_full().children(picker).child(composer),
+                "compose",
+            ))
+            .child(h_flex().px_1().child(place))
+            .child(self.render_ssh(window, cx))
+            .child(notes);
+        let (center, bottom) = if MOBILE {
+            (None, Some(body))
+        } else {
+            (Some(body), None)
+        };
+
         v_flex()
             .size_full()
             .when(self.back, |page| {
@@ -767,6 +884,7 @@ impl Render for Compose {
                             Button::new("back")
                                 .ghost()
                                 .small()
+                                .touch()
                                 .icon(Icon::new(IconName::ArrowLeft))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposeEvent::Back))),
@@ -780,19 +898,11 @@ impl Render for Compose {
                     .min_h_0()
                     .items_center()
                     .justify_center()
+                    .gap_10()
                     .px_4()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(rems(40.))
-                            .gap_2()
-                            .child(motion::rise(
-                                div().relative().w_full().children(picker).child(composer),
-                                "compose",
-                            ))
-                            .child(h_flex().px_1().child(place))
-                            .child(notes),
-                    ),
+                    .child(mark::Wordmark::new(if MOBILE { 5. } else { 7. }))
+                    .children(center),
             )
+            .children(bottom.map(|body| div().w_full().px_3().pb_3().child(body)))
     }
 }

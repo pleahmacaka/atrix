@@ -4,7 +4,9 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Hsla, SharedString, Window, div};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, Entity, Hsla, SharedString, Window, div, rems,
+};
 
 use super::Workspace;
 use super::devices::{Listing, Manage};
@@ -201,12 +203,7 @@ fn device(
 ) -> AnyElement {
     let key = |part: &str| SharedString::from(format!("device-{part}/{}", row.id));
     let shield = motion::presence(key("shield"), Some(row.trusted), window, cx);
-    let name = motion::presence(
-        key("name"),
-        Some((row.name.clone(), row.renaming.clone())),
-        window,
-        cx,
-    );
+    let name = motion::presence(key("name"), Some(row.name.clone()), window, cx);
     let detail = motion::presence(key("detail"), Some(row.detail.clone()), window, cx);
     let build = motion::presence(key("build"), row.build.clone(), window, cx);
     let trust = motion::presence(key("trust"), row.trust.then_some(()), window, cx);
@@ -237,12 +234,23 @@ fn device(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(motion::band(name, |(name, renaming)| match renaming {
-                    Some(input) => rename(input, window, cx),
-                    None => div()
-                        .truncate()
-                        .child(SharedString::from(name.clone()))
-                        .into_any_element(),
+                .child(motion::band(name, |name| {
+                    let view = cx.entity().downgrade();
+                    let name = menu::inline_name(
+                        key("name-field"),
+                        SharedString::from(name.clone()),
+                        row.renaming.as_ref(),
+                        rems(0.875),
+                        move |_, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.renaming = None;
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    );
+
+                    h_flex().min_w_0().child(name).into_any_element()
                 }))
                 .child(motion::band(detail, |detail| {
                     div()
@@ -301,36 +309,6 @@ fn device(
                             .into_any_element()
                     }))
                 }),
-        )
-        .into_any_element()
-}
-
-fn rename(input: &Entity<InputState>, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
-    h_flex()
-        .gap_2()
-        .child(
-            menu::editable(input)
-                .flex_1()
-                .child(menu::input(input, window, cx, |input| input.small())),
-        )
-        .child(
-            Button::new("save")
-                .small()
-                .primary()
-                .label("Save")
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| this.finish_rename(window, cx))),
-        )
-        .child(
-            Button::new("cancel")
-                .small()
-                .ghost()
-                .label("Cancel")
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.renaming = None;
-                    cx.notify();
-                })),
         )
         .into_any_element()
 }

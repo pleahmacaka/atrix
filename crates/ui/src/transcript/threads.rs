@@ -136,6 +136,7 @@ impl Threads {
                         id: id.clone(),
                         title: call.title.clone(),
                         status: call.status,
+                        detail: Box::default(),
                     };
                     let thread = &mut self.list[at];
                     match thread.tool(&id) {

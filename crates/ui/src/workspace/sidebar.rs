@@ -12,6 +12,7 @@ use gpui_kit::{
 use super::{MOBILE, Page, Section, Workspace};
 use crate::motion;
 use crate::style::Palette;
+use crate::touch::Touch;
 
 const PEEK_GRACE: Duration = Duration::from_millis(300);
 
@@ -26,101 +27,7 @@ impl Workspace {
         let palette = Palette::of(cx);
 
         if full {
-            let pinned = self.render_pinned(surface, window, cx);
-            let list = self.render_list(true, surface, window, cx);
-            let knowledge = motion::presence(
-                "knowledge-open",
-                crate::Settings::get(cx).knowledge.then_some(()),
-                window,
-                cx,
-            );
-            let knowledge = motion::slot(knowledge, |_| {
-                Button::new("knowledge")
-                    .ghost()
-                    .icon(Icon::new(IconName::Library))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.open_knowledge(cx)))
-                    .into_any_element()
-            });
-
-            return v_flex()
-                .size_full()
-                .relative()
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .h_16()
-                        .pl_4()
-                        .pr_2()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xl().font_semibold().child("Sessions"))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .when(MOBILE, |row| {
-                                    row.child(self.render_inbox_button(window, cx))
-                                })
-                                .child(knowledge)
-                                .child(self.filter_menu("filter", false, cx))
-                                .child(
-                                    Button::new("refresh")
-                                        .ghost()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                                )
-                                .child(
-                                    Button::new("settings")
-                                        .ghost()
-                                        .icon(Icon::new(IconName::Settings))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.section_open = false;
-                                            this.show(Page::Settings(Section::General), cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .children(pinned.map(|pinned| pinned.pt_2()))
-                .child(
-                    h_flex()
-                        .id("search")
-                        .flex_none()
-                        .mx_4()
-                        .mb_2()
-                        .h_10()
-                        .px_3()
-                        .gap_2()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.raised)
-                        .text_color(palette.muted)
-                        .child(Icon::new(IconName::Search).size_4())
-                        .child("Search sessions")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
-                )
-                .child(list)
-                .child(
-                    div().absolute().bottom_4().right_4().child(
-                        Button::new("new")
-                            .primary()
-                            .large()
-                            .h_12()
-                            .px_5()
-                            .rounded_full()
-                            .shadow_lg()
-                            .icon(Icon::new(IconName::SquarePen))
-                            .label("New session")
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.new_session(window, cx)),
-                            ),
-                    ),
-                )
-                .into_any_element();
+            return self.render_home(surface, &palette, window, cx);
         }
 
         let shortcut = |keys: &'static str| {
@@ -249,6 +156,152 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_home(
+        &self,
+        surface: Hsla,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let switch = motion::presence(
+            "home-mode-switch",
+            self.chat_enabled(cx).then_some(()),
+            window,
+            cx,
+        );
+        let switch = motion::band(switch, |_| {
+            self.render_mode_switch(window, cx)
+                .mx_4()
+                .mb_2()
+                .into_any_element()
+        });
+        let modes = motion::presence("home-mode", Some(self.chatting(cx)), window, cx);
+        let body = motion::stage(modes, |chatting| {
+            if *chatting {
+                return self.render_channels(window, cx).px_2().into_any_element();
+            }
+            let pinned = self.render_pinned(surface, window, cx);
+
+            v_flex()
+                .size_full()
+                .relative()
+                .children(pinned.map(|pinned| pinned.pt_2()))
+                .child(self.render_home_search(palette, cx))
+                .child(self.render_list(true, surface, window, cx))
+                .child(self.render_home_new(cx))
+                .into_any_element()
+        });
+
+        v_flex()
+            .size_full()
+            .child(self.render_home_header(window, cx))
+            .child(switch)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    fn render_home_header(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let knowledge = motion::presence(
+            "knowledge-open",
+            crate::Settings::get(cx).knowledge.then_some(()),
+            window,
+            cx,
+        );
+        let knowledge = motion::slot(knowledge, |_| {
+            Button::new("knowledge")
+                .ghost()
+                .touch()
+                .icon(Icon::new(IconName::Library))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_knowledge(cx)))
+                .into_any_element()
+        });
+        let refresh = Button::new("refresh")
+            .ghost()
+            .touch()
+            .icon(Icon::new(IconName::RefreshCw))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+        let settings = Button::new("settings")
+            .ghost()
+            .touch()
+            .icon(Icon::new(IconName::Settings))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.section_open = false;
+                this.show(Page::Settings(Section::General), cx);
+            }));
+        let chatting = self.chatting(cx);
+        let filter = motion::presence("home-filter", (!chatting).then_some(()), window, cx);
+        let filter = motion::slot(filter, |_| {
+            self.filter_menu("filter", false, cx).into_any_element()
+        });
+        let actions = h_flex()
+            .gap_1()
+            .when(MOBILE, |row| {
+                row.child(self.render_inbox_button(window, cx))
+            })
+            .child(knowledge)
+            .child(filter)
+            .child(refresh)
+            .child(settings);
+        let title = if chatting { "Bot" } else { "Sessions" };
+        let titles = motion::presence("home-title", Some(title), window, cx);
+        let title = motion::slot(titles, |title| {
+            div()
+                .text_xl()
+                .font_semibold()
+                .child(*title)
+                .into_any_element()
+        });
+
+        h_flex()
+            .flex_none()
+            .h_16()
+            .pl_4()
+            .pr_2()
+            .items_center()
+            .justify_between()
+            .child(title)
+            .child(actions)
+    }
+
+    fn render_home_search(&self, palette: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        h_flex()
+            .id("search")
+            .flex_none()
+            .mx_4()
+            .mb_2()
+            .h_10()
+            .px_3()
+            .gap_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.raised)
+            .text_color(palette.muted)
+            .child(Icon::new(IconName::Search).size_4())
+            .child("Search sessions")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)))
+    }
+
+    fn render_home_new(&self, cx: &mut Context<Self>) -> Div {
+        div().absolute().bottom_4().right_4().child(
+            Button::new("new")
+                .primary()
+                .large()
+                .h_12()
+                .px_5()
+                .rounded_full()
+                .shadow_lg()
+                .icon(Icon::new(IconName::SquarePen))
+                .label("New session")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
+        )
+    }
+
     pub(super) fn nav(
         &self,
         icon: IconName,
@@ -367,7 +420,11 @@ impl Workspace {
             .first()
             .map(|device| device.remote.name.clone())
             .unwrap_or_default();
-        knowledge.update(cx, |knowledge, _| knowledge.set_device(device));
+        let remote = self.remote.clone();
+        knowledge.update(cx, |knowledge, _| {
+            knowledge.set_device(device);
+            knowledge.set_remote(remote);
+        });
         self.show(Page::Knowledge(knowledge), cx);
     }
 
@@ -412,6 +469,20 @@ pub(super) fn nav_item(
     cx: &mut App,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> SpringAnimationElement<Stateful<Div>> {
+    let label = div().flex_1().min_w_0().truncate().child(label.into());
+
+    nav_entry(key, icon, label, active, window, cx, click)
+}
+
+pub(super) fn nav_entry(
+    key: impl Into<SharedString>,
+    icon: impl IntoElement,
+    label: impl IntoElement,
+    active: bool,
+    window: &mut Window,
+    cx: &mut App,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> SpringAnimationElement<Stateful<Div>> {
     let palette = Palette::of(cx);
     let key = key.into();
     let row = h_flex()
@@ -422,10 +493,11 @@ pub(super) fn nav_item(
         .relative()
         .rounded_lg()
         .text_sm()
+        .when(MOBILE, |row| row.h_12().gap_3().text_base())
         .text_color(palette.text)
         .child(motion::highlight("selection", active, palette.selected))
         .child(icon)
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(label)
         .cursor_pointer()
         .on_click(click);
 

@@ -18,7 +18,7 @@ use super::sessions::key_text;
 use crate::chat::{Chat, ChatEvent, Place};
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::{ClosePane, Profile, Topmost, motion};
+use crate::{ClosePane, Parked, Profile, Topmost, motion};
 
 const SIZE: (f32, f32) = (420., 640.);
 
@@ -125,10 +125,12 @@ fn open(
         None => Bounds::centered(None, extent, cx),
     };
     let pinned = saved.is_some_and(|saved| saved.pinned);
+    let parked = cx.has_global::<Parked>();
     let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
-        focus,
+        focus: focus && !parked,
+        app_id: Some("atrix".into()),
         window_background: Settings::get(cx).background(),
         ..TitleBar::window_options()
     };
@@ -176,6 +178,10 @@ impl Pip {
                 ChatEvent::Failed | ChatEvent::Back | ChatEvent::PopOut => {}
             }),
             cx.observe_window_bounds(window, |this, window, _| this.bounds = window.bounds()),
+            cx.on_app_quit(|this, cx| {
+                this.remember(cx);
+                async {}
+            }),
         ];
         cx.on_release(|this, cx| this.forget(cx)).detach();
 

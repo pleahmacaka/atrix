@@ -1,22 +1,30 @@
-use std::cmp::Reverse;
-use std::collections::BTreeSet;
-
+use atrix_client::replica::top;
+use atrix_client::vaults::META;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px, rems};
 
-use super::store::Doc;
+use super::menus::{area_menu, folder_menu, vault_menu};
+use super::search::{Query, natural};
+use super::store::{Doc, Trashed};
+use super::tree::Target;
 use super::{Knowledge, View};
 use crate::style::Palette;
 use crate::workspace::MOBILE;
 use crate::{menu, motion, smooth};
 
-const RECENT: usize = 4;
-
 #[derive(Clone, PartialEq)]
 enum Row {
+    Vault {
+        name: String,
+        open: bool,
+        archived: bool,
+        remote: bool,
+    },
     Folder {
         path: String,
         depth: usize,
@@ -27,80 +35,83 @@ enum Row {
         title: String,
         depth: usize,
     },
+    Naming {
+        depth: usize,
+    },
 }
 
 impl Row {
     fn key(&self) -> String {
         match self {
+            Self::Vault { name, .. } => format!("vault/{name}"),
             Self::Folder { path, .. } => format!("folder/{path}"),
             Self::Doc { key, .. } => format!("doc/{key}"),
+            Self::Naming { .. } => "naming".to_owned(),
         }
     }
 }
 
 #[derive(Clone, PartialEq)]
 enum Item {
-    Group(&'static str),
-    Recent(Row),
-    Tags(Vec<String>),
+    Failure(SharedString),
     Tree(Row),
+    TrashHead(bool, usize),
+    Trashed(Trashed),
+}
+
+struct Look {
+    depth: usize,
+    active: bool,
+    dim: bool,
+    leading: AnyElement,
+    label: String,
 }
 
 impl Knowledge {
+    pub(super) fn archived(&self, key: &str) -> bool {
+        let name = top(key);
+        (self.vault.vaults.iter()).any(|vault| vault.name == name && vault.archived)
+    }
+
+    pub(super) fn writable(&self) -> String {
+        (self.vault.vaults.iter())
+            .find(|vault| vault.name != META && !vault.archived)
+            .map_or_else(
+                || atrix_client::vaults::FIRST.to_owned(),
+                |vault| vault.name.clone(),
+            )
+    }
+
     pub fn render_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
         let search = self.search_field(window, cx);
-        let query = search.read(cx).value().trim().to_lowercase();
-        let filtering = !query.is_empty() || self.tag.is_some();
-
-        let mut items: Vec<(String, Item)> = Vec::new();
-        let recent = self.recent();
-        if !filtering && !recent.is_empty() {
-            items.push(("group/recent".into(), Item::Group("Recent")));
-            items.extend(
-                recent
-                    .into_iter()
-                    .map(|row| (format!("recent/{}", row.key()), Item::Recent(row))),
-            );
+        if std::mem::take(&mut self.cleared) {
+            search.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let tags = self.tags();
-        let grouped = !items.is_empty() || !tags.is_empty();
-        if !tags.is_empty() {
-            items.push(("group/tags".into(), Item::Group("Tags")));
-            items.push(("tags".into(), Item::Tags(tags)));
-        }
-        if grouped {
-            items.push(("group/notes".into(), Item::Group("Notes")));
-        }
-        let mut rows = Vec::new();
-        let shown: Vec<&Doc> = (self.vault.docs.iter())
-            .filter(|doc| self.matches(doc, &query))
-            .collect();
-        self.branch("", 0, &shown, filtering, &mut rows);
-        items.extend(
-            rows.into_iter()
-                .map(|row| (format!("tree/{}", row.key()), Item::Tree(row))),
-        );
+        let query = Query::parse(&search.read(cx).value());
+        let items = self.items(&query);
 
         let phases = motion::presence_list("kg-nav", items, window, cx);
         let list = v_flex()
             .id("kg-nav-list")
             .size_full()
+            .pt_1()
             .pb_3()
             .overflow_y_scroll()
             .children(phases.iter().map(|phase| {
                 let item = match &phase.value {
-                    Item::Group(title) => div()
+                    Item::Failure(failure) => div()
                         .px_2()
-                        .pt_3()
-                        .pb_1()
+                        .pt_2()
                         .text_xs()
-                        .text_color(palette.muted)
-                        .child(*title)
+                        .text_color(palette.danger)
+                        .child(failure.clone())
                         .into_any_element(),
-                    Item::Recent(row) => self.render_row(row, "recent", &palette, window, cx),
-                    Item::Tags(tags) => self.render_tags(tags, &palette, window, cx),
-                    Item::Tree(row) => self.render_row(row, "tree", &palette, window, cx),
+                    Item::Tree(row) => self.render_row(row, &palette, window, cx),
+                    Item::TrashHead(open, count) => {
+                        self.render_trash_head(*open, *count, &palette, window, cx)
+                    }
+                    Item::Trashed(item) => self.render_trashed(item, &palette, window, cx),
                 };
                 motion::row(phase, item)
             }));
@@ -115,18 +126,61 @@ impl Knowledge {
                 )
                 .cleanable(true)
         }));
+        let field = self.render_search(&search, field, &palette, window, cx);
+        let view = cx.entity().downgrade();
 
         v_flex()
             .size_full()
             .px_2()
             .child(div().flex_none().pt_3().pb_1().child(field))
-            .child(div().flex_1().min_h_0().child(smooth::region(
-                "kg-nav-scroll",
-                list,
-                window,
-                cx,
-            )))
+            .child(
+                div()
+                    .id("kg-nav-area")
+                    .flex_1()
+                    .min_h_0()
+                    .child(smooth::region("kg-nav-scroll", list, window, cx))
+                    .context_menu(move |popup, _, _| area_menu(popup, &view)),
+            )
             .into_any_element()
+    }
+
+    fn items(&self, query: &Query) -> Vec<(String, Item)> {
+        let filtering = !query.is_empty();
+        let mut items: Vec<(String, Item)> = Vec::new();
+        if let Some(failure) = self.failure.clone() {
+            items.push(("failure".into(), Item::Failure(failure)));
+        }
+        for (name, holder) in &self.holders {
+            if holder.is_none() {
+                let text = super::borrow::offline(name);
+                items.push((format!("offline/{name}"), Item::Failure(text.into())));
+            }
+        }
+        let shown: Vec<&Doc> = (self.vault.docs.iter())
+            .filter(|doc| query.matches(doc))
+            .collect();
+        let mut rows = Vec::new();
+        self.vaults(&shown, filtering, &mut rows);
+        items.extend(
+            rows.into_iter()
+                .map(|row| (format!("tree/{}", row.key()), Item::Tree(row))),
+        );
+        if !filtering && !self.trash.is_empty() {
+            items.push((
+                "trash".into(),
+                Item::TrashHead(self.trash_open, self.trash.len()),
+            ));
+            if self.trash_open {
+                items.extend((self.trash.iter()).map(|item| {
+                    (
+                        format!("trashed/{}", item.slot),
+                        Item::Trashed(item.clone()),
+                    )
+                }));
+            }
+        }
+
+        items
     }
 
     fn search_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -135,8 +189,9 @@ impl Knowledge {
         }
         let search = cx.new(|cx| menu::field("Search", window, cx));
         self._subscriptions
-            .push(cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            .push(cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
+                    this.hint = 0;
                     cx.notify();
                 }
             }));
@@ -145,38 +200,43 @@ impl Knowledge {
         search
     }
 
-    fn matches(&self, doc: &Doc, query: &str) -> bool {
-        let tagged = self.tag.as_ref().is_none_or(|tag| doc.tags.contains(tag));
-        let found = query.is_empty()
-            || doc.title.to_lowercase().contains(query)
-            || doc.body.to_lowercase().contains(query);
-
-        tagged && found
-    }
-
-    fn recent(&self) -> Vec<Row> {
-        let mut docs: Vec<&Doc> = self.vault.docs.iter().collect();
-        docs.sort_by_cached_key(|doc| Reverse(doc.updated.parse::<jiff::Timestamp>().ok()));
-
-        docs.into_iter()
-            .take(RECENT)
-            .map(|doc| Row::Doc {
-                key: doc.key.clone(),
-                title: doc.title.clone(),
-                depth: 0,
-            })
-            .collect()
-    }
-
-    fn tags(&self) -> Vec<String> {
-        let tags: BTreeSet<&String> = self
-            .vault
-            .docs
-            .iter()
-            .flat_map(|doc| doc.tags.iter())
+    fn vaults(&self, shown: &[&Doc], filtering: bool, rows: &mut Vec<Row>) {
+        if !filtering
+            && self
+                .naming
+                .as_ref()
+                .is_some_and(|naming| naming.target == Target::Vault)
+        {
+            rows.push(Row::Naming { depth: 0 });
+        }
+        let mut names: Vec<(String, bool)> = (self.vault.vaults.iter())
+            .map(|vault| (vault.name.clone(), vault.archived))
             .collect();
+        names.retain(|(name, _)| name != META);
+        names.insert(0, (META.to_owned(), false));
+        for folder in self.vault.folders.iter().filter(|path| !path.contains('/')) {
+            let holds = shown.iter().any(|doc| top(&doc.key) == folder);
+            if holds && !names.iter().any(|(name, _)| name == folder) {
+                names.push((folder.clone(), false));
+            }
+        }
 
-        tags.into_iter().cloned().collect()
+        for (name, archived) in names {
+            let holds = shown.iter().any(|doc| top(&doc.key) == name);
+            if filtering && !holds {
+                continue;
+            }
+            let open = filtering || !self.collapsed.contains(&name);
+            rows.push(Row::Vault {
+                remote: self.vault.remote.contains(&name),
+                name: name.clone(),
+                open,
+                archived,
+            });
+            if open {
+                self.branch(&name, 1, shown, filtering, rows);
+            }
+        }
     }
 
     fn branch(
@@ -187,20 +247,32 @@ impl Knowledge {
         filtering: bool,
         rows: &mut Vec<Row>,
     ) {
-        let inside = |path: &str| match path.rsplit_once('/') {
-            Some((parent, _)) => parent == folder,
-            None => folder.is_empty(),
+        let inside = |path: &str| {
+            path.rsplit_once('/')
+                .is_some_and(|(parent, _)| parent == folder)
         };
         let holds = |path: &str| {
             let nested = format!("{path}/");
             (shown.iter()).any(|doc| doc.folder() == path || doc.folder().starts_with(&nested))
         };
+        let adding = (self.naming.as_ref())
+            .is_some_and(|naming| naming.target == Target::Folder(folder.to_owned()));
+        if adding && !filtering {
+            rows.push(Row::Naming { depth });
+        }
 
-        for path in self.vault.folders.iter().filter(|path| inside(path)) {
+        let mut folders: Vec<&String> = self
+            .vault
+            .folders
+            .iter()
+            .filter(|path| inside(path))
+            .collect();
+        folders.sort_by(|a, b| natural(a, b));
+        for path in folders {
             if filtering && !holds(path) {
                 continue;
             }
-            let open = !self.collapsed.contains(path);
+            let open = filtering || !self.collapsed.contains(path);
             rows.push(Row::Folder {
                 path: path.clone(),
                 depth,
@@ -211,7 +283,9 @@ impl Knowledge {
             }
         }
 
-        for doc in shown.iter().filter(|doc| doc.folder() == folder) {
+        let mut docs: Vec<&&Doc> = shown.iter().filter(|doc| doc.folder() == folder).collect();
+        docs.sort_by(|a, b| natural(&a.title, &b.title));
+        for doc in docs {
             rows.push(Row::Doc {
                 key: doc.key.clone(),
                 title: doc.title.clone(),
@@ -220,69 +294,53 @@ impl Knowledge {
         }
     }
 
-    fn render_tags(
-        &self,
-        tags: &[String],
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let chips = tags.iter().map(|tag| {
-            let active = self.tag.as_ref() == Some(tag);
-            let picked = tag.clone();
-            let hover = palette.hover;
-            let chip = h_flex()
-                .id(SharedString::from(format!("kg-tag/{tag}")))
-                .map(|chip| if MOBILE { chip.h_8() } else { chip.h_6() })
-                .px_2()
-                .relative()
-                .rounded_lg()
-                .text_xs()
-                .text_color(if active { palette.text } else { palette.muted })
-                .child(motion::highlight(
-                    SharedString::from(format!("kg-tag-on/{tag}")),
-                    active,
-                    palette.selected,
-                ))
-                .child(div().relative().child(format!("#{tag}")))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let same = this.tag.as_ref() == Some(&picked);
-                    this.tag = (!same).then(|| picked.clone());
-                    cx.notify();
-                }));
+    fn renaming(&self, row: &Row) -> bool {
+        let Some(naming) = self.naming.as_ref() else {
+            return false;
+        };
 
-            motion::hovered(
-                SharedString::from(format!("kg-tag-hover/{tag}")),
-                chip,
-                window,
-                cx,
-                move |chip, t| chip.bg(hover.opacity(t)),
-            )
-        });
-
-        h_flex()
-            .flex_wrap()
-            .gap_1()
-            .px_1()
-            .children(chips.collect::<Vec<_>>())
-            .into_any_element()
+        match row {
+            Row::Vault { name, .. } => naming.target == Target::RenameVault(name.clone()),
+            Row::Folder { path, .. } => naming.target == Target::RenameFolder(path.clone()),
+            Row::Doc { key, .. } => naming.target == Target::RenameDoc(key.clone()),
+            Row::Naming { .. } => true,
+        }
     }
 
-    fn render_row(
-        &self,
-        row: &Row,
-        scope: &'static str,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let key = format!("{scope}/{}", row.key());
-        let (depth, active, leading, label): (usize, bool, AnyElement, String) = match row {
-            Row::Folder { path, depth, open } => (
-                *depth,
-                false,
-                div()
+    fn look(&self, row: &Row, palette: &Palette) -> Look {
+        let icon = |name: IconName| {
+            Icon::new(name)
+                .size_3p5()
+                .text_color(palette.muted)
+                .into_any_element()
+        };
+
+        match row {
+            Row::Vault {
+                name,
+                archived,
+                remote,
+                ..
+            } => Look {
+                depth: 0,
+                active: false,
+                dim: *archived,
+                leading: icon(match (name == META, *archived, *remote) {
+                    (true, _, _) => IconName::BookMarked,
+                    (_, true, _) => IconName::Archive,
+                    (_, _, true) if self.holders.get(name).is_some_and(Option::is_none) => {
+                        IconName::CloudOff
+                    }
+                    (_, _, true) => IconName::Cloud,
+                    _ => IconName::Vault,
+                }),
+                label: name.clone(),
+            },
+            Row::Folder { path, depth, open } => Look {
+                depth: *depth,
+                active: false,
+                dim: self.archived(&format!("{path}/")),
+                leading: div()
                     .flex()
                     .text_color(palette.muted)
                     .child(motion::chevron(
@@ -290,58 +348,196 @@ impl Knowledge {
                         *open,
                     ))
                     .into_any_element(),
-                path.rsplit('/').next().unwrap_or(path).to_owned(),
-            ),
-            Row::Doc {
-                key: doc,
-                title,
-                depth,
-            } => (
-                *depth,
-                scope == "tree" && self.open.as_deref() == Some(doc) && self.view == View::Doc,
-                Icon::new(IconName::FileText)
-                    .size_3p5()
-                    .text_color(palette.muted)
-                    .into_any_element(),
-                title.clone(),
-            ),
+                label: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            },
+            Row::Doc { key, title, depth } => Look {
+                depth: *depth,
+                active: self.open.as_deref() == Some(key) && self.view == View::Doc,
+                dim: self.archived(key),
+                leading: icon(IconName::FileText),
+                label: title.clone(),
+            },
+            Row::Naming { depth } => Look {
+                depth: *depth,
+                active: false,
+                dim: false,
+                leading: icon(if *depth == 0 {
+                    IconName::Vault
+                } else {
+                    IconName::Folder
+                }),
+                label: String::new(),
+            },
+        }
+    }
+
+    fn render_label(
+        &self,
+        row: &Row,
+        key: &str,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> (bool, AnyElement) {
+        let naming = self
+            .renaming(row)
+            .then(|| self.naming.as_ref().map(|naming| naming.input.clone()))
+            .flatten();
+        let editing = naming.is_some();
+        let view = cx.entity().downgrade();
+        let text = menu::inline_name(
+            SharedString::from(format!("kg-label/{key}")),
+            SharedString::from(label),
+            naming.as_ref(),
+            rems(0.875),
+            move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.cancel_naming(cx));
+            },
+            cx,
+        );
+
+        (editing, text.into_any_element())
+    }
+
+    fn render_confirm(
+        &self,
+        row: &Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Row::Vault { name, .. } = row else {
+            return None;
         };
+        let armed = self.armed.as_ref().map(|(key, _)| key.as_str());
+        let storage = format!("storage/{name}");
+        let pending = if armed == Some(format!("vault/{name}").as_str()) {
+            Some(false)
+        } else if armed == Some(storage.as_str()) {
+            Some(true)
+        } else {
+            None
+        };
+        let shown = motion::presence(
+            SharedString::from(format!("kg-vault-confirm/{name}")),
+            pending,
+            window,
+            cx,
+        );
+        let name = name.clone();
+
+        Some(
+            motion::slot(shown, |storage| {
+                let name = name.clone();
+                let storage = *storage;
+                Button::new(SharedString::from(format!(
+                    "kg-vault-confirm-button/{name}"
+                )))
+                .danger()
+                .xsmall()
+                .label(if storage {
+                    "Remove local copy"
+                } else {
+                    "Delete"
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if storage {
+                        this.set_storage(&name, true, cx);
+                    } else {
+                        this.delete_vault(&name, cx);
+                    }
+                }))
+                .into_any_element()
+            })
+            .into_any_element(),
+        )
+    }
+
+    fn render_row(
+        &self,
+        row: &Row,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = row.key();
+        let look = self.look(row, palette);
+        let (editing, text) = self.render_label(row, &key, look.label, cx);
+        let confirm = self.render_confirm(row, window, cx);
         let clicked = row.clone();
         let hover = palette.hover;
         let item = h_flex()
             .id(SharedString::from(format!("kg-row/{key}")))
             .map(|item| if MOBILE { item.h_10() } else { item.h_7() })
-            .pl(px(8. + depth as f32 * 14.))
+            .pl(px(8. + look.depth as f32 * 14.))
             .pr_2()
             .gap_2()
             .relative()
             .rounded_lg()
             .text_sm()
+            .when(look.dim, |item| item.opacity(0.6))
+            .when(matches!(row, Row::Vault { .. }), |item| {
+                item.font_weight(gpui_kit::FontWeight::MEDIUM)
+            })
             .child(motion::highlight(
                 SharedString::from(format!("kg-selected/{key}")),
-                active,
+                look.active,
                 palette.selected,
             ))
-            .child(div().relative().flex().child(leading))
-            .child(div().relative().flex_1().min_w_0().truncate().child(label))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| match &clicked {
-                Row::Folder { path, .. } => {
-                    if !this.collapsed.remove(path) {
-                        this.collapsed.insert(path.clone());
-                    }
-                    cx.notify();
-                }
-                Row::Doc { key, .. } => this.select(key.clone(), cx),
-            }));
-
-        motion::hovered(
+            .child(div().relative().flex().child(look.leading))
+            .child(div().relative().flex_1().min_w_0().child(text))
+            .children(confirm.map(|confirm| div().relative().child(confirm)))
+            .when(!editing, |item| {
+                item.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| match &clicked {
+                        Row::Vault { name: path, .. } | Row::Folder { path, .. } => {
+                            if !this.collapsed.remove(path) {
+                                this.collapsed.insert(path.clone());
+                            }
+                            cx.notify();
+                        }
+                        Row::Doc { key, .. } => this.select(key.clone(), cx),
+                        Row::Naming { .. } => {}
+                    }))
+            });
+        let item = motion::hovered(
             SharedString::from(format!("kg-hover/{key}")),
             item,
             window,
             cx,
             move |item, t| item.bg(hover.opacity(t)),
-        )
-        .into_any_element()
+        );
+        let view = cx.entity().downgrade();
+        let shelf = div()
+            .id(SharedString::from(format!("kg-menu/{key}")))
+            .child(item);
+
+        match row {
+            Row::Vault {
+                name,
+                archived,
+                remote,
+                ..
+            } => {
+                let (name, archived, remote) = (name.clone(), *archived, *remote);
+                shelf
+                    .context_menu(move |popup, _, _| {
+                        vault_menu(popup, &view, &name, archived, remote)
+                    })
+                    .into_any_element()
+            }
+            Row::Folder { path, .. } => {
+                let path = path.clone();
+                let locked = self.archived(&format!("{path}/"));
+                shelf
+                    .context_menu(move |popup, _, _| folder_menu(popup, &view, &path, locked))
+                    .into_any_element()
+            }
+            Row::Doc { key, .. } => {
+                let menu = self.doc_menu(key.clone(), cx);
+                shelf.context_menu(menu).into_any_element()
+            }
+            Row::Naming { .. } => shelf.into_any_element(),
+        }
     }
 }

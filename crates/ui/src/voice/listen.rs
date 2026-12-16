@@ -81,11 +81,19 @@ pub struct Dictation {
 
 impl Dictation {
     pub fn start(resolve: Resolve, input: Option<String>) -> Self {
+        Self::spawn(move |shared| run(resolve, input.as_deref(), shared))
+    }
+
+    pub fn meter(input: Option<String>) -> Self {
+        Self::spawn(move |shared| meter(input.as_deref(), shared))
+    }
+
+    fn spawn(job: impl FnOnce(&Arc<Shared>) -> Result<(), Failure> + Send + 'static) -> Self {
         let shared = Arc::new(Shared::default());
         let worker = shared.clone();
 
         std::thread::spawn(move || {
-            if let Err(failure) = run(resolve, input.as_deref(), &worker)
+            if let Err(failure) = job(&worker)
                 && let Ok(mut failed) = worker.failed.lock()
             {
                 *failed = Some(failure);
@@ -137,6 +145,16 @@ fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Result<()
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn run(_: Resolve, _: Option<&str>, _: &Arc<Shared>) -> Result<(), Failure> {
+    Err(Failure::Microphone)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn meter(input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
+    super::engine::meter(input, shared)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn meter(_: Option<&str>, _: &Arc<Shared>) -> Result<(), Failure> {
     Err(Failure::Microphone)
 }
 

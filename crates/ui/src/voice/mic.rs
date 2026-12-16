@@ -1,16 +1,19 @@
+mod bar;
+
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, SharedString,
-    Subscription, Task, Window, anchored, canvas, deferred, div, px, rems,
+    Anchor, AnyElement, Bounds, Context, Entity, EventEmitter, MouseDownEvent, Pixels, Point,
+    SharedString, Subscription, Task, Window, anchored, canvas, deferred, div, px, rems,
 };
 
 use super::listen::{Dictation, Failure, has_input, inputs};
@@ -20,9 +23,17 @@ use crate::motion;
 use crate::settings::Settings;
 use crate::workspace::MOBILE;
 
+pub use self::bar::Bar;
+
 const POLL: Duration = Duration::from_millis(50);
 
 const LOUD: f32 = 0.12;
+
+const HISTORY: usize = 96;
+
+pub enum MicEvent {
+    Send,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -32,21 +43,25 @@ enum State {
 }
 
 pub struct Mic {
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     dictation: Option<Dictation>,
     anchor: usize,
     written: usize,
     lead: bool,
     seen: u64,
     level: f32,
+    history: VecDeque<f32>,
+    send: bool,
     failed: Option<Failure>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     poll: Task<()>,
     _intercept: Subscription,
 }
 
+impl EventEmitter<MicEvent> for Mic {}
+
 impl Mic {
-    pub fn new(input: Entity<InputState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(input: Entity<TextareaState>, cx: &mut Context<Self>) -> Self {
         let mic = cx.entity().downgrade();
         let intercept = cx.intercept_keystrokes(move |event, _, cx| {
             if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
@@ -66,6 +81,8 @@ impl Mic {
             lead: false,
             seen: 0,
             level: 0.,
+            history: VecDeque::new(),
+            send: false,
             failed: None,
             bounds: Rc::default(),
             poll: Task::ready(()),
@@ -180,6 +197,11 @@ impl Mic {
             self.seen = seen;
             self.write(&text, window, cx);
         }
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(self.level);
+
         if done {
             let end = self.anchor + self.written;
             self.input.update(cx, |input, cx| {
@@ -189,10 +211,39 @@ impl Mic {
             self.failed = failed;
             self.dictation = None;
             self.level = 0.;
+            self.history.clear();
+            if std::mem::take(&mut self.send) && failed.is_none() {
+                cx.emit(MicEvent::Send);
+            }
         }
         cx.notify();
 
         !done
+    }
+
+    pub fn active(&self) -> bool {
+        self.state() != State::Idle
+    }
+
+    fn finish(&mut self, send: bool, cx: &mut Context<Self>) {
+        if self.dictation.is_some() {
+            self.send |= send;
+            self.stop(cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.take().is_none() {
+            return;
+        }
+
+        self.write("", window, cx);
+        self.poll = Task::ready(());
+        self.send = false;
+        self.level = 0.;
+        self.history.clear();
+        cx.notify();
     }
 
     fn write(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

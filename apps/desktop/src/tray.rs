@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_QUIT,
 };
@@ -23,14 +25,23 @@ const DEBOUNCE: Duration = Duration::from_millis(800);
 
 pub struct Tray {
     thread: JoinHandle<()>,
-    id: Option<u32>,
+    stop: Stop,
 }
+
+#[cfg(windows)]
+type Stop = Option<u32>;
+
+#[cfg(not(windows))]
+type Stop = Option<Sender<()>>;
 
 impl Tray {
     pub fn close(self) {
-        if let Some(id) = self.id {
+        #[cfg(windows)]
+        if let Some(id) = self.stop {
             unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
         }
+        #[cfg(not(windows))]
+        drop(self.stop);
         if self.thread.join().is_err() {
             log::warn!("the tray thread panicked");
         }
@@ -47,11 +58,11 @@ pub fn spawn(runtime: Handle, token: String, dir: PathBuf) -> Tray {
 
     Tray {
         thread,
-        id: started.recv().ok(),
+        stop: started.recv().ok().flatten(),
     }
 }
 
-fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<u32>) -> anyhow::Result<()> {
+fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<Stop>) -> anyhow::Result<()> {
     let open = MenuItem::new("Open Atrix", true, None);
     let quit = MenuItem::new("Quit Atrix", true, None);
     let menu = Menu::with_items(&[&open, &quit])?;
@@ -61,7 +72,12 @@ fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<u32>) -> anyh
         .with_tooltip("Atrix")
         .with_icon(Icon::from_rgba(glyph(), SIZE, SIZE)?)
         .build()?;
-    let _ = ready.send(unsafe { GetCurrentThreadId() });
+    #[cfg(windows)]
+    let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
+    #[cfg(not(windows))]
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    #[cfg(not(windows))]
+    let _ = ready.send(Some(stop));
 
     let (opening, quitting) = (open.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -92,13 +108,18 @@ fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<u32>) -> anyh
         }
     }));
 
-    let mut message: MSG = unsafe { std::mem::zeroed() };
-    while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
-        unsafe {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+    #[cfg(windows)]
+    {
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
+    #[cfg(not(windows))]
+    while stopped.recv().is_ok() {}
 
     Ok(())
 }

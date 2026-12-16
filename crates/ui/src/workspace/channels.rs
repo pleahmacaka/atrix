@@ -1,33 +1,28 @@
+mod actions;
+mod sync;
+
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 
 use atrix_client::SessionEntry;
+use atrix_client::bot::{self, Change, Channel, EVERYTHING};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Entity, SharedString, Subscription, Window, div};
-use serde::{Deserialize, Serialize};
+use gpui_kit::{
+    AnyElement, App, Context, Div, Entity, SharedString, Subscription, Window, div, rems,
+};
 
-use super::sidebar::nav_item;
+use self::actions::ChannelMenu;
+use super::sidebar::nav_entry;
 use super::{MOBILE, Page, Workspace};
-use crate::chat::{Chat, ChatEvent};
+use crate::chat::Chat;
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::{Profile, menu, motion, spawn};
-
-const EVERYTHING: &str = "everything";
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Channel {
-    id: String,
-    name: String,
-    harness: String,
-    #[serde(default)]
-    session: Option<String>,
-}
+use crate::touch::Touch;
+use crate::{Profile, menu, motion};
 
 struct Naming {
     channel: Option<String>,
@@ -35,54 +30,60 @@ struct Naming {
     _subscription: Subscription,
 }
 
+struct Attached {
+    chat: Entity<Chat>,
+    owner: String,
+    harness: String,
+    session: String,
+    _subscription: Subscription,
+}
+
+impl Attached {
+    fn serves(&self, channel: &Channel) -> bool {
+        self.owner == channel.owner
+            && self.harness == channel.harness
+            && channel
+                .session
+                .as_ref()
+                .is_none_or(|session| *session == self.session)
+    }
+}
+
 pub(super) struct Channels {
     list: Vec<Channel>,
     current: String,
-    chats: HashMap<String, (Entity<Chat>, Subscription)>,
+    chats: HashMap<String, Attached>,
     starting: HashSet<String>,
     fresh: HashSet<String>,
     failed: HashMap<String, SharedString>,
+    offline: HashSet<String>,
     naming: Option<Naming>,
+    watching: bool,
+    pinging: bool,
 }
 
 impl Channels {
-    pub(super) fn load(cx: &App) -> Self {
-        let mut list: Vec<Channel> = data_dir(cx)
-            .and_then(|dir| std::fs::read_to_string(dir.join("channels.json")).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        if !list.iter().any(|channel| channel.id == EVERYTHING) {
-            list.insert(
-                0,
-                Channel {
-                    id: EVERYTHING.to_owned(),
-                    name: "Everything".to_owned(),
-                    harness: Settings::get(cx).bot_harness.clone(),
-                    session: None,
-                },
-            );
-        }
+    pub(super) fn load(_: &App) -> Self {
+        let everything = Channel {
+            id: EVERYTHING.to_owned(),
+            name: "Everything".to_owned(),
+            harness: String::new(),
+            owner: String::new(),
+            session: None,
+            updated: 0,
+        };
 
         Self {
-            list,
+            list: vec![everything],
             current: EVERYTHING.to_owned(),
             chats: HashMap::new(),
             starting: HashSet::new(),
             fresh: HashSet::new(),
             failed: HashMap::new(),
+            offline: HashSet::new(),
             naming: None,
-        }
-    }
-
-    fn save(&self, cx: &App) {
-        let Some(dir) = data_dir(cx) else {
-            return;
-        };
-        let written = serde_json::to_string_pretty(&self.list)
-            .map_err(std::io::Error::other)
-            .and_then(|text| std::fs::write(dir.join("channels.json"), text));
-        if let Err(error) = written {
-            log::warn!("cannot save channels: {error}");
+            watching: false,
+            pinging: false,
         }
     }
 
@@ -95,7 +96,7 @@ impl Channels {
     }
 
     pub(super) fn chat(&self, id: &str) -> Option<Entity<Chat>> {
-        self.chats.get(id).map(|(chat, _)| chat.clone())
+        self.chats.get(id).map(|attached| attached.chat.clone())
     }
 
     pub(super) fn note(&self, id: &str) -> Option<SharedString> {
@@ -104,20 +105,18 @@ impl Channels {
 }
 
 pub(super) fn is_channel(entry: &SessionEntry, cx: &App) -> bool {
-    data_dir(cx).is_some_and(|dir| entry.cwd.starts_with(dir.join("chat")))
-}
+    let local = cx
+        .global::<Profile>()
+        .data_dir
+        .as_ref()
+        .is_some_and(|dir| bot::channel_of(dir, &entry.cwd).is_some());
 
-fn data_dir(cx: &App) -> Option<PathBuf> {
-    cx.global::<Profile>().data_dir.clone()
-}
-
-fn folder(dir: &Path, id: &str) -> PathBuf {
-    dir.join("chat").join(id)
+    local || sync::known(entry, cx)
 }
 
 impl Workspace {
     pub(super) fn chat_enabled(&self, cx: &App) -> bool {
-        !MOBILE && Settings::get(cx).bot
+        Settings::get(cx).bot
     }
 
     pub(super) fn chatting(&self, cx: &App) -> bool {
@@ -130,7 +129,15 @@ impl Workspace {
         }
         self.chatting = chat;
 
+        if MOBILE {
+            if chat {
+                self.watch_channels(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if chat {
+            self.watch_channels(window, cx);
             let id = self.channels.current.clone();
             self.open_channel(id, window, cx);
             return;
@@ -148,143 +155,6 @@ impl Workspace {
         self.show(Page::Channel(id), cx);
     }
 
-    fn ensure_channel(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.channels.chats.contains_key(id) || self.channels.starting.contains(id) {
-            return;
-        }
-        let Some(channel) = self.channels.find(id).cloned() else {
-            return;
-        };
-
-        match channel.session.clone() {
-            Some(session) => self.attach_channel(&channel, session, window, cx),
-            None => self.start_channel(channel, window, cx),
-        }
-    }
-
-    fn start_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
-        let id = channel.id.clone();
-        let (Some(remote), Some(dir)) = (self.remote.clone(), data_dir(cx)) else {
-            self.channels.failed.insert(
-                id,
-                "Cannot reach the local host. Restart Atrix and try again.".into(),
-            );
-            return;
-        };
-        self.channels.failed.remove(&id);
-        self.channels.starting.insert(id.clone());
-
-        let cwd = folder(&dir, &id);
-        let harness = channel.harness;
-        let host = remote.clone();
-        let created = spawn(cx, async move {
-            std::fs::create_dir_all(&cwd)?;
-            remote
-                .create(&harness, &cwd.to_string_lossy(), &[], true)
-                .await
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let created = created
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("channel start was dropped")));
-            let orphan = this.update_in(cx, |this, window, cx| {
-                this.channels.starting.remove(&id);
-                if this.channels.find(&id).is_none() {
-                    return created
-                        .ok()
-                        .map(|entry| spawn(cx, async move { host.close(&entry).await }));
-                }
-                match created {
-                    Ok(entry) => {
-                        if let Some(channel) = this.channels.find_mut(&id) {
-                            channel.session = Some(entry.id.clone());
-                        }
-                        this.channels.save(cx);
-                        this.channels.fresh.insert(id.clone());
-                        if let Some(channel) = this.channels.find(&id).cloned() {
-                            this.attach_channel(&channel, entry.id, window, cx);
-                        }
-                    }
-                    Err(error) => {
-                        log::warn!("cannot start channel: {error:#}");
-                        this.channels.failed.insert(
-                            id,
-                            "Cannot start this channel. Make sure its harness is installed.".into(),
-                        );
-                    }
-                }
-                cx.notify();
-
-                None
-            });
-            if let Ok(Some(closing)) = orphan
-                && let Ok(Err(error)) = closing.await
-            {
-                log::warn!("cannot close the session of a deleted channel: {error:#}");
-            }
-        })
-        .detach();
-    }
-
-    fn attach_channel(
-        &mut self,
-        channel: &Channel,
-        session: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(remote), Some(dir)) = (self.remote.clone(), data_dir(cx)) else {
-            return;
-        };
-        let entry = SessionEntry {
-            harness: channel.harness.clone(),
-            id: session,
-            cwd: folder(&dir, &channel.id),
-            title: Some(channel.name.clone()),
-            updated_at: None,
-            open: false,
-            live: false,
-            embeds: false,
-        };
-        let chat = cx.new(|cx| Chat::new(remote, entry, true, window, cx));
-        let id = channel.id.clone();
-        let subscription =
-            cx.subscribe_in(
-                &chat,
-                window,
-                move |this, _, event, window, cx| match event {
-                    ChatEvent::Failed => {
-                        let id = id.clone();
-                        cx.defer_in(window, move |this, window, cx| {
-                            this.renew_channel(&id, window, cx);
-                        });
-                    }
-                    ChatEvent::Closed => {
-                        this.channels.chats.remove(&id);
-                        this.show(Page::Home, cx);
-                    }
-                    ChatEvent::Back => this.show(Page::Home, cx),
-                    ChatEvent::Renamed | ChatEvent::PopOut => {}
-                },
-            );
-        self.channels
-            .chats
-            .insert(channel.id.clone(), (chat, subscription));
-    }
-
-    fn renew_channel(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.channels.fresh.contains(id) {
-            return;
-        }
-        self.channels.chats.remove(id);
-        if let Some(channel) = self.channels.find_mut(id) {
-            channel.session = None;
-        }
-        self.channels.save(cx);
-        self.ensure_channel(id, window, cx);
-        cx.notify();
-    }
-
     fn start_naming(
         &mut self,
         channel: Option<String>,
@@ -296,23 +166,25 @@ impl Workspace {
             .and_then(|id| self.channels.find(id))
             .map(|channel| channel.name.clone())
             .unwrap_or_default();
-        let input = cx.new(|cx| {
-            let mut input = menu::field("Channel name", window, cx);
-            input.set_value(name, window, cx);
-            input
-        });
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if let InputEvent::PressEnter { .. } | InputEvent::Blur = event {
-                this.finish_naming(window, cx);
-            }
-        });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        let input = menu::rename_field("Channel name", name, window, cx);
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.finish_naming(window, cx),
+                InputEvent::Change => cx.notify(),
+                InputEvent::Focus => {}
+            });
         self.channels.naming = Some(Naming {
             channel,
             input,
             _subscription: subscription,
         });
         cx.notify();
+    }
+
+    fn cancel_naming(&mut self, cx: &mut Context<Self>) {
+        if self.channels.naming.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn finish_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -328,22 +200,57 @@ impl Workspace {
         match naming.channel {
             Some(id) => {
                 if let Some(channel) = self.channels.find_mut(&id) {
-                    channel.name = name;
+                    channel.name.clone_from(&name);
                 }
-                self.channels.save(cx);
+                let change = Change {
+                    id: Some(&id),
+                    name: Some(&name),
+                    ..Change::default()
+                };
+                self.send_channel(change, false, window, cx);
             }
             None => {
-                let id = format!("{:x}", jiff::Timestamp::now().as_nanosecond());
-                self.channels.list.push(Channel {
-                    id: id.clone(),
-                    name,
-                    harness: Settings::get(cx).bot_harness.clone(),
-                    session: None,
-                });
-                self.channels.save(cx);
-                self.open_channel(id, window, cx);
+                let harness = Settings::get(cx).bot_harness.clone();
+                let change = Change {
+                    name: Some(&name),
+                    harness: Some(&harness),
+                    ..Change::default()
+                };
+                self.send_channel(change, true, window, cx);
             }
         }
+    }
+
+    fn change_channel(
+        &mut self,
+        id: &str,
+        harness: Option<&str>,
+        owner: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(channel) = self.channels.find_mut(id) {
+            if let Some(harness) = harness {
+                channel.harness = harness.to_owned();
+            }
+            if let Some(owner) = owner {
+                channel.owner = owner.to_owned();
+            }
+            channel.session = None;
+        }
+        self.channels.chats.remove(id);
+        let change = Change {
+            id: Some(id),
+            harness,
+            owner,
+            ..Change::default()
+        };
+        self.send_channel(
+            change,
+            matches!(&self.page, Page::Channel(open) if open == id),
+            window,
+            cx,
+        );
     }
 
     fn delete_channel(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -351,13 +258,14 @@ impl Workspace {
             return;
         }
         self.channels.list.retain(|channel| channel.id != id);
-        self.channels.save(cx);
         self.channels.starting.remove(id);
         self.channels.failed.remove(id);
+        self.channels.offline.remove(id);
         self.channels.fresh.remove(id);
-        if let Some((chat, _)) = self.channels.chats.remove(id) {
-            chat.update(cx, |chat, cx| chat.close(cx));
+        if let Some(attached) = self.channels.chats.remove(id) {
+            attached.chat.update(cx, |chat, cx| chat.close(cx));
         }
+        self.forget_channel(id, cx);
         if matches!(&self.page, Page::Channel(open) if open == id) {
             self.open_channel(EVERYTHING.to_owned(), window, cx);
         }
@@ -378,6 +286,7 @@ impl Workspace {
                     .justify_center()
                     .rounded_lg()
                     .text_sm()
+                    .when(MOBILE, |tab| tab.h_10().text_base())
                     .text_color(if active { palette.text } else { palette.muted })
                     .child(motion::highlight(
                         "mode-selection",
@@ -429,7 +338,14 @@ impl Workspace {
             .filter(|naming| naming.channel.is_none())
             .map(|naming| naming.input.clone());
 
-        let everything = self.channel_row(EVERYTHING, IconName::MessagesSquare, &open, window, cx);
+        let everything = self.channel_row(
+            EVERYTHING,
+            IconName::MessagesSquare,
+            &open,
+            None,
+            window,
+            cx,
+        );
         let header = h_flex()
             .px_2()
             .pt_3()
@@ -441,6 +357,7 @@ impl Workspace {
                 Button::new("new-channel")
                     .ghost()
                     .xsmall()
+                    .touch()
                     .icon(Icon::new(IconName::Plus))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -467,13 +384,16 @@ impl Workspace {
             .iter()
             .map(|phase| {
                 let (id, editing) = &phase.value;
-                let row = match (editing, &self.channels.naming) {
-                    (true, Some(naming)) => name_field(&naming.input, window, cx),
-                    _ => self
-                        .channel_row(id, IconName::Hash, &open, window, cx)
-                        .into_any_element(),
-                };
-                motion::row(phase, row)
+                let input = self
+                    .channels
+                    .naming
+                    .as_ref()
+                    .filter(|_| *editing)
+                    .map(|naming| &naming.input);
+                motion::row(
+                    phase,
+                    self.channel_row(id, IconName::Hash, &open, input, window, cx),
+                )
             })
             .collect();
 
@@ -483,8 +403,42 @@ impl Workspace {
             .pt_1()
             .child(everything)
             .child(header)
-            .child(motion::band(adding, |input| name_field(input, window, cx)))
+            .child(motion::band(adding, |input| {
+                let muted = Palette::of(cx).muted;
+                nav_entry(
+                    "channel-new",
+                    Icon::new(IconName::Hash).size_4().text_color(muted),
+                    self.channel_name("channel-new-name", String::new(), Some(input), cx),
+                    false,
+                    window,
+                    cx,
+                    |_, _, _| {},
+                )
+                .into_any_element()
+            }))
             .children(rows)
+    }
+
+    fn channel_name(
+        &self,
+        key: impl Into<SharedString>,
+        label: String,
+        editing: Option<&Entity<InputState>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let view = cx.entity().downgrade();
+        let name = menu::inline_name(
+            key.into(),
+            label.into(),
+            editing,
+            rems(if MOBILE { 1. } else { 0.875 }),
+            move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.cancel_naming(cx));
+            },
+            cx,
+        );
+
+        h_flex().flex_1().min_w_0().child(name)
     }
 
     fn channel_row(
@@ -492,6 +446,7 @@ impl Workspace {
         id: &str,
         icon: IconName,
         open: &Option<String>,
+        editing: Option<&Entity<InputState>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -504,55 +459,39 @@ impl Workspace {
         let click = cx.listener(move |this, _, window, cx| {
             this.open_channel(target.clone(), window, cx);
         });
-        let row = nav_item(
+        let name = self.channel_name(
+            format!("channel-name/{id}"),
+            channel.name.clone(),
+            editing,
+            cx,
+        );
+        let row = nav_entry(
             SharedString::from(format!("channel/{id}")),
             Icon::new(icon).size_4().text_color(muted),
-            channel.name.clone(),
+            name,
             active,
             window,
             cx,
             click,
         );
-        if id == EVERYTHING {
-            return row.into_any_element();
-        }
-
+        let menu = ChannelMenu {
+            id: id.to_owned(),
+            harness: channel.harness.clone(),
+            harnesses: self
+                .agents
+                .iter()
+                .map(|agent| agent.harness.clone())
+                .collect(),
+            move_here: self
+                .home_device()
+                .filter(|home| !MOBILE && !channel.owner.is_empty() && *home != channel.owner),
+        };
         let view = cx.entity().downgrade();
-        let id = id.to_owned();
+
         div()
             .id(SharedString::from(format!("channel-menu/{id}")))
             .child(row)
-            .context_menu(move |popup, _, _| {
-                let (rename, delete) = (view.clone(), view.clone());
-                let (renamed, deleted) = (id.clone(), id.clone());
-                popup
-                    .item(
-                        PopupMenuItem::new("Rename")
-                            .icon(IconName::Pencil)
-                            .on_click(move |_, window, cx| {
-                                let id = renamed.clone();
-                                let _ = rename.update(cx, |this, cx| {
-                                    this.start_naming(Some(id), window, cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::element(|_, _| {
-                            let danger = Palette::new(None).danger;
-                            h_flex()
-                                .gap_2()
-                                .text_color(danger)
-                                .child(Icon::new(IconName::Trash).size_4().text_color(danger))
-                                .child("Delete")
-                        })
-                        .on_click(move |_, window, cx| {
-                            let _ = delete.update(cx, |this, cx| {
-                                this.delete_channel(&deleted, window, cx);
-                            });
-                        }),
-                    )
-            })
+            .context_menu(move |popup, window, cx| menu.build(popup, &view, window, cx))
             .into_any_element()
     }
 
@@ -565,9 +504,9 @@ impl Workspace {
     ) -> AnyElement {
         let chat = self.channels.chat(id);
         let note = self.channels.note(id);
-        let current = Some((chat.as_ref().map(Entity::entity_id), (chat, note)));
+        let key = (chat.as_ref().map(Entity::entity_id), note.clone());
+        let current = Some((key, (chat, note)));
         let shown = motion::presence_by("channel-page", current, window, cx);
-        let palette = Palette::of(cx);
 
         motion::stage(shown, |(chat, note)| match chat {
             Some(chat) => {
@@ -577,36 +516,63 @@ impl Workspace {
                 });
                 chat.clone().into_any_element()
             }
-            None => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_sm()
-                .text_color(if note.is_some() {
-                    palette.danger
-                } else {
-                    palette.muted
-                })
-                .child(Icon::new(IconName::Hash).size_5().text_color(palette.muted))
-                .child(note.clone().unwrap_or_else(|| "Starting".into()))
-                .into_any_element(),
+            None => {
+                let state = ChannelState { note: note.clone() };
+                if !back {
+                    return state.into_any_element();
+                }
+                let name = self
+                    .channels
+                    .find(id)
+                    .map(|channel| channel.name.clone())
+                    .unwrap_or_default();
+                let leave = Button::new("channel-back")
+                    .ghost()
+                    .small()
+                    .touch()
+                    .icon(Icon::new(IconName::ArrowLeft))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx)));
+
+                v_flex()
+                    .size_full()
+                    .child(super::header(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(leave)
+                            .child(div().truncate().font_semibold().child(name)),
+                    ))
+                    .child(div().flex_1().min_h_0().child(state))
+                    .into_any_element()
+            }
         })
         .into_any_element()
     }
 }
 
-fn name_field(
-    input: &Entity<InputState>,
-    window: &Window,
-    cx: &mut Context<Workspace>,
-) -> AnyElement {
-    div()
-        .py_0p5()
-        .child(
-            menu::editable(input)
-                .w_full()
-                .child(menu::input(input, window, cx, |input| input.small())),
-        )
-        .into_any_element()
+#[derive(IntoElement)]
+struct ChannelState {
+    note: Option<SharedString>,
+}
+
+impl RenderOnce for ChannelState {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let tone = if self.note.is_some() {
+            palette.danger
+        } else {
+            palette.muted
+        };
+
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_sm()
+            .text_color(tone)
+            .child(Icon::new(IconName::Hash).size_5().text_color(palette.muted))
+            .child(self.note.unwrap_or_else(|| "Starting".into()))
+    }
 }

@@ -6,6 +6,7 @@ use gpui_kit::{AnyElement, Context, SharedString, Window, div};
 
 use super::Chat;
 use super::attach::Attachment;
+use super::subagents::relayed;
 use crate::motion;
 use crate::style::Palette;
 
@@ -16,8 +17,16 @@ struct Outgoing {
 }
 
 impl Outgoing {
+    fn typed(&self) -> &str {
+        relayed(&self.text).map_or(&self.text, |(_, body)| body)
+    }
+
     fn label(&self) -> SharedString {
-        let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = self
+            .typed()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if !text.is_empty() {
             return text.into();
         }
@@ -82,13 +91,14 @@ impl Chat {
         };
 
         let item = self.outbox.items.remove(at);
+        let typed = item.typed().to_owned();
         self.attachments.extend(item.attachments);
         self.input.update(cx, |input, cx| {
             let current = input.value().trim_end().to_owned();
             let text = if current.is_empty() {
-                item.text
+                typed
             } else {
-                format!("{current} {}", item.text)
+                format!("{current} {typed}")
             };
             input.set_value(text, window, cx);
             input.focus(window, cx);

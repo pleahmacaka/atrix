@@ -18,6 +18,7 @@ use super::preferences::{card, reveal, row, search};
 use super::{Section, Workspace, header, outdated};
 use crate::config_tree::{Doc, Kind, Leaf, Node, Step};
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{menu, motion, smooth, spawn};
 
 const DEBOUNCE: Duration = Duration::from_millis(600);
@@ -822,6 +823,7 @@ impl Workspace {
                         Button::new("agent-config-back")
                             .ghost()
                             .small()
+                            .touch()
                             .icon(Icon::new(IconName::ArrowLeft))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {

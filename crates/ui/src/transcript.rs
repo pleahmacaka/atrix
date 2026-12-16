@@ -1,4 +1,5 @@
 mod threads;
+mod tools;
 
 use std::collections::HashMap;
 
@@ -11,6 +12,7 @@ use agent_client_protocol::v1::schema::{
 use atrix_client::history::SessionUri;
 
 pub use self::threads::{Thread, Threads};
+pub use self::tools::{Detail, Mark, Output};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -24,6 +26,7 @@ pub enum Item {
         id: String,
         title: String,
         status: ToolCallStatus,
+        detail: Box<Detail>,
     },
     Permission {
         id: String,
@@ -110,7 +113,7 @@ impl Transcript {
                 content,
             } => {
                 self.running = true;
-                let mut text = without_mentions(&text_of(&content));
+                let mut text = without_mentions(&unspoken(&text_of(&content)));
                 let names = attached(&content);
                 if !names.is_empty() {
                     text.push_str(&format!("\n\nAttached: {}", names.join(", ")));
@@ -269,7 +272,7 @@ impl Transcript {
             SessionUpdate::UserMessageChunk(chunk) => {
                 let text = match linked(std::slice::from_ref(&chunk.content)).pop() {
                     Some((name, uri)) => format!("[@{name}]({uri})"),
-                    None => block_text(&chunk.content),
+                    None => unspoken(&block_text(&chunk.content)),
                 };
                 match (room_prompt(&text), self.last()) {
                     (None, Some(Item::User(last))) if !live => {
@@ -302,10 +305,21 @@ impl Transcript {
             }
             SessionUpdate::ToolCall(call) => {
                 let id = call.tool_call_id.0.to_string();
+                let mut detail = match self.tool(&id) {
+                    Some(Item::Tool { detail, .. }) => std::mem::take(detail),
+                    _ => Box::default(),
+                };
+                detail.absorb(
+                    call.raw_input.as_ref(),
+                    Some(&call.content),
+                    call.raw_output.as_ref(),
+                );
+                detail.time(call.status, live);
                 let tool = Item::Tool {
                     id: id.clone(),
                     title: call.title,
                     status: call.status,
+                    detail,
                 };
                 match self.tool(&id) {
                     Some(item) => *item = tool,
@@ -314,13 +328,25 @@ impl Transcript {
             }
             SessionUpdate::ToolCallUpdate(next) => {
                 let id = next.tool_call_id.0.to_string();
-                if let Some(Item::Tool { title, status, .. }) = self.tool(&id) {
+                if let Some(Item::Tool {
+                    title,
+                    status,
+                    detail,
+                    ..
+                }) = self.tool(&id)
+                {
                     if let Some(next_title) = next.fields.title {
                         *title = next_title;
                     }
                     if let Some(next_status) = next.fields.status {
                         *status = next_status;
                     }
+                    detail.absorb(
+                        next.fields.raw_input.as_ref(),
+                        next.fields.content.as_deref(),
+                        next.fields.raw_output.as_ref(),
+                    );
+                    detail.time(*status, live);
                 }
             }
             SessionUpdate::AvailableCommandsUpdate(update) => {
@@ -369,6 +395,18 @@ fn room_prompt(text: &str) -> Option<String> {
         .join("\n");
 
     Some(said)
+}
+
+pub const CALL: (&str, &str) = ("\n\n<voice-call>\n", "\n</voice-call>");
+
+pub fn unspoken(text: &str) -> String {
+    match text.split_once(CALL.0) {
+        Some((said, rest)) => {
+            let after = rest.split_once(CALL.1).map_or("", |(_, after)| after);
+            format!("{said}{after}")
+        }
+        None => text.to_owned(),
+    }
 }
 
 fn without_mentions(text: &str) -> String {

@@ -8,7 +8,6 @@ use crate::settings::Settings;
 pub const FONT: &str = "Pretendard";
 pub const CODE_FONT: &str = "JetBrainsMono Nerd Font Mono";
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/Pretendard-Regular.otf"),
     include_bytes!("../assets/fonts/Pretendard-Medium.otf"),
@@ -62,7 +61,6 @@ impl Palette {
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn load_fonts(cx: &App) {
     let fonts = FONTS.into_iter().map(std::borrow::Cow::Borrowed).collect();
     if let Err(error) = cx.text_system().add_fonts(fonts) {
@@ -77,10 +75,8 @@ pub fn apply_theme(settings: &Settings, cx: &mut App) {
     let scale = settings.ui_scale();
     let palette = Palette::new(None);
     let theme = Theme::global_mut(cx);
-    if cfg!(not(any(target_os = "android", target_os = "ios"))) {
-        theme.font_family = FONT.into();
-        theme.mono_font_family = CODE_FONT.into();
-    }
+    theme.font_family = FONT.into();
+    theme.mono_font_family = CODE_FONT.into();
     theme.font_size = px(16. * scale);
     theme.mono_font_size = px(13. * scale);
     theme.background = palette.panel;

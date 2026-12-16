@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigId, SessionConfigOption, SessionConfigOptionValue, SessionUpdate,
+    ContentBlock, SessionConfigId, SessionConfigOption, SessionConfigOptionValue, SessionUpdate,
 };
 use anyhow::{Context, bail};
 use atrix_client::acp_room::event::{Down, Event, Participant, text_of};
@@ -74,6 +74,7 @@ pub async fn send(
     remote: &Remote,
     entry: &SessionEntry,
     text: &str,
+    extra: Vec<ContentBlock>,
     wait: Option<Duration>,
     mcp: Option<bool>,
 ) -> anyhow::Result<Option<Reply>> {
@@ -84,7 +85,9 @@ pub async fn send(
     };
     joined.room.send(Event::Message {
         from: Participant::Human(joined.me.clone()),
-        content: vec![format!("@{agent} {text}").into()],
+        content: std::iter::once(format!("@{agent} {text}").into())
+            .chain(extra)
+            .collect(),
     });
 
     let deadline = Instant::now() + wait.unwrap_or(WAIT);

@@ -8,21 +8,31 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use atrix_client::SessionEntry;
 
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) async fn list_all() -> Vec<SessionEntry> {
     let mut lists = Vec::new();
 
     for (id, detected) in crate::agents::launchable() {
-        let Ok(transport) = attach::spawnable(&detected) else {
-            continue;
+        let transport = match attach::spawnable(&detected) {
+            Ok(transport) => transport,
+            Err(error) => {
+                log::warn!("cannot start {id} to list its sessions: {error:#}");
+                continue;
+            }
         };
         lists.push(async move {
-            match list(transport).await {
-                Ok((sessions, embeds)) => sessions
+            match tokio::time::timeout(LIST_TIMEOUT, list(transport)).await {
+                Ok(Ok((sessions, embeds))) => sessions
                     .into_iter()
                     .map(|info| entry(&id, info, embeds))
                     .collect(),
-                Err(error) => {
+                Ok(Err(error)) => {
                     log::warn!("cannot list {id} sessions: {error:#}");
+                    Vec::new()
+                }
+                Err(_) => {
+                    log::warn!("{id} did not list its sessions in time");
                     Vec::new()
                 }
             }
@@ -46,6 +56,7 @@ fn entry(harness: &str, info: SessionInfo, embeds: bool) -> SessionEntry {
         open: false,
         live: false,
         embeds,
+        remote: None,
     }
 }
 

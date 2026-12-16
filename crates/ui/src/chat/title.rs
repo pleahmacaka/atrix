@@ -3,10 +3,13 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, Entity, Focusable, SharedString, Subscription, Window, div, rems};
+use gpui_kit::{
+    AnimationExt, Context, Div, Entity, Focusable, SharedString, Subscription, Window, div, rems,
+};
 
 use super::{Chat, ChatEvent};
 use crate::style::{Palette, badge};
+use crate::touch::Touch;
 use crate::{menu, motion, spawn};
 
 pub struct Naming {
@@ -20,21 +23,13 @@ impl Naming {
     }
 }
 
-#[derive(Clone)]
-enum Shown {
-    Label(String),
-    Edit(Entity<InputState>),
-}
-
 impl Chat {
     fn edit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.entry.title.clone().unwrap_or_default();
-        let input = cx.new(|cx| menu::field("Untitled session", window, cx));
-        input.update(cx, |input, cx| {
-            input.set_value(title, window, cx);
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
+        if self.naming.is_some() {
+            return;
+        }
+        let title = self.entry.label();
+        let input = menu::rename_field("Untitled session", title, window, cx);
         let subscription =
             cx.subscribe_in(&input, window, |this, input, event, _, cx| match event {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
@@ -43,7 +38,7 @@ impl Chat {
                     this.rename(title, cx);
                 }
                 InputEvent::Focus => this.recent(cx),
-                InputEvent::Change => {}
+                InputEvent::Change => cx.notify(),
             });
 
         self.naming = Some(Naming {
@@ -61,7 +56,7 @@ impl Chat {
 
     fn rename(&mut self, title: String, cx: &mut Context<Self>) {
         cx.notify();
-        if title.is_empty() || self.entry.title.as_deref() == Some(title.as_str()) {
+        if title.is_empty() || title == self.entry.label() {
             return;
         }
 
@@ -110,16 +105,8 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Div {
         let folder = self.entry.folder();
-        let shown = match &self.naming {
-            Some(naming) => (None, Shown::Edit(naming.input.clone())),
-            None => {
-                let label = self.entry.label();
-                (Some(label.clone()), Shown::Label(label))
-            }
-        };
-        let shown = motion::presence_by("chat-title", Some(shown), window, cx);
         let failed = motion::presence("title-failed", self.title_failed.clone(), window, cx);
-        let (hover, border, danger) = (palette.hover, palette.border, palette.danger);
+        let danger = palette.danger;
 
         h_flex()
             .gap_2()
@@ -130,12 +117,28 @@ impl Chat {
                     Button::new("back")
                         .ghost()
                         .small()
+                        .touch()
                         .icon(Icon::new(IconName::ArrowLeft))
                         .cursor_pointer()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Back))),
                 )
             })
             .child(badge(&folder, &self.entry.harness))
+            .when_some(self.entry.remote.as_ref(), |row, workspace| {
+                let (live, muted) = (palette.live, palette.muted);
+                row.child(
+                    div()
+                        .flex_none()
+                        .child(Icon::new(IconName::Server).size_3p5())
+                        .with_spring(
+                            "chat-remote",
+                            motion::spring(workspace.connected),
+                            move |icon, phase| {
+                                icon.text_color(motion::mix(muted, live, phase.0.clamp(0., 1.)))
+                            },
+                        ),
+                )
+            })
             .when(!self.back, |row| {
                 row.child(
                     div()
@@ -145,38 +148,7 @@ impl Chat {
                 )
                 .child(div().flex_none().text_color(palette.muted).child("/"))
             })
-            .child(
-                motion::slot(shown, |shown| match shown {
-                    Shown::Label(label) => {
-                        let target = div()
-                            .id("title-label")
-                            .max_w_full()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border.opacity(0.))
-                            .truncate()
-                            .font_medium()
-                            .cursor_pointer()
-                            .child(SharedString::from(label.clone()))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.edit_title(window, cx)),
-                            );
-
-                        motion::hovered("title-hover", target, window, cx, move |target, t| {
-                            target.bg(hover.opacity(t)).border_color(border.opacity(t))
-                        })
-                        .into_any_element()
-                    }
-                    Shown::Edit(input) => div()
-                        .w(rems(18.))
-                        .child(menu::input(input, window, cx, |input| input.xsmall()))
-                        .into_any_element(),
-                })
-                .min_w_0()
-                .overflow_hidden(),
-            )
+            .child(self.render_name(palette, window, cx))
             .child(
                 motion::slot(failed, |text| {
                     div()
@@ -188,5 +160,44 @@ impl Chat {
                 .min_w_0()
                 .overflow_hidden(),
             )
+    }
+
+    fn render_name(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let editing = self.naming.as_ref().map(|naming| naming.input.clone());
+        let (hover, border) = (palette.hover, palette.border);
+        let view = cx.entity().downgrade();
+        let name = menu::inline_name(
+            "title-name",
+            SharedString::from(self.entry.label()),
+            editing.as_ref(),
+            rems(0.875),
+            move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.cancel_title(cx));
+            },
+            cx,
+        );
+        let target = div()
+            .id("title-label")
+            .flex()
+            .min_w_0()
+            .max_w_full()
+            .px_1p5()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(border.opacity(0.))
+            .font_medium()
+            .when(editing.is_none(), |target| target.cursor_pointer())
+            .child(name)
+            .on_click(cx.listener(|this, _, window, cx| this.edit_title(window, cx)));
+
+        motion::hovered("title-hover", target, window, cx, move |target, t| {
+            target.bg(hover.opacity(t)).border_color(border.opacity(t))
+        })
     }
 }

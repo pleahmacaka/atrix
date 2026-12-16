@@ -11,6 +11,7 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Div, SharedString, Window, div, list, px, relative, rems};
 
+use super::subagents::relayed;
 use super::{Chat, rail};
 use crate::style::Palette;
 use crate::transcript::{Item, Tidy, tidy};
@@ -102,47 +103,32 @@ impl Chat {
         })
     }
 
-    fn render_tools(
+    fn render_relay(
         &self,
-        start: usize,
-        tools: &[Item],
+        index: usize,
+        thread: Option<String>,
+        name: String,
         palette: &Palette,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let size = rems(0.8125 * self.scales.1);
-        let entries = tools
-            .iter()
-            .enumerate()
-            .filter_map(|(n, tool)| match tool {
-                Item::Tool { title, status, .. } => {
-                    Some((n, (start + n, SharedString::from(title.clone()), *status)))
-                }
-                _ => None,
+    ) -> AnyElement {
+        h_flex()
+            .id(("relay", index))
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(palette.raised)
+            .text_xs()
+            .text_color(palette.muted)
+            .child(Icon::new(IconName::Bot).size_3())
+            .child(SharedString::from(format!("to {name}")))
+            .when_some(thread, |chip, thread| {
+                chip.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_thread(Some(thread.clone()), cx);
+                    }))
             })
-            .collect();
-
-        motion::presence_list(("tool-rows", start), entries, window, cx)
-            .iter()
-            .map(|phase| {
-                let (at, title, status) = phase.value.clone();
-                let mark = motion::slot(
-                    motion::presence(("tool-status", at), Some(status), window, cx),
-                    |status| status_mark(*status, palette),
-                );
-                motion::row(
-                    phase,
-                    h_flex()
-                        .gap_2()
-                        .pl_2()
-                        .text_size(size)
-                        .text_color(palette.muted)
-                        .child(Icon::new(IconName::Wrench).size_3p5())
-                        .child(div().flex_1().min_w_0().truncate().child(title))
-                        .child(mark.flex_none()),
-                )
-            })
-            .collect()
+            .into_any_element()
     }
 
     fn render_block(
@@ -160,14 +146,20 @@ impl Chat {
 
         match item {
             Item::User(text) => {
+                let (relay, text) = match relayed(text) {
+                    Some((order, body)) => (Some(self.relay_target(order)), body),
+                    None => (None, text.as_str()),
+                };
                 let Tidy {
                     body,
                     files,
                     sessions,
                 } = tidy(text);
-                let mut chips: Vec<_> = files
+                let relay =
+                    relay.map(|(thread, name)| self.render_relay(index, thread, name, palette, cx));
+                let mut chips: Vec<_> = relay
                     .into_iter()
-                    .map(|name| {
+                    .chain(files.into_iter().map(|name| {
                         h_flex()
                             .gap_1()
                             .px_2()
@@ -179,7 +171,7 @@ impl Chat {
                             .child(Icon::new(IconName::Paperclip).size_3())
                             .child(SharedString::from(name))
                             .into_any_element()
-                    })
+                    }))
                     .collect();
                 chips.extend(sessions.into_iter().enumerate().map(|(n, (name, uri))| {
                     let link = uri.to_string();
@@ -323,14 +315,10 @@ impl Chat {
         let apart = user(Some(&start)) || user(self.blocks.get(ix + 1));
         let found = self.found() == Some(ix);
 
-        let row = div()
-            .w_full()
-            .max_w(rems(48.))
-            .mx_auto()
-            .px_6()
+        let row = self
+            .lane(div())
             .when(apart, |row| row.pb_5())
             .when(!apart, |row| row.pb_2p5())
-            .when(self.back, |row| row.pl_4().pr_8())
             .when(ix == 0, |row| row.pt_4())
             .child(
                 div()
@@ -379,27 +367,21 @@ impl Chat {
                 .child(title.clone())
                 .into_any_element()
         });
-        let line = div()
-            .w_full()
-            .max_w(rems(48.))
-            .mx_auto()
-            .px_6()
-            .when(self.back, |line| line.pl_4().pr_8())
-            .children(phases.first().map(|phase| {
-                motion::row(
-                    phase,
-                    h_flex()
-                        .pb_5()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .child(ShimmerText::new(phase.value.clone())),
-                        )
-                        .child(tool.min_w_0().overflow_hidden()),
-                )
-            }));
+        let line = self.lane(div()).children(phases.first().map(|phase| {
+            motion::row(
+                phase,
+                h_flex()
+                    .pb_5()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(ShimmerText::new(phase.value.clone())),
+                    )
+                    .child(tool.min_w_0().overflow_hidden()),
+            )
+        }));
 
         h_flex()
             .w_full()
@@ -457,7 +439,7 @@ impl Chat {
     }
 }
 
-fn clock(elapsed: Duration) -> String {
+pub(super) fn clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
         format!("{seconds}s")
@@ -466,7 +448,7 @@ fn clock(elapsed: Duration) -> String {
     }
 }
 
-fn status_mark(status: ToolCallStatus, palette: &Palette) -> AnyElement {
+pub(super) fn status_mark(status: ToolCallStatus, palette: &Palette) -> AnyElement {
     let (label, color) = match status {
         ToolCallStatus::Pending => ("Pending", palette.muted),
         ToolCallStatus::InProgress => {

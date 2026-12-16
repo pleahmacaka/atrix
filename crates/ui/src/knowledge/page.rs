@@ -6,11 +6,13 @@ use gpui_kit::component::input::{
     Backspace, Enter, InputEvent, InputState, MoveDown, MoveUp, TextareaState,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, Subscription, Window};
+use gpui_kit::{Bounds, Context, Entity, Pixels, Subscription, Window};
 
 use super::Knowledge;
 use super::blocks::{self, Body, ITEM};
+use super::live::Live;
 use super::store::{self, Actor, Doc, Edit, Link};
+use super::suggest::Suggest;
 use crate::menu;
 
 const AUTOSAVE: Duration = Duration::from_millis(600);
@@ -21,6 +23,10 @@ const RELATED: &str = "related";
 
 const PARAGRAPH: &str = "\n\n";
 
+const TITLE_ROWS: usize = 4;
+
+const BREAKS: [char; 2] = ['\n', '\r'];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stamp {
     Created,
@@ -29,13 +35,13 @@ pub(super) enum Stamp {
 
 pub(super) struct Page {
     pub key: String,
-    pub title: Entity<InputState>,
+    pub title: Entity<TextareaState>,
     pub description: Entity<InputState>,
     pub scope: Entity<InputState>,
     pub tag: Entity<InputState>,
     pub find: Entity<InputState>,
     pub stamp: Entity<InputState>,
-    pub editor: Entity<TextareaState>,
+    pub editor: Entity<Live>,
     pub dating: Option<Stamp>,
     pub tags: Vec<String>,
     pub links: Vec<Link>,
@@ -43,6 +49,10 @@ pub(super) struct Page {
     pub active: Option<u64>,
     pub saved: Option<Instant>,
     pub reveal: Rc<Cell<bool>>,
+    pub jump: Rc<Cell<Option<u64>>>,
+    pub view: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub suggest: Option<Suggest>,
+    pub lead: String,
     edits: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -56,17 +66,24 @@ impl Page {
             let value = value.to_owned();
             cx.new(|cx| menu::field(placeholder, window, cx).default_value(value))
         };
-        let title = field("Untitled", &doc.title, window, cx);
+        let title = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, TITLE_ROWS)
+                .submit_on_enter(true)
+                .placeholder("Untitled")
+                .context_menu(false)
+                .default_value(doc.title.clone())
+        });
         let description = field("Empty", &doc.description, window, cx);
         let scope = field("network", &doc.scope, window, cx);
         let tag = field("", "", window, cx);
         let find = field("", "", window, cx);
         let stamp = field("", "", window, cx);
-        let editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 400));
+        let editor = cx.new(|cx| Live::new(window, cx));
 
         let subscriptions = vec![
             cx.subscribe_in(&title, window, |this, _, event, window, cx| match event {
-                InputEvent::Change => this.touch(cx),
+                InputEvent::Change => this.title_typed(window, cx),
                 InputEvent::PressEnter { .. } => this.enter_body(window, cx),
                 InputEvent::Blur => this.title_left(window, cx),
                 InputEvent::Focus => {}
@@ -88,8 +105,12 @@ impl Page {
                     this.commit_stamp(cx);
                 }
             }),
-            cx.subscribe_in(&editor, window, |this, _, event, _, cx| match event {
-                InputEvent::Change => this.touch(cx),
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.touch(cx);
+                    this.lift_lead(window, cx);
+                    this.suggest_update(cx);
+                }
                 InputEvent::Blur => this.commit(cx),
                 InputEvent::PressEnter { .. } | InputEvent::Focus => {}
             }),
@@ -111,6 +132,10 @@ impl Page {
             active: None,
             saved: None,
             reveal: Rc::default(),
+            jump: Rc::default(),
+            view: Rc::default(),
+            suggest: None,
+            lead: String::new(),
             edits: 0,
             _subscriptions: subscriptions,
         }
@@ -121,14 +146,14 @@ impl Page {
             return;
         };
 
-        self.body.blocks[index].text = self.editor.read(cx).value().to_string();
+        self.body.blocks[index].text = format!("{}{}", self.lead, self.editor.read(cx).value());
     }
 
-    fn collect(&mut self, doc: &Doc, cx: &mut Context<Knowledge>) -> Edit {
+    pub(super) fn collect(&mut self, doc: &Doc, cx: &mut Context<Knowledge>) -> Edit {
         self.settle(cx);
         let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_owned();
         let scope = text(&self.scope);
-        let title = text(&self.title);
+        let title = self.title.read(cx).value().trim().to_owned();
 
         Edit {
             title: if title.is_empty() {
@@ -149,6 +174,13 @@ impl Page {
             body: self.body.text(),
         }
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.split(BREAKS)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn field_events(
@@ -185,7 +217,7 @@ impl Knowledge {
         }
     }
 
-    fn touch(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn touch(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -211,6 +243,9 @@ impl Knowledge {
         let (Some(root), Some(doc)) = (self.root.clone(), self.current().cloned()) else {
             return;
         };
+        if self.conflict.is_some() {
+            return;
+        }
         let actor = self.actor();
         let Some(page) = self.page.as_mut().filter(|page| page.key == doc.key) else {
             return;
@@ -218,6 +253,10 @@ impl Knowledge {
         let mut edit = page.collect(&doc, cx);
         adjust(&mut edit);
         if edit == doc.edit() {
+            return;
+        }
+        if self.lent(&doc.key) {
+            self.save_lent(doc, edit, cx);
             return;
         }
 
@@ -241,10 +280,7 @@ impl Knowledge {
                 })
                 .detach();
             }
-            Err(error) => {
-                self.note = Some(format!("{error:#}").into());
-                cx.notify();
-            }
+            Err(error) => self.failed(error, cx),
         }
     }
 
@@ -261,6 +297,35 @@ impl Knowledge {
         self.flush(cx);
     }
 
+    fn title_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.page.as_ref().map(|page| page.title.clone()) else {
+            return;
+        };
+        let state = title.read(cx);
+        let value = state.value().to_string();
+        if !value.contains(BREAKS) {
+            self.touch(cx);
+            return;
+        }
+
+        let at = Some(state.cursor())
+            .filter(|at| value.is_char_boundary(*at))
+            .unwrap_or(value.len());
+        let (before, after) = value.split_at(at);
+        let pressed = before.ends_with(BREAKS);
+        let flat = if pressed {
+            format!("{}{}", one_line(before), one_line(after))
+        } else {
+            one_line(&value)
+        };
+        title.update(cx, |input, cx| input.set_value(flat, window, cx));
+        self.touch(cx);
+
+        if pressed {
+            self.enter_body(window, cx);
+        }
+    }
+
     fn enter_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = self
             .page
@@ -272,10 +337,32 @@ impl Knowledge {
         }
     }
 
+    fn lift_lead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.page.as_mut().filter(|page| page.active.is_some()) else {
+            return;
+        };
+        let editor = page.editor.read(cx);
+        let whole = format!("{}{}", page.lead, editor.value());
+        let cursor = page.lead.len() + editor.cursor();
+        let Some((cut, _)) = blocks::lead(&whole).filter(|(cut, _)| *cut > page.lead.len()) else {
+            return;
+        };
+        page.lead = whole[..cut].to_owned();
+        let rest = whole[cut..].to_owned();
+        let caret = cursor.saturating_sub(cut).min(rest.len());
+
+        page.editor.update(cx, |editor, cx| {
+            editor.set_value(rest, window, cx);
+            editor.set_selected_range(caret..caret, cx);
+        });
+        cx.notify();
+    }
+
     pub(super) fn commit(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.page.as_mut().filter(|page| page.active.is_some()) else {
             return;
         };
+        page.suggest = None;
         page.settle(cx);
         page.active = None;
         let text = page.body.text();
@@ -291,6 +378,13 @@ impl Knowledge {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|page| self.archived(&page.key))
+        {
+            return;
+        }
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -298,11 +392,17 @@ impl Knowledge {
         let Some(index) = page.body.index(id) else {
             return;
         };
-        let text = page.body.blocks[index].text.clone();
-        let mut offset = at.unwrap_or(text.len()).min(text.len());
+        let whole = &page.body.blocks[index].text;
+        let cut = blocks::lead(whole).map_or(0, |(len, _)| len);
+        page.lead = whole[..cut].to_owned();
+        let text = whole[cut..].to_owned();
+        let mut offset = at
+            .map_or(text.len(), |at| at.saturating_sub(cut))
+            .min(text.len());
         while !text.is_char_boundary(offset) {
             offset -= 1;
         }
+        page.suggest = None;
         page.active = Some(id);
         page.reveal.set(true);
         page.editor.update(cx, |editor, cx| {
@@ -338,7 +438,12 @@ impl Knowledge {
         let editor = page.editor.read(cx);
         let selected = !editor.selected_range().is_empty();
 
-        Some((index, editor.value().to_string(), editor.cursor(), selected))
+        Some((
+            index,
+            format!("{}{}", page.lead, editor.value()),
+            page.lead.len() + editor.cursor(),
+            selected,
+        ))
     }
 
     pub(super) fn split_block(
@@ -350,6 +455,10 @@ impl Knowledge {
         let Some((index, text, cursor, _)) = self.caret(cx) else {
             return;
         };
+        if self.suggest_enter(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if action.shift || action.secondary || blocks::fence(&text) {
             return;
         }
@@ -395,6 +504,16 @@ impl Knowledge {
         let Some((index, _, cursor, selected)) = self.caret(cx) else {
             return;
         };
+        let lead = self.page.as_ref().map_or(0, |page| page.lead.len());
+        if !selected && lead > 0 && cursor == lead {
+            cx.stop_propagation();
+            if let Some(page) = self.page.as_mut() {
+                page.lead.clear();
+            }
+            self.touch(cx);
+            cx.notify();
+            return;
+        }
         if selected || cursor != 0 || index == 0 {
             return;
         }
@@ -419,6 +538,10 @@ impl Knowledge {
     }
 
     fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suggest_move(down, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let Some((index, _, cursor, selected)) = self.caret(cx) else {
             return;
         };

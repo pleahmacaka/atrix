@@ -66,6 +66,44 @@ jobs:
           Copy-Item target/release/atrix.exe $portable
           gh release upload $env:TAG $portable "atrix-$env:TAG-setup.exe"
 
+  linux:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result != 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-x11-dev
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@v6.1.0
+        id: sherpa
+        with:
+          path: sherpa-lib
+          key: sherpa-onnx-bac966d-linux-x64-static
+      - if: steps.sherpa.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/k2-fsa/sherpa-onnx sherpa-src
+          git -C sherpa-src checkout bac966d783e45b7661235bae406a0a38232cb3c4
+          cmake -S sherpa-src -B sherpa-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSHERPA_ONNX_ENABLE_C_API=ON -DSHERPA_ONNX_ENABLE_TTS=OFF -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF -DSHERPA_ONNX_ENABLE_BINARY=OFF -DSHERPA_ONNX_ENABLE_TESTS=OFF -DSHERPA_ONNX_ENABLE_PYTHON=OFF -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_BUILD_C_API_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=sherpa-install
+          cmake --build sherpa-build --config Release --target install --parallel
+          mkdir sherpa-lib
+          cp sherpa-install/lib/*.a sherpa-lib
+      - run: echo "SHERPA_ONNX_LIB_DIR=$GITHUB_WORKSPACE/sherpa-lib" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p atrix
+      - if: env.TAGGED == 'true'
+        run: |
+          bundle="$RUNNER_TEMP/bundle"
+          mkdir "$bundle"
+          cp target/release/atrix apps/desktop/atrix.desktop "$bundle"
+          cp apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png "$bundle/atrix.png"
+          archive="atrix-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+          tar -czf "$archive" -C "$bundle" atrix atrix.desktop atrix.png
+          gh release upload "$TAG" "$archive"
+
   android:
     needs: release
     if: ${{ !cancelled() && needs.release.result != 'failure' }}

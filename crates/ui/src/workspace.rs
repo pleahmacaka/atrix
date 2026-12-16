@@ -4,6 +4,7 @@ mod commands;
 mod devices;
 mod finder;
 mod general;
+mod instructions;
 mod keys;
 mod mcp_settings;
 mod outdated;
@@ -66,7 +67,7 @@ pub use preferences::Section;
 
 const WIDE: f32 = 760.;
 
-pub(crate) const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+pub(crate) use crate::touch::MOBILE;
 
 const POLL: Duration = Duration::from_secs(20);
 
@@ -289,6 +290,7 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         workspace.refresh(cx);
+        workspace.watch_channels(window, cx);
         cx.spawn(async move |this, cx| {
             loop {
                 if this.update(cx, |this, cx| this.load_agents(cx)).is_err() {
@@ -381,6 +383,11 @@ impl Workspace {
             window,
             |this, compose, event, window, cx| match event {
                 ComposeEvent::Back => this.show(Page::Home, cx),
+                ComposeEvent::Call => {
+                    if let Page::Chat(chat) = &this.page {
+                        chat.update(cx, |chat, cx| chat.start_call(cx));
+                    }
+                }
                 ComposeEvent::Started(device, entry, text, mentions) => {
                     compose.update(cx, |compose, cx| compose.clear(window, cx));
                     this.select(*device, (**entry).clone(), window, cx);
@@ -435,6 +442,11 @@ impl Workspace {
 
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.mark_open(cx);
+        if let Page::Knowledge(knowledge) = &self.page
+            && !matches!(page, Page::Knowledge(_))
+        {
+            knowledge.update(cx, |knowledge, cx| knowledge.leave(cx));
+        }
         if let Page::Chat(chat) = &page {
             self.active = Some(chat.entity_id());
         }
@@ -570,7 +582,7 @@ impl Workspace {
             .pr(safe_area.right)
             .pb(safe_area.bottom)
             .pl(safe_area.left)
-            .bg(palette.window)
+            .bg(crate::touch::backdrop(&palette))
             .text_color(palette.text);
 
         let root = self.keys(root, cx);
@@ -634,7 +646,9 @@ impl Workspace {
         let pages = motion::presence_by("page", current, window, cx);
 
         if !wide {
-            return motion::stage(pages, |page| {
+            let deeper = |page: &Page| !matches!(page, Page::Home);
+
+            return motion::axis(pages, deeper, |page| {
                 let body = match page {
                     Page::Home => self.render_sidebar(true, palette.panel, window, cx),
                     _ => self.render_page(page, true, window, cx),

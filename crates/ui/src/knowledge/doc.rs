@@ -1,29 +1,34 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use atrix_client::replica::top;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Escape, Input, InputState, Textarea};
+use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, KeyDownEvent,
-    SharedString, Window, canvas, div, point, px, relative, rems,
+    Anchor, AnimationExt, AnyElement, App, Context, Div, Entity, KeyDownEvent, SharedString,
+    Window, div, point, px, relative, rems,
 };
 
-use super::blocks::{self, Block};
 use super::page::{Page, Stamp};
 use super::store::{self, Actor, Doc, Link};
-use super::{Knowledge, open_link};
+use super::{Knowledge, toc};
+use crate::menu::Dropdown;
 use crate::pop::{Close, Pop};
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{agents, menu, motion, smooth};
 
-const BODY: f32 = 0.875;
+pub(super) const BODY: f32 = 0.875;
 
-const LINE: f32 = 1.6;
+pub(super) const LINE: f32 = 1.6;
 
 const FOUND: usize = 8;
+
+// a multi-line input always pads its text by the size inset, 4px at xsmall
+const TITLE_INSET: f32 = 4.;
 
 impl Knowledge {
     fn title_of(&self, id: &str) -> String {
@@ -72,13 +77,17 @@ impl Knowledge {
                         .child(sheet),
                 );
 
-            smooth::region(
-                SharedString::from(format!("kg-doc-scroll/{key}")),
-                body,
-                window,
-                cx,
-            )
-            .into_any_element()
+            div()
+                .relative()
+                .size_full()
+                .child(toc::viewport(page))
+                .child(smooth::region(
+                    SharedString::from(format!("kg-doc-scroll/{key}")),
+                    body,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
         });
 
         content.into_any_element()
@@ -140,8 +149,8 @@ impl Knowledge {
                         let shown = if text.trim().is_empty() {
                             div().h(rems(BODY * LINE)).into_any_element()
                         } else {
-                            let markdown = store::linked_markdown(text, |id| {
-                                self.doc(id).map(|doc| doc.title.clone())
+                            let markdown = store::linked_markdown(text, |target| {
+                                self.resolve(target, top(&still.key))
                             });
                             TextView::markdown(
                                 SharedString::from(format!(
@@ -184,11 +193,10 @@ impl Knowledge {
                     .items_start()
                     .child(
                         menu::editable(&page.title).flex_1().min_w_0().child(
-                            Input::new(&page.title)
+                            Textarea::new(&page.title)
                                 .appearance(false)
-                                .px_0()
-                                .py_0()
-                                .h_auto()
+                                .xsmall()
+                                .mx(px(-TITLE_INSET))
                                 .text_2xl()
                                 .line_height(rems(2.))
                                 .font_semibold(),
@@ -204,9 +212,11 @@ impl Knowledge {
                             .child(motion::slot(saved, |_| {
                                 div().child("Saved").into_any_element()
                             })),
-                    ),
+                    )
+                    .child(self.render_tools(doc, page, palette, window, cx)),
             )
             .child(self.render_properties(doc, page, palette, window, cx))
+            .child(self.render_conflict(palette, window, cx))
             .child(motion::band(notes, |note| {
                 div()
                     .text_sm()
@@ -216,7 +226,66 @@ impl Knowledge {
                     .into_any_element()
             }))
             .child(div().h_px().bg(palette.border))
-            .child(self.render_body(doc, page, palette, window, cx))
+            .child(self.render_main(doc, page, palette, window, cx))
+    }
+
+    fn render_tools(
+        &self,
+        doc: &Doc,
+        page: &Page,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self
+            .history
+            .as_ref()
+            .is_some_and(|history| history.key == doc.key);
+        let more = self.doc_menu(doc.key.clone(), cx);
+        let lock = motion::presence(
+            SharedString::from(format!("kg-lock/{}", doc.key)),
+            self.archived(&doc.key).then_some(()),
+            window,
+            cx,
+        );
+        let muted = palette.muted;
+
+        h_flex()
+            .flex_none()
+            .gap_0p5()
+            .items_center()
+            .child(motion::slot(lock, |_| {
+                div()
+                    .px_1()
+                    .text_color(muted)
+                    .child(Icon::new(IconName::Lock).xsmall())
+                    .into_any_element()
+            }))
+            .child(self.render_toc(page, window, cx))
+            .child(
+                div()
+                    .relative()
+                    .rounded_lg()
+                    .child(motion::highlight("kg-history-on", open, palette.selected))
+                    .child(
+                        Button::new("kg-history")
+                            .ghost()
+                            .small()
+                            .touch()
+                            .icon(Icon::new(IconName::RotateCcwClock))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
+                    ),
+            )
+            .child(
+                Button::new("kg-more")
+                    .ghost()
+                    .small()
+                    .touch()
+                    .icon(Icon::new(IconName::Ellipsis))
+                    .cursor_pointer()
+                    .dropdown(Anchor::TopRight, more),
+            )
     }
 
     fn render_properties(
@@ -573,159 +642,6 @@ impl Knowledge {
         .keys(keys)
         .opened(opened)
     }
-
-    fn render_body(
-        &self,
-        doc: &Doc,
-        page: &Page,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let blocks: Vec<(u64, (Block, bool))> = page
-            .body
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| {
-                let loose = index > 0 && page.body.blocks[index - 1].gap.contains("\n\n");
-                (block.id, (block.clone(), loose))
-            })
-            .collect();
-        let phases = motion::presence_list(
-            SharedString::from(format!("kg-blocks/{}", doc.key)),
-            blocks,
-            window,
-            cx,
-        );
-
-        v_flex()
-            .w_full()
-            .text_size(rems(BODY))
-            .children(phases.iter().map(|phase| {
-                let (block, loose) = &phase.value;
-                let gap = if *loose { rems(0.75) } else { rems(0.25) };
-                let element = self.render_block(doc, page, block, palette, window, cx);
-                motion::row(phase, div().w_full().pt(gap).child(element))
-            }))
-            .child(
-                div()
-                    .id("kg-body-end")
-                    .w_full()
-                    .h(rems(4.))
-                    .cursor_text()
-                    .on_click(cx.listener(|this, _, window, cx| this.append_block(window, cx))),
-            )
-    }
-
-    fn render_block(
-        &self,
-        doc: &Doc,
-        page: &Page,
-        block: &Block,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = block.id;
-        let active = page.active == Some(id);
-        let level = blocks::heading(&block.text);
-        let (scale, line) = level.map_or((1., LINE), metrics);
-        let size = rems(BODY * scale);
-        let height = rems(BODY * scale * line);
-        let phases = motion::presence(
-            SharedString::from(format!("kg-block-mode/{}/{id}", doc.key)),
-            Some(active),
-            window,
-            cx,
-        );
-        let editor = page.editor.clone();
-        let text = block.text.clone();
-        let markdown = store::linked_markdown(&text, |id| self.doc(id).map(|d| d.title.clone()));
-        let print = fingerprint(&text);
-        let highlight = palette.hover;
-        let scroll = smooth::smooth(
-            SharedString::from(format!("kg-doc-scroll/{}", doc.key)),
-            window,
-            cx,
-        );
-        let reveal = page.reveal.clone();
-
-        motion::band(phases, |editing| {
-            if *editing {
-                let reveal = reveal.clone();
-                let scroll = scroll.clone();
-                div()
-                    .relative()
-                    .mx(px(-4.))
-                    .rounded_md()
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                if reveal.replace(false) {
-                                    scroll.reveal_bounds(bounds, px(48.));
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .child(motion::highlight(
-                        SharedString::from(format!("kg-block-lit/{id}")),
-                        true,
-                        highlight.opacity(0.5),
-                    ))
-                    .capture_action(cx.listener(Self::split_block))
-                    .capture_action(cx.listener(Self::join_block))
-                    .capture_action(cx.listener(Self::step_up))
-                    .capture_action(cx.listener(Self::step_down))
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        this.commit(cx);
-                        window.blur(cx);
-                        cx.stop_propagation();
-                    }))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.commit(cx)))
-                    .child(
-                        Textarea::new(&editor)
-                            .appearance(false)
-                            .xsmall()
-                            .text_size(size)
-                            .line_height(relative(line))
-                            .when(level.is_some(), |area| {
-                                area.font_weight(FontWeight::SEMIBOLD)
-                            }),
-                    )
-                    .into_any_element()
-            } else {
-                let shown = if text.trim().is_empty() {
-                    div().h(height).into_any_element()
-                } else {
-                    TextView::markdown(
-                        SharedString::from(format!("kg-block/{}/{id}/{print:x}", doc.key)),
-                        markdown.clone(),
-                    )
-                    .w_full()
-                    .line_height(relative(LINE))
-                    .selectable(false)
-                    .scrollable(false)
-                    .on_link_click(|url, _, _, cx| open_link(url, cx))
-                    .into_any_element()
-                };
-
-                div()
-                    .id(SharedString::from(format!("kg-block-hit/{id}")))
-                    .w_full()
-                    .cursor_text()
-                    .child(shown)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.activate(id, None, window, cx)),
-                    )
-                    .into_any_element()
-            }
-        })
-        .into_any_element()
-    }
 }
 
 #[derive(Clone)]
@@ -761,7 +677,7 @@ impl Still {
                 (block.id, text, loose)
             })
             .collect();
-        let title = value(&page.title);
+        let title = page.title.read(cx).value().to_string();
 
         Self {
             key: doc.key.clone(),
@@ -781,18 +697,7 @@ impl Still {
     }
 }
 
-fn metrics(level: usize) -> (f32, f32) {
-    match level {
-        1 => (1.8, 1.25),
-        2 => (4. / 3., 1.35),
-        3 => (17. / 15., 1.35),
-        4 => (1., 1.35),
-        5 => (14. / 15., 1.35),
-        _ => (13. / 15., 1.35),
-    }
-}
-
-fn fingerprint(text: &str) -> u64 {
+pub(super) fn fingerprint(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
 
@@ -839,7 +744,7 @@ fn removable(
         .into_any_element()
 }
 
-fn author(actor: &Actor, palette: &Palette) -> Div {
+pub(super) fn author(actor: &Actor, palette: &Palette) -> Div {
     let mark = match actor {
         Actor::Human { .. } => div().flex().child(
             Icon::new(IconName::User)
@@ -856,7 +761,7 @@ fn author(actor: &Actor, palette: &Palette) -> Div {
         .child(SharedString::from(actor.label()))
 }
 
-fn ago(stamp: &str) -> String {
+pub(super) fn ago(stamp: &str) -> String {
     let Ok(at) = stamp.parse::<jiff::Timestamp>() else {
         return stamp.to_owned();
     };

@@ -20,6 +20,7 @@ use crate::autoscroll::Autoscroll;
 use crate::menu::{self, Dropdown};
 use crate::settings::{Group, Settings, Show};
 use crate::style::{Palette, badge};
+use crate::touch::Touch;
 use crate::{motion, smooth, spawn};
 
 #[derive(PartialEq)]
@@ -462,6 +463,7 @@ impl Workspace {
         Button::new(id)
             .ghost()
             .when(small, |button| button.xsmall())
+            .when(!small, Touch::touch)
             .icon(Icon::new(IconName::ListFilter))
             .selected(show != Show::All || group != Group::Device)
             .tooltip("Filter and group")
@@ -752,7 +754,7 @@ fn session_menu(
                     let _ = pin_view.update(cx, |this, cx| this.toggle_pin(device, &pin_entry, cx));
                 }),
         )
-        .when(local, |popup| {
+        .when(local && entry.remote.is_none(), |popup| {
             popup.item(
                 PopupMenuItem::new("Open folder")
                     .icon(IconName::FolderOpen)
@@ -762,7 +764,10 @@ fn session_menu(
         .item(menu::copy(
             "Copy folder path",
             IconName::Copy,
-            entry.cwd.display().to_string(),
+            entry.remote.as_ref().map_or_else(
+                || entry.cwd.display().to_string(),
+                |workspace| format!("{}:{}", workspace.label(), workspace.root),
+            ),
         ))
         .item(menu::copy(
             "Copy session ID",
