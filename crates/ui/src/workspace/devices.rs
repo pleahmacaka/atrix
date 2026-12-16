@@ -5,12 +5,14 @@ use atrix_client::{Member, Remote, SessionEntry};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputEvent;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, SharedString, Window, div, px};
+use gpui_kit::{Context, SharedString, Window, div, rems};
 
-use super::{Page, Workspace};
+use super::{MOBILE, Page, Workspace};
 use crate::compose::Place;
+use crate::compose::mark::Logo;
 use crate::style::Palette;
 use crate::{Profile, Scanner, mention, menu, motion, spawn};
 
@@ -19,6 +21,12 @@ const RETRY: Duration = Duration::from_secs(2);
 const RETRIES: u32 = 5;
 
 const UNREACHABLE: &str = "Cannot reach this device. Make sure Atrix is running on it.";
+
+#[derive(Clone, PartialEq)]
+pub(super) enum SetupNote {
+    Connecting,
+    Failure(SharedString),
+}
 
 #[derive(Clone)]
 pub(super) enum Listing {
@@ -101,13 +109,14 @@ impl Workspace {
     pub(super) fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.link.read(cx).value().to_string();
         if !Remote::is_link(&text) {
-            self.setup_note =
-                Some("This link is not valid. Copy it again from the desktop app.".into());
+            self.setup_note = Some(SetupNote::Failure(
+                "This link is not valid. Copy it again from the desktop app.".into(),
+            ));
             cx.notify();
             return;
         }
 
-        self.setup_note = Some("Connecting".into());
+        self.setup_note = Some(SetupNote::Connecting);
         cx.notify();
 
         let resolved = spawn(cx, async move { Remote::resolve(&text).await });
@@ -123,6 +132,7 @@ impl Workspace {
                         save(&remote);
                     }
                     this.setup_note = None;
+                    this.setup_manual = false;
                     this.remote = Some(remote);
                     this.devices.clear();
                     this.refresh(cx);
@@ -130,7 +140,7 @@ impl Workspace {
                 }
                 Err(error) => {
                     log::warn!("cannot connect: {error:#}");
-                    this.setup_note = Some(failure(&error).into());
+                    this.setup_note = Some(SetupNote::Failure(failure(&error).into()));
                     cx.notify();
                 }
             });
@@ -163,11 +173,11 @@ impl Workspace {
                 Ok(None) => {}
                 Err(error) => {
                     log::warn!("cannot scan a QR code: {error}");
-                    let note = Some("Cannot start the QR scanner. Paste the link instead.".into());
+                    let text = "Cannot start the QR scanner. Paste the link instead.";
                     if setup {
-                        this.setup_note = note;
+                        this.setup_note = Some(SetupNote::Failure(text.into()));
                     } else {
-                        this.pairing_note = note;
+                        this.pairing_note = Some(text.into());
                     }
                     cx.notify();
                 }
@@ -196,7 +206,10 @@ impl Workspace {
         });
         cx.spawn(async move |this, cx| {
             let note = match paired.await {
-                Ok(Ok(())) => "Device added",
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |this, _| this.adding_device = false);
+                    "Device added"
+                }
                 Ok(Err(error)) => {
                     log::warn!("cannot add device: {error:#}");
                     failure(&error)
@@ -455,106 +468,50 @@ impl Workspace {
     ) -> impl IntoElement {
         let palette = Palette::of(cx);
         let scanner = cx.has_global::<Scanner>();
+        let reduce = cx.reduce_motion();
         let notes = motion::presence("setup-note", self.setup_note.clone(), window, cx);
-        let step = |n: &'static str, text: &'static str| {
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(
-                    div()
-                        .flex_none()
-                        .size_6()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(palette.raised)
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(n),
-                )
-                .child(div().text_sm().child(text))
-        };
+        let mode = motion::presence("setup-mode", Some(self.setup_manual), window, cx);
 
-        v_flex()
-            .size_full()
-            .px_6()
-            .py_8()
-            .gap_6()
-            .bg(palette.panel)
-            .child(motion::rise(
+        let body = motion::blend(mode, |manual| {
+            if !*manual {
                 v_flex()
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .size_16()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_2xl()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.raised)
-                            .child(Icon::new(IconName::MonitorSmartphone).size_8()),
-                    )
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_semibold()
-                            .child("Connect to your desktop"),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_3()
-                            .pt_2()
-                            .child(step("1", "Open Atrix on your desktop."))
-                            .child(step("2", "Go to Settings, then Sync."))
-                            .child(step(
-                                "3",
-                                if scanner {
-                                    "Scan the QR code shown there."
-                                } else {
-                                    "Copy the device link and paste it below."
-                                },
-                            )),
-                    ),
-                "setup-intro",
-            ))
-            .child(
-                v_flex()
-                    .flex_none()
+                    .w_full()
                     .gap_3()
                     .when(scanner, |column| {
-                        column
-                            .child(
-                                Button::new("scan")
-                                    .primary()
-                                    .large()
-                                    .h_12()
-                                    .icon(Icon::new(IconName::ScanQrCode))
-                                    .label("Scan QR code")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.scan(true, window, cx)
-                                    })),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(div().flex_1().h(px(1.)).bg(palette.border))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted)
-                                            .child("or paste the device link"),
-                                    )
-                                    .child(div().flex_1().h(px(1.)).bg(palette.border)),
-                            )
+                        column.child(
+                            Button::new("scan")
+                                .primary()
+                                .large()
+                                .h_12()
+                                .w_full()
+                                .icon(Icon::new(IconName::ScanQrCode))
+                                .label("Scan QR code")
+                                .cursor_pointer()
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.scan(true, window, cx)),
+                                ),
+                        )
                     })
+                    .child(
+                        Button::new("enter-code")
+                            .outline()
+                            .large()
+                            .h_12()
+                            .w_full()
+                            .icon(Icon::new(IconName::Link))
+                            .label("Enter code")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.setup_manual = true;
+                                this.link.update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .gap_3()
                     .child(
                         h_flex()
                             .gap_2()
@@ -576,16 +533,58 @@ impl Workspace {
                                     ),
                             ),
                     )
-                    .when(!notes.is_empty(), |column| {
-                        column.child(motion::band(notes, |message| {
-                            div()
-                                .text_sm()
-                                .text_color(palette.danger)
-                                .child(message.clone())
-                                .into_any_element()
-                        }))
-                    }),
-            )
+                    .child(
+                        Button::new("setup-back")
+                            .ghost()
+                            .icon(Icon::new(IconName::ArrowLeft))
+                            .label("Back")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.setup_manual = false;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
+        });
+        let body = if reduce {
+            body.into_any_element()
+        } else {
+            motion::rise(body, "setup-actions").into_any_element()
+        };
+        let inner = v_flex()
+            .w_full()
+            .max_w(rems(22.))
+            .items_center()
+            .gap_10()
+            .child(Logo::new(if MOBILE { 3.5 } else { 4.5 }))
+            .child(body)
+            .child(motion::band(notes, |note| match note {
+                SetupNote::Connecting => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(Spinner::new().xsmall().color(palette.muted))
+                    .child("Connecting")
+                    .into_any_element(),
+                SetupNote::Failure(message) => div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(palette.danger)
+                    .child(message.clone())
+                    .into_any_element(),
+            }));
+
+        v_flex()
+            .size_full()
+            .bg(palette.panel)
+            .text_color(palette.text)
+            .px_6()
+            .py_8()
+            .items_center()
+            .justify_center()
+            .child(inner)
     }
 }
 

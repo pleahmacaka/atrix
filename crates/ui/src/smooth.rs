@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::panic::Location;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use gpui_kit::component::scroll::Scrollbar;
@@ -28,9 +29,11 @@ const SNAP: f32 = 2.;
 
 const EDGE: f32 = 20.;
 
-thread_local! {
-    static BAND: Cell<Option<f32>> = const { Cell::new(None) };
-}
+const SHADE: f32 = 40.;
+
+static BAND: AtomicU32 = AtomicU32::new(NO_BAND);
+
+const NO_BAND: u32 = u32::MAX;
 
 pub fn ease(pending: Pixels) -> Pixels {
     if pending.abs() < px(SNAP) {
@@ -46,7 +49,10 @@ fn smoothstep(x: f32) -> f32 {
 }
 
 pub fn fade(bounds: Bounds<Pixels>, clip: Bounds<Pixels>) -> f32 {
-    let band = BAND.get().unwrap_or(FADE);
+    let band = match BAND.load(Ordering::Relaxed) {
+        NO_BAND => FADE,
+        bits => f32::from_bits(bits),
+    };
     let span = bounds.size.height.min(px(band));
     if span <= px(0.) {
         return 1.;
@@ -316,18 +322,16 @@ impl<E: Element> Element for Scroll<E> {
         cx: &mut App,
     ) {
         let band = if self.surface.a < 1. { EDGE } else { 0. };
-        let outer = BAND.replace(Some(band));
+        let outer = BAND.swap(band.to_bits(), Ordering::Relaxed);
         self.element
             .paint(id, inspector_id, bounds, layout, inner, window, cx);
-        BAND.set(outer);
+        BAND.store(outer, Ordering::Relaxed);
 
         let offset = self.track.offset();
         let rest = self.track.max() - offset;
-        let edge = px(EDGE).min(bounds.size.height / 2.);
-        let shade = |strength: f32| {
-            self.surface
-                .opacity(self.surface.a * strength.clamp(0., 1.))
-        };
+        let edge = px(SHADE).min(bounds.size.height / 2.);
+        let surface = self.surface;
+        let shade = |strength: f32| surface.opacity(strength.clamp(0., 1.) * surface.a);
         let top = shade(offset / edge);
         let bottom = shade(rest / edge);
         if top.a > 0. {

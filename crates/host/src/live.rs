@@ -56,16 +56,41 @@ fn claude_live(dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-pub(crate) fn end_agent(session: &str) {
+fn agents_of(session: &str) -> Vec<sysinfo::Pid> {
     let Some(home) = std::env::home_dir() else {
-        return;
+        return Vec::new();
     };
-    let agents: Vec<sysinfo::Pid> = crate::profiles::homes("claude-code", &home, ".claude")
+
+    crate::profiles::homes("claude-code", &home, ".claude")
         .iter()
         .flat_map(|root| claude_records(&root.join("sessions")))
         .filter(|(_, id)| id == session)
         .map(|(pid, _)| pid)
-        .collect();
+        .collect()
+}
+
+pub(crate) fn foreign(session: &str) -> bool {
+    let agents = agents_of(session);
+    if agents.is_empty() {
+        return false;
+    }
+    let Ok(mut system) = sysinfo::System::new() else {
+        return false;
+    };
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+
+    let me = sysinfo::Pid::from_u32(std::process::id());
+    agents.into_iter().any(|agent| {
+        system.process(agent).is_some() && !ancestors(&system, agent).any(|pid| pid == me)
+    })
+}
+
+pub(crate) fn end_agent(session: &str) {
+    let agents = agents_of(session);
     if agents.is_empty() {
         return;
     }

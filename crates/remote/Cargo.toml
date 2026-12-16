@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-atrix-client = { version = "0.4.6", path = "../client" }
+atrix-client = { version = "0.4.7", path = "../client" }
 base64 = "0.23.1"
 dirs = "7.0.0"
 futures-util = "0.3.34"

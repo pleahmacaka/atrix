@@ -3,15 +3,20 @@ use std::time::{Duration, Instant};
 use agent_client_protocol::v1::schema::ToolCallStatus;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, SharedString, Window, div, list, px, relative, rems};
+use gpui_kit::{
+    AnyElement, App, Context, Div, ElementId, ObjectFit, SharedString, Window, div, img, list, px,
+    relative, rems,
+};
 
 use super::subagents::relayed;
+use super::tool::work;
 use super::{Chat, rail};
 use crate::style::Palette;
 use crate::transcript::{Item, Tidy, tidy};
@@ -40,8 +45,8 @@ impl Chat {
 
         while start < items.len() {
             let mut end = start;
-            if matches!(items[start], Item::Tool { .. }) {
-                while end + 1 < items.len() && matches!(items[end + 1], Item::Tool { .. }) {
+            if work(&items[start]) {
+                while end + 1 < items.len() && work(&items[end + 1]) {
                     end += 1;
                 }
             }
@@ -78,7 +83,7 @@ impl Chat {
         self.refind();
     }
 
-    fn disclosure(
+    pub(super) fn disclosure(
         &self,
         index: usize,
         icon: Option<IconName>,
@@ -139,7 +144,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let items = &self.transcript.items;
-        let mut index = start;
+        let index = start;
         let Some(item) = items.get(index) else {
             return div().into_any_element();
         };
@@ -187,17 +192,40 @@ impl Chat {
                         .into_any_element()
                 }));
 
+                let pictures = self.transcript.images.get(&index).cloned();
+                let pictures = pictures.map(|pictures| {
+                    h_flex().w_full().flex_wrap().gap_1p5().children(
+                        pictures.into_iter().enumerate().map(|(n, image)| {
+                            let id = (index << 8) + n;
+                            div()
+                                .id(("sent-image", id))
+                                .size(rems(5.))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.raised)
+                                .cursor_pointer()
+                                .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.view(id, image.clone(), cx);
+                                }))
+                        }),
+                    )
+                });
+
                 h_flex()
                     .justify_end()
                     .child(
                         v_flex()
                             .id(("user", index))
+                            .children(pictures)
                             .context_menu(menu::copy_message(body.clone()))
                             .max_w(relative(0.8))
                             .items_end()
                             .gap_1p5()
                             .px_3()
-                            .py_2()
+                            .py_1p5()
                             .rounded_xl()
                             .bg(palette.bubble)
                             .when(!chips.is_empty(), |bubble| {
@@ -217,68 +245,9 @@ impl Chat {
                 .context_menu(menu::copy_message(text.clone()))
                 .w_full()
                 .min_w_0()
-                .child(
-                    TextView::markdown(("agent", index), text.clone())
-                        .w_full()
-                        .line_height(relative(1.6))
-                        .selectable(true)
-                        .scrollable(false),
-                )
+                .child(prose(("agent", index), text, cx))
                 .into_any_element(),
-            Item::Thought(text) => {
-                let open = self.open.contains(&index);
-                let body = motion::presence(("thought", index), open.then_some(()), window, cx);
-                let size = rems(0.8125 * self.scales.1);
-                let text = SharedString::from(text.trim().to_owned());
-
-                v_flex()
-                    .gap_2()
-                    .child(self.disclosure(
-                        index,
-                        Some(IconName::Brain),
-                        "Thought".into(),
-                        palette,
-                        window,
-                        cx,
-                    ))
-                    .children(body.iter().map(|phase| {
-                        motion::row(
-                            phase,
-                            div()
-                                .pl_6()
-                                .text_size(size)
-                                .text_color(palette.muted)
-                                .child(text.clone()),
-                        )
-                    }))
-                    .into_any_element()
-            }
-            Item::Tool { .. } => {
-                while index + 1 < items.len() && matches!(items[index + 1], Item::Tool { .. }) {
-                    index += 1;
-                }
-                let tools = &items[start..=index];
-                let open = self.open.contains(&start);
-                let label = if tools.len() == 1 {
-                    "Used 1 tool".to_owned()
-                } else {
-                    format!("Used {} tools", tools.len())
-                };
-                let body = motion::presence(("tools", start), open.then_some(()), window, cx);
-                let body: Vec<AnyElement> = body
-                    .iter()
-                    .map(|phase| {
-                        let rows = self.render_tools(start, tools, palette, window, cx);
-                        motion::row(phase, v_flex().gap_2().children(rows))
-                    })
-                    .collect();
-
-                v_flex()
-                    .gap_2()
-                    .child(self.disclosure(start, None, label, palette, window, cx))
-                    .children(body)
-                    .into_any_element()
-            }
+            Item::Thought(_) | Item::Tool { .. } => self.render_work(start, palette, window, cx),
             Item::Permission { .. } | Item::Question { .. } => {
                 let waiting = self.pending() == Some(index);
                 let phases = motion::presence(("ask-row", index), Some(waiting), window, cx);
@@ -317,8 +286,8 @@ impl Chat {
 
         let row = self
             .lane(div())
-            .when(apart, |row| row.pb_5())
-            .when(!apart, |row| row.pb_2p5())
+            .when(apart, |row| row.pb_4())
+            .when(!apart, |row| row.pb_2())
             .when(ix == 0, |row| row.pt_4())
             .child(
                 div()
@@ -342,12 +311,9 @@ impl Chat {
 
     fn render_working(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let label = self.transcript.running.then(|| {
-            let elapsed = self
-                .started
-                .map_or(Duration::ZERO, |started| started.elapsed());
             (
                 (),
-                SharedString::from(format!("Working {}", clock(elapsed))),
+                SharedString::from(format!("Working {}", clock(self.worked()))),
             )
         });
         let phases = motion::presence_by("working", label, window, cx);
@@ -367,21 +333,24 @@ impl Chat {
                 .child(title.clone())
                 .into_any_element()
         });
-        let line = self.lane(div()).children(phases.first().map(|phase| {
-            motion::row(
-                phase,
-                h_flex()
-                    .pb_5()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(ShimmerText::new(phase.value.clone())),
-                    )
-                    .child(tool.min_w_0().overflow_hidden()),
-            )
-        }));
+        let line = self
+            .lane(div())
+            .children(phases.first().map(|phase| {
+                motion::row(
+                    phase,
+                    h_flex()
+                        .pb_5()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(ShimmerText::new(phase.value.clone())),
+                        )
+                        .child(tool.min_w_0().overflow_hidden()),
+                )
+            }))
+            .children(self.render_background(window, cx));
 
         h_flex()
             .w_full()
@@ -419,19 +388,22 @@ impl Chat {
                         .size_full()
                         .relative()
                         .text_size(size)
-                        .child(smooth::scroll(
-                            "transcript-scroll",
-                            self.list.clone(),
-                            list(
+                        .child(
+                            smooth::scroll(
+                                "transcript-scroll",
                                 self.list.clone(),
-                                cx.processor(|this, ix: usize, window, cx| {
-                                    this.render_row(ix, window, cx)
-                                }),
+                                list(
+                                    self.list.clone(),
+                                    cx.processor(|this, ix: usize, window, cx| {
+                                        this.render_row(ix, window, cx)
+                                    }),
+                                )
+                                .size_full(),
+                                window,
+                                cx,
                             )
-                            .size_full(),
-                            window,
-                            cx,
-                        ))
+                            .surface(gpui_kit::black().opacity(0.)),
+                        )
                         .into_any_element()
                 }
             },
@@ -445,6 +417,34 @@ pub(super) fn clock(elapsed: Duration) -> String {
         format!("{seconds}s")
     } else {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
+    }
+}
+
+pub(super) fn prose(id: impl Into<ElementId>, text: &str, cx: &App) -> TextView {
+    let theme = cx.theme();
+    let style = TextViewStyle {
+        paragraph_gap: rems(0.5),
+        highlight_theme: theme.highlight_theme.clone(),
+        is_dark: theme.is_dark(),
+        ..TextViewStyle::default()
+    };
+
+    TextView::markdown(id, super::tilde::literal(text))
+        .style(style)
+        .w_full()
+        .line_height(relative(1.5))
+        .selectable(true)
+        .scrollable(false)
+}
+
+pub(super) fn took(elapsed: Duration) -> String {
+    let millis = elapsed.as_millis();
+    if millis < 1000 {
+        format!("{millis}ms")
+    } else if millis < 60_000 {
+        format!("{:.1}s", elapsed.as_secs_f32())
+    } else {
+        clock(elapsed)
     }
 }
 

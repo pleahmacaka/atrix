@@ -78,13 +78,6 @@ pub fn below(trigger: Bounds<Pixels>) -> (Anchor, Point<Pixels>) {
     )
 }
 
-pub fn above(trigger: Bounds<Pixels>) -> (Anchor, Point<Pixels>) {
-    (
-        Anchor::BottomLeft,
-        Point::new(trigger.left(), trigger.top() - px(4.)),
-    )
-}
-
 fn open(
     state: &Entity<State>,
     place: &Place,

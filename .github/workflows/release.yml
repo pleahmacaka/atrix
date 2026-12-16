@@ -99,7 +99,7 @@ jobs:
           bundle="$RUNNER_TEMP/bundle"
           mkdir "$bundle"
           cp target/release/atrix apps/desktop/atrix.desktop "$bundle"
-          cp apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png "$bundle/atrix.png"
+          cp apps/desktop/atrix.png "$bundle/atrix.png"
           archive="atrix-$TAG-x86_64-unknown-linux-gnu.tar.gz"
           tar -czf "$archive" -C "$bundle" atrix atrix.desktop atrix.png
           gh release upload "$TAG" "$archive"
@@ -132,8 +132,17 @@ jobs:
           cargo ndk -t arm64-v8a -P 26 -o apps/mobile/android/app/src/main/jniLibs build --release --locked -p atrix-mobile
       - if: env.TAGGED == 'true'
         working-directory: apps/mobile/android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ATRIX_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ATRIX_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ATRIX_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          ./gradlew.bat assembleDebug -Pabis=arm64-v8a
+          if ($env:KEYSTORE_BASE64) {
+            $env:ATRIX_KEYSTORE = "$env:RUNNER_TEMP\atrix.jks"
+            [IO.File]::WriteAllBytes($env:ATRIX_KEYSTORE, [Convert]::FromBase64String($env:KEYSTORE_BASE64))
+          }
+          ./gradlew.bat assembleDebug -Pabis=arm64-v8a "-PappVersion=$env:TAG"
           $apk = "atrix-$env:TAG-android-arm64.apk"
           Move-Item app/build/outputs/apk/debug/app-debug.apk $apk
           gh release upload $env:TAG $apk

@@ -10,22 +10,21 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Icon, Sizable, ThemeStyled, h_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClipboardEntry, ClipboardItem, Context, Div, ExternalPaths, Image, ImageFormat,
-    ObjectFit, PathPromptOptions, SharedString, Window, div, img, px, rems,
+    ObjectFit, PathPromptOptions, SharedString, Window, div, img, rems,
 };
 use serde::{Deserialize, Serialize};
 
 use super::Chat;
-use crate::pop::{self, Pop};
 use crate::style::Palette;
 use crate::{compose, mention};
 
 const ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024;
 
-const PREVIEW: f32 = 320.;
+const THUMB: f32 = 4.;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Attachment {
@@ -39,7 +38,7 @@ pub struct Attachment {
 
 impl Attachment {
     pub(super) fn new(id: usize, tag: String, name: String, block: ContentBlock) -> Self {
-        let preview = preview(&block);
+        let preview = crate::transcript::picture(&block);
         Self {
             id,
             tag,
@@ -233,77 +232,75 @@ struct Chip {
 
 fn chip(chip: &Chip, palette: &Palette, cx: &Context<Chat>) -> Div {
     let id = chip.id;
-    let label = match &chip.harness {
-        Some(harness) => mention::chip(harness, chip.name.clone(), palette),
-        None => file_chip(chip, palette),
-    };
-    let label = match &chip.preview {
-        Some(image) => {
-            let image = image.clone();
-            Pop::new(
-                SharedString::from(format!("preview-{id}")),
-                Button::new(("preview", id))
-                    .ghost()
-                    .xsmall()
-                    .cursor_pointer()
-                    .child(label),
-                pop::above,
-                move |_, _, cx| {
-                    div()
-                        .p_1()
-                        .popover_style(cx)
-                        .child(
-                            img(image.clone())
-                                .max_w(px(PREVIEW))
-                                .max_h(px(PREVIEW))
-                                .rounded_md()
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .into_any_element()
-                },
-            )
-            .into_any_element()
-        }
-        None => label.pl_1().into_any_element(),
-    };
+    let close = Button::new(("detach", id)).on_click(cx.listener(move |this, _, window, cx| {
+        cx.stop_propagation();
+        this.detach(id, window, cx);
+    }));
 
-    let close = Button::new(("detach", id))
-        .on_click(cx.listener(move |this, _, window, cx| this.detach(id, window, cx)));
+    match (&chip.harness, &chip.preview) {
+        (Some(harness), _) => compose::chip(
+            mention::chip(harness, chip.name.clone(), palette).pl_1(),
+            close,
+            palette,
+        ),
+        (None, Some(image)) => thumb(id, image.clone(), close, palette, cx),
+        (None, None) => compose::chip(file_chip(chip, palette).pl_1(), close, palette),
+    }
+}
 
-    compose::chip(label, close, palette)
+fn thumb(
+    id: usize,
+    image: Arc<Image>,
+    close: Button,
+    palette: &Palette,
+    cx: &Context<Chat>,
+) -> Div {
+    let picture = div()
+        .id(("thumb", id))
+        .relative()
+        .size(rems(THUMB))
+        .rounded_lg()
+        .overflow_hidden()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.bubble)
+        .cursor_pointer()
+        .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            div()
+                .absolute()
+                .top_0p5()
+                .right_0p5()
+                .rounded_md()
+                .bg(palette.raised.opacity(0.85))
+                .child(
+                    close
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X))
+                        .cursor_pointer(),
+                ),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.view(id, image.clone(), cx)));
+
+    div().child(picture)
 }
 
 fn file_chip(chip: &Chip, palette: &Palette) -> Div {
     h_flex()
         .gap_1p5()
         .text_sm()
-        .child(match &chip.preview {
-            Some(image) => img(image.clone())
-                .size(rems(1.))
-                .rounded_sm()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => Icon::new(IconName::Paperclip)
+        .child(
+            Icon::new(IconName::Paperclip)
                 .size_3p5()
-                .text_color(palette.muted)
-                .into_any_element(),
-        })
+                .text_color(palette.muted),
+        )
         .child(
             div()
                 .text_color(palette.muted)
                 .child(SharedString::from(format!("#{}", chip.id))),
         )
         .child(div().max_w(rems(14.)).truncate().child(chip.name.clone()))
-}
-
-fn preview(block: &ContentBlock) -> Option<Arc<Image>> {
-    let ContentBlock::Image(image) = block else {
-        return None;
-    };
-    let format = ImageFormat::from_mime_type(&image.mime_type)?;
-    let bytes = STANDARD.decode(&image.data).ok()?;
-
-    Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
 pub fn files(paths: &ExternalPaths) -> Vec<Source> {

@@ -26,7 +26,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-            InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+            InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } => this.send(*secondary, window, cx),
             InputEvent::Focus => this.recent(cx),
             InputEvent::Change => {
                 this.slash.reset();
@@ -45,7 +48,7 @@ impl Chat {
         [
             cx.observe(mic, |_, _, cx| cx.notify()),
             cx.subscribe_in(mic, window, |this, _, _: &MicEvent, window, cx| {
-                this.send(window, cx)
+                this.send(false, window, cx)
             }),
         ]
     }

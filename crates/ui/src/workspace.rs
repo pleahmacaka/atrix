@@ -12,12 +12,17 @@ mod pairing;
 mod panes;
 mod pip;
 mod preferences;
+mod privacy;
+mod profile;
 mod profiles;
+mod rail;
 mod recognition;
+mod release;
 mod sessions;
 mod shelf;
 mod sidebar;
 mod skills;
+mod tabs;
 mod titlebar;
 mod upgrade;
 mod voice;
@@ -91,6 +96,9 @@ pub struct Workspace {
     generation: usize,
     page: Page,
     panes: Vec<Vec<Pane>>,
+    tabs: Vec<Entity<Chat>>,
+    preview: Option<EntityId>,
+    tab_moved: Option<(EntityId, std::time::Instant)>,
     active: Option<EntityId>,
     drop_zone: Option<(Option<EntityId>, Zone)>,
     sidebar: bool,
@@ -104,7 +112,9 @@ pub struct Workspace {
     device_link: Entity<InputState>,
     list: UniformListScrollHandle,
     pairing_note: Option<SharedString>,
-    setup_note: Option<SharedString>,
+    adding_device: bool,
+    setup_note: Option<devices::SetupNote>,
+    setup_manual: bool,
     section_open: bool,
     settings_filter: Entity<InputState>,
     seen: Seen,
@@ -216,6 +226,7 @@ impl Workspace {
                     .update(cx, |state, cx| state.set_value(effective, window, cx));
             }),
             cx.observe_global::<crate::inbox::Inbox>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::privacy::Sharing>(|_, cx| cx.notify()),
             cx.observe_global_in::<crate::mention::Sessions>(window, |this, window, cx| {
                 this.follow_mention(window, cx);
             }),
@@ -245,6 +256,9 @@ impl Workspace {
             generation: 0,
             page: Page::Home,
             panes: Vec::new(),
+            tabs: Vec::new(),
+            preview: None,
+            tab_moved: None,
             active: None,
             drop_zone: None,
             sidebar: true,
@@ -258,7 +272,9 @@ impl Workspace {
             device_link,
             list: UniformListScrollHandle::new(),
             pairing_note: None,
+            adding_device: false,
             setup_note: None,
+            setup_manual: false,
             section_open: false,
             settings_filter,
             seen: Seen::load(cx.global::<Profile>().data_dir.as_ref()),
@@ -389,10 +405,14 @@ impl Workspace {
                     }
                 }
                 ComposeEvent::Started(device, entry, text, mentions) => {
+                    let top = compose.read(cx).card_top();
                     compose.update(cx, |compose, cx| compose.clear(window, cx));
                     this.select(*device, (**entry).clone(), window, cx);
                     if let Page::Chat(chat) = &this.page {
                         chat.update(cx, |chat, cx| {
+                            if let Some(top) = top {
+                                chat.launch(top, cx);
+                            }
                             chat.queue(text.clone(), mentions.clone(), cx)
                         });
                     }
@@ -590,6 +610,7 @@ impl Workspace {
             root
         } else {
             root.child(self.render_title_bar(window, cx))
+                .child(release::guard(window, cx))
         };
 
         if let Some(state) = self.autoscroll.as_mut() {
@@ -597,6 +618,7 @@ impl Workspace {
         }
         let root = root
             .children(autoscroll::overlay(
+                "autoscroll",
                 self.autoscroll.as_ref(),
                 cx.entity().downgrade(),
                 |this| &mut this.autoscroll,
@@ -644,19 +666,23 @@ impl Workspace {
         let palette = Palette::of(cx);
         let current = Some((discriminant(&self.page), self.page.clone()));
         let pages = motion::presence_by("page", current, window, cx);
+        let (veil_sidebar, veil_content) = privacy::veiled(cx);
 
         if !wide {
             let deeper = |page: &Page| !matches!(page, Page::Home);
 
             return motion::axis(pages, deeper, |page| {
-                let body = match page {
-                    Page::Home => self.render_sidebar(true, palette.panel, window, cx),
-                    _ => self.render_page(page, true, window, cx),
+                let (body, veiled) = match page {
+                    Page::Home => (
+                        self.render_sidebar(true, palette.panel, window, cx),
+                        veil_sidebar,
+                    ),
+                    _ => (self.render_page(page, true, window, cx), veil_content),
                 };
                 div()
                     .size_full()
                     .bg(palette.panel)
-                    .child(body)
+                    .child(privacy::veil("veil-page", veiled, body, window, cx))
                     .into_any_element()
             })
             .into_any_element();
@@ -665,8 +691,35 @@ impl Workspace {
         let page = motion::stage(pages, |page| self.render_stage(page, window, cx));
         let peeking = !self.sidebar && self.peek;
         let peeks = motion::presence("peek", peeking.then_some(()), window, cx);
-        let docked = (self.sidebar || peeks.is_empty())
-            .then(|| self.render_sidebar(false, palette.window, window, cx));
+        let docked = (self.sidebar || peeks.is_empty()).then(|| {
+            let sidebar = self.render_sidebar(false, palette.window, window, cx);
+            div()
+                .size_full()
+                .child(privacy::veil(
+                    "veil-sidebar",
+                    veil_sidebar,
+                    sidebar,
+                    window,
+                    cx,
+                ))
+                .with_spring(
+                    "sidebar-fade",
+                    motion::spring(self.sidebar),
+                    |cell, phase| cell.opacity(phase.0.clamp(0., 1.)),
+                )
+        });
+        let rails = motion::presence("rail", (!self.sidebar).then_some(()), window, cx);
+        let rail = rails.last().map(|phase| {
+            div()
+                .id("rail")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .bottom_0()
+                .opacity(phase.level)
+                .child(self.render_rail(cx))
+        });
         let width = self.sidebar_width;
         let solid = Hsla {
             a: 1.,
@@ -680,11 +733,10 @@ impl Workspace {
                 .occlude()
                 .absolute()
                 .top_0()
-                .left(px(6. + shift))
-                .bottom_1p5()
+                .left(px(shift))
+                .bottom_0()
                 .w(px(width))
-                .rounded_xl()
-                .border_1()
+                .border_r_1()
                 .border_color(palette.border)
                 .bg(solid)
                 .shadow_2xl()
@@ -697,7 +749,10 @@ impl Workspace {
                     }
                     cx.notify();
                 }))
-                .child(self.render_sidebar(false, solid, window, cx))
+                .child({
+                    let sidebar = self.render_sidebar(false, solid, window, cx);
+                    privacy::veil("veil-peek", veil_sidebar, sidebar, window, cx)
+                })
         });
         let edge = self.sidebar.then(|| {
             gpui_kit::base::resize_handle::<SidebarEdge, SidebarEdge>(
@@ -720,13 +775,14 @@ impl Workspace {
                     .relative()
                     .overflow_hidden()
                     .children(docked)
+                    .children(rail)
                     .children(edge)
                     .with_spring(
                         "sidebar",
                         motion::spring(self.sidebar),
                         move |cell, phase| {
                             let open = phase.0.clamp(0., 1.);
-                            cell.w(px(6. + (width - 6.) * open)).opacity(open)
+                            cell.w(px(rail::RAIL + (width - rail::RAIL) * open))
                         },
                     ),
             )
@@ -746,7 +802,13 @@ impl Workspace {
                             .bg(palette.panel)
                             .shadow_lg()
                             .overflow_hidden()
-                            .child(page),
+                            .child(privacy::veil(
+                                "veil-content",
+                                veil_content,
+                                page,
+                                window,
+                                cx,
+                            )),
                         "panel",
                     )),
             )
@@ -757,7 +819,12 @@ impl Workspace {
     fn render_stage(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let composer = self.render_shared_composer(page, window, cx);
         let content = match page {
-            Page::Chat(_) if self.paned() => self.render_panes(window, cx),
+            Page::Chat(_) if self.paned() => div()
+                .size_full()
+                .px_1p5()
+                .pt_1p5()
+                .child(self.render_panes(window, cx))
+                .into_any_element(),
             _ => {
                 let target = match page {
                     Page::Chat(chat) => Some(chat.entity_id()),
@@ -770,14 +837,11 @@ impl Workspace {
             }
         };
 
-        match composer {
-            Some(composer) => v_flex()
-                .size_full()
-                .child(div().flex_1().min_h_0().child(content))
-                .child(composer)
-                .into_any_element(),
-            None => content,
-        }
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().child(content))
+            .children(composer)
+            .into_any_element()
     }
 }
 

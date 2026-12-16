@@ -187,10 +187,21 @@ impl Chat {
                     .bg(palette.raised)
                     .child(
                         h_flex()
+                            .items_start()
                             .gap_2()
                             .font_semibold()
-                            .child(Icon::new(IconName::CircleQuestionMark).size_4())
-                            .child(SharedString::from(message.clone())),
+                            .child(
+                                Icon::new(IconName::CircleQuestionMark)
+                                    .size_4()
+                                    .flex_none()
+                                    .mt_0p5(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(SharedString::from(message.clone())),
+                            ),
                     )
                     .children(self.render_question(id, fields, *answered, palette, window, cx))
                     .into_any_element(),
@@ -365,6 +376,7 @@ impl Chat {
                 .child(mark.flex_none())
                 .child(
                     v_flex()
+                        .flex_1()
                         .min_w_0()
                         .child(SharedString::from(choice.title.clone()))
                         .children(choice.description.clone().map(|text| {

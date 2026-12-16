@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use super::Workspace;
 use super::devices::{Listing, Manage};
-use super::preferences::{Filter, group, label, row};
+use super::preferences::{Filter, group, row};
 use crate::style::Palette;
 use crate::{Profile, Scanner};
 use crate::{menu, motion};
@@ -126,16 +126,35 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| this.show_invite(window, cx))),
         );
 
+        let adding = self.adding_device;
+        let add = row("Add device").child(
+            Button::new("adding-device")
+                .small()
+                .outline()
+                .icon(Icon::new(if adding { IconName::X } else { IconName::Plus }))
+                .label(if adding { "Cancel" } else { "Add" })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.adding_device = !this.adding_device;
+                    if this.adding_device {
+                        this.device_link
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    cx.notify();
+                })),
+        );
+        let admitted = filter.admits("Add device");
+
         v_flex()
             .child(group("sync-pair", pairing, palette, invite, window, cx))
+            .child(group("sync-add", admitted, palette, add, window, cx))
             .child(group(
-                "sync-add",
-                filter.admits("Add device"),
+                "sync-link",
+                admitted && adding,
                 palette,
                 v_flex()
                     .gap_3()
                     .py_3()
-                    .child(label("Add device"))
                     .child(
                         h_flex()
                             .gap_2()

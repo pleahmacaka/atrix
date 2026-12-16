@@ -6,6 +6,7 @@ mod configs;
 mod extensions;
 mod harness;
 mod live;
+mod mirror;
 mod notes;
 mod pairing;
 mod profiles;
@@ -707,6 +708,25 @@ impl Host {
                     .context("no such session")?
             }
         };
+        if live::foreign(&entry.id)
+            && let Some(transcript) = search::transcript(&entry.id)
+        {
+            let mirror = mirror::Mirror {
+                url: link::room_url(&self.rooms, &room),
+                owner: self.owner.clone(),
+                harness: entry.harness.clone(),
+                session: entry.id.clone(),
+                transcript,
+            };
+            let task = tokio::spawn(async move {
+                if let Err(error) = mirror::run(mirror).await {
+                    log::warn!("cannot mirror the session: {error:#}");
+                }
+            });
+            lock(&self.attached).insert(key.clone(), (room.clone(), task));
+
+            return Ok(room);
+        }
 
         let mcp = bot::claim(&self.dir, &mut entry) || lock(&self.channels).contains(key);
         let session = Some(SessionId::new(entry.id));

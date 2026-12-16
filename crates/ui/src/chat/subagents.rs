@@ -9,7 +9,6 @@ use gpui_kit::base::{Selectable, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -77,6 +76,7 @@ pub struct Subagents {
     born: HashMap<usize, Instant>,
     list: ListState,
     poll: Option<Task<()>>,
+    active: bool,
 }
 
 impl Default for Subagents {
@@ -91,6 +91,7 @@ impl Default for Subagents {
             born: HashMap::new(),
             list,
             poll: None,
+            active: false,
         }
     }
 }
@@ -126,7 +127,11 @@ impl Chat {
         }
         match self.disk(&thread.id) {
             Some(disk) => !disk.done,
-            None => thread.running() || (thread.background && self.searching(&thread.id)),
+            None => {
+                self.transcript.running
+                    && (thread.live && thread.running()
+                        || thread.live && thread.background && self.searching(&thread.id))
+            }
         }
     }
 
@@ -168,6 +173,16 @@ impl Chat {
     }
 
     pub(super) fn threads_changed(&mut self, cx: &mut Context<Self>) {
+        let running = self.transcript.running;
+        if !running {
+            self.transcript.threads.finish();
+            if self.subagents.active {
+                for watch in self.subagents.watch.values_mut() {
+                    watch.awaiting = None;
+                }
+            }
+        }
+        self.subagents.active = running;
         self.refresh_thread();
         self.poll_threads(cx);
     }
@@ -450,9 +465,9 @@ impl Chat {
 
         let bar = h_flex()
             .w_full()
-            .max_w(rems(48.))
+            .max_w(rems(47.))
             .mx_auto()
-            .px_6()
+            .px_4()
             .when(self.back, |bar| bar.pl_4().pr_8())
             .py_2()
             .gap_2()
@@ -571,12 +586,9 @@ impl Chat {
                         )),
                 )
                 .into_any_element(),
-            Row::Agent(text) => TextView::markdown(("thread-agent", ix), text)
-                .w_full()
-                .line_height(relative(1.6))
-                .selectable(true)
-                .scrollable(false)
-                .into_any_element(),
+            Row::Agent(text) => {
+                super::blocks::prose(("thread-agent", ix), &text, cx).into_any_element()
+            }
             Row::Tools(tools) => v_flex()
                 .gap_2()
                 .children(tools.into_iter().map(|(title, mark)| {
@@ -594,10 +606,10 @@ impl Chat {
 
         let row = div()
             .w_full()
-            .max_w(rems(48.))
+            .max_w(rems(47.))
             .mx_auto()
-            .px_6()
-            .pb_3()
+            .px_4()
+            .pb_2()
             .when(self.back, |row| row.pl_4().pr_8())
             .when(ix == 0, |row| row.pt_2())
             .child(body);
@@ -615,11 +627,12 @@ impl Chat {
         let threads = &self.transcript.threads.list;
         let focus = self.subagents.focus.clone();
         let newest = (0..threads.len()).rev();
-        let mut shown: Vec<usize> = newest
+        let running: Vec<usize> = newest
             .clone()
             .filter(|&ix| self.thread_running(&threads[ix]))
-            .take(SHOWN)
             .collect();
+        let any_running = !running.is_empty();
+        let mut shown: Vec<usize> = running.iter().copied().take(SHOWN).collect();
         let focused = newest
             .clone()
             .find(|&ix| focus.as_ref() == Some(&threads[ix].id));
@@ -637,10 +650,17 @@ impl Chat {
             })
             .collect();
         let rest: Vec<(String, String)> = newest
+            .clone()
             .filter(|ix| !shown.contains(ix))
             .map(|ix| (threads[ix].id.clone(), title(&threads[ix])))
             .collect();
-        let more = (!rest.is_empty()).then_some(((), (shown.is_empty(), rest)));
+        let hidden_running = running.iter().filter(|ix| !shown.contains(ix)).count();
+        let label = match hidden_running {
+            0 => "Finished".to_owned(),
+            1 => "1 more".to_owned(),
+            count => format!("{count} more"),
+        };
+        let more = (any_running && !rest.is_empty()).then_some(((), (label, rest)));
 
         let rows: Vec<AnyElement> = motion::presence_list("thread-tree", rows, window, cx)
             .iter()
@@ -673,19 +693,13 @@ impl Chat {
 
         let view = cx.entity().downgrade();
         let more = motion::presence_by("thread-more", more, window, cx);
-        let more = motion::band(more, |(alone, listed)| {
-            let count = listed.len();
-            let label = match (alone, count) {
-                (false, _) => format!("{count} more"),
-                (true, 1) => "1 subagent".to_owned(),
-                (true, _) => format!("{count} subagents"),
-            };
+        let more = motion::band(more, |(label, listed)| {
             let listed = listed.clone();
             let view = view.clone();
             let open = Button::new("thread-more")
                 .ghost()
                 .xsmall()
-                .label(SharedString::from(label))
+                .label(SharedString::from(label.clone()))
                 .cursor_pointer()
                 .dropdown(Anchor::TopLeft, move |mut menu, _, _| {
                     menu = menu.min_w(px(240.)).max_h(px(360.)).scrollable(true);

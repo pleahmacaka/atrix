@@ -53,6 +53,12 @@ pub fn start(cx: &mut App) {
     #[cfg(target_os = "android")]
     cx.set_global(atrix_ui::Scanner(scan_qr));
 
+    #[cfg(target_os = "android")]
+    let _ = atrix_ui::update::INSTALLER.set(atrix_ui::update::Installer {
+        folder: update_folder,
+        install: install_update,
+    });
+
     #[cfg(target_os = "ios")]
     cx.set_global(atrix_ui::SafeArea(ios_safe_area));
 
@@ -134,5 +140,56 @@ fn scan_qr() -> Result<Option<String>, String> {
             })?;
 
         Ok((!value.is_null()).then(|| helpers::get_string(env, &value)))
+    })
+}
+
+#[cfg(target_os = "android")]
+fn update_folder() -> Result<std::path::PathBuf, String> {
+    use gpui_mobile::android::jni as helpers;
+    use jni::objects::JValue;
+
+    helpers::with_env(|env| {
+        let activity = helpers::activity(env)?;
+        let class = helpers::find_app_class(env, "dev.atrix.app.AtrixInstaller")?;
+        let value = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("folder"),
+                jni::jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })?;
+
+        Ok(helpers::get_string(env, &value).into())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn install_update(path: &std::path::Path) -> Result<(), String> {
+    use gpui_mobile::android::jni as helpers;
+    use jni::objects::JValue;
+
+    helpers::with_env(|env| {
+        let activity = helpers::activity(env)?;
+        let class = helpers::find_app_class(env, "dev.atrix.app.AtrixInstaller")?;
+        let path = env
+            .new_string(path.to_string_lossy())
+            .map_err(|error| error.to_string())?;
+        env.call_static_method(
+            &class,
+            jni::jni_str!("install"),
+            jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Object(&path)],
+        )
+        .map_err(|error| {
+            env.exception_clear();
+            error.to_string()
+        })?;
+
+        Ok(())
     })
 }

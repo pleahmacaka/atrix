@@ -9,6 +9,8 @@ const TEXT_LIMIT: usize = 64 * 1024;
 
 const DIFF_LINES: usize = 400;
 
+const CONTEXT: usize = 3;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Detail {
     pub input: Option<String>,
@@ -20,7 +22,24 @@ pub struct Detail {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
     Text(String),
-    Diff { path: String, lines: Vec<Line> },
+    Diff { path: String, hunks: Vec<Hunk> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hunk {
+    pub old_start: usize,
+    pub old_len: usize,
+    pub new_start: usize,
+    pub new_len: usize,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub mark: Mark,
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,8 +48,6 @@ pub enum Mark {
     Removed,
     Kept,
 }
-
-pub type Line = (Mark, String);
 
 impl Detail {
     pub fn absorb(
@@ -74,28 +91,63 @@ fn shown(content: &ToolCallContent) -> Option<Output> {
         }
         ToolCallContent::Diff(diff) => Some(Output::Diff {
             path: diff.path.display().to_string(),
-            lines: lines(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text),
+            hunks: hunks(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text),
         }),
         _ => None,
     }
 }
 
-fn lines(old: &str, new: &str) -> Vec<Line> {
-    TextDiff::from_lines(old, new)
-        .iter_all_changes()
-        .take(DIFF_LINES)
-        .map(|change| {
-            let mark = match change.tag() {
-                ChangeTag::Insert => Mark::Added,
-                ChangeTag::Delete => Mark::Removed,
-                ChangeTag::Equal => Mark::Kept,
-            };
-            (
-                mark,
-                change.value().trim_end_matches(['\r', '\n']).to_owned(),
-            )
-        })
-        .collect()
+fn hunks(old: &str, new: &str) -> Vec<Hunk> {
+    let diff = TextDiff::from_lines(old, new);
+    let mut hunks = Vec::new();
+    let mut kept = 0usize;
+
+    for ops in diff.grouped_ops(CONTEXT) {
+        if kept >= DIFF_LINES {
+            break;
+        }
+        let Some(first) = ops.first() else {
+            continue;
+        };
+        let old_start = first.old_range().start + 1;
+        let new_start = first.new_range().start + 1;
+        let mut lines = Vec::new();
+
+        'ops: for op in &ops {
+            for change in diff.iter_changes(op) {
+                if kept >= DIFF_LINES {
+                    break 'ops;
+                }
+                let mark = match change.tag() {
+                    ChangeTag::Insert => Mark::Added,
+                    ChangeTag::Delete => Mark::Removed,
+                    ChangeTag::Equal => Mark::Kept,
+                };
+                lines.push(Line {
+                    mark,
+                    old: change.old_index().map(|index| index + 1),
+                    new: change.new_index().map(|index| index + 1),
+                    text: change.value().trim_end_matches(['\r', '\n']).to_owned(),
+                });
+                kept += 1;
+            }
+        }
+
+        if !lines.is_empty() {
+            let old_len = lines.iter().filter(|line| line.old.is_some()).count();
+            let new_len = lines.iter().filter(|line| line.new.is_some()).count();
+
+            hunks.push(Hunk {
+                old_start,
+                old_len,
+                new_start,
+                new_len,
+                lines,
+            });
+        }
+    }
+
+    hunks
 }
 
 fn readable(value: &Value) -> Option<String> {

@@ -22,7 +22,7 @@ const POLL: Duration = Duration::from_millis(40);
 
 const SEND: Duration = Duration::from_millis(120);
 
-const HELD_SECONDS: usize = 1;
+const HELD_SECONDS: usize = 2;
 
 const LANGUAGES: [&str; 14] = [
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
@@ -107,6 +107,16 @@ pub fn recognize(data: &Path, samples: &[f32], language: &str) -> anyhow::Result
     let recognizer = recognizer(&folder, model)?;
 
     Ok(transcribe(&recognizer, samples, language))
+}
+
+pub fn once(folder: &Path, model: &Model, samples: &[f32], rate: i32) -> Option<String> {
+    let recognizer = recognizer(folder, model).ok()?;
+    let samples = match rate {
+        RATE => samples.to_vec(),
+        rate => LinearResampler::create(rate, RATE)?.resample(samples, true),
+    };
+
+    Some(transcribe(&recognizer, &samples, language(None)))
 }
 
 pub fn run(
@@ -218,6 +228,7 @@ pub fn meter(input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
         log::warn!("cannot open the microphone: {error:#}");
         Failure::Busy
     })?;
+    shared.set_rate(rate);
 
     while !shared.stopping() {
         std::thread::sleep(POLL);

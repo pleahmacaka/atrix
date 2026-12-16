@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use acp_room::attach;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::v1::schema::{Implementation, InitializeRequest};
+use agent_client_protocol::v1::schema::{
+    Implementation, InitializeRequest, NewSessionRequest, SessionConfigOption,
+};
 use agent_client_protocol::{Agent, Client};
 use anyhow::{Context as _, bail, ensure};
 use atrix_client::assets::{Accepts, File, mime};
@@ -39,9 +41,12 @@ const SECRET_FOLDERS: [&str; 5] = [".ssh", ".gnupg", ".aws", ".kube", ".docker"]
 
 static ACCEPTS: Mutex<BTreeMap<String, Accepts>> = Mutex::new(BTreeMap::new());
 
+static OPTIONS: Mutex<BTreeMap<String, Vec<SessionConfigOption>>> = Mutex::new(BTreeMap::new());
+
 pub(crate) enum Request {
     Read(Key, String),
     Accepts(String),
+    Options(String),
 }
 
 pub(crate) fn request(
@@ -61,6 +66,7 @@ pub(crate) fn request(
             given("path")?,
         )),
         "asset_accepts" => Ok(Request::Accepts(given("harness")?)),
+        "asset_options" => Ok(Request::Options(given("harness")?)),
         _ => Err(reject(StatusCode::NOT_FOUND, "no such path")),
     }
 }
@@ -74,6 +80,7 @@ impl Host {
         let answer = match request {
             Request::Read(key, path) => self.read_asset(&key, path).await,
             Request::Accepts(harness) => accepts(&harness).await,
+            Request::Options(harness) => options(&harness).await,
         };
 
         Ok(answer.unwrap_or_else(|error| format!("{FAILED}{error:#}")))
@@ -214,4 +221,44 @@ async fn probe(harness: &str) -> anyhow::Result<Accepts> {
         .await?;
 
     Ok(accepted)
+}
+
+async fn options(harness: &str) -> anyhow::Result<String> {
+    let known = lock(&OPTIONS).get(harness).cloned();
+    let options = match known {
+        Some(options) => options,
+        None => {
+            let probed = probe_options(harness).await?;
+            lock(&OPTIONS).insert(harness.to_owned(), probed.clone());
+            probed
+        }
+    };
+
+    Ok(serde_json::to_string(&options)?)
+}
+
+async fn probe_options(harness: &str) -> anyhow::Result<Vec<SessionConfigOption>> {
+    let cwd = std::env::temp_dir().join("atrix-options");
+    std::fs::create_dir_all(&cwd)?;
+    let transport = attach::spawnable(&crate::profiles::detect(harness)?)?;
+    let options = Client
+        .v1()
+        .name("atrix")
+        .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(
+                InitializeRequest::new(ProtocolVersion::V1)
+                    .client_info(Implementation::new("atrix", env!("CARGO_PKG_VERSION"))),
+            )
+            .block_task()
+            .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+
+            Ok(session.config_options.unwrap_or_default())
+        })
+        .await?;
+
+    Ok(options)
 }

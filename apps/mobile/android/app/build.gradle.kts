@@ -2,6 +2,9 @@ plugins {
     id("com.android.application")
 }
 
+val appVersion = (findProperty("appVersion") as String?)?.removePrefix("v")
+val keystore: String? = System.getenv("ATRIX_KEYSTORE")
+
 android {
     namespace = "dev.atrix.app"
     compileSdk = 34
@@ -10,8 +13,12 @@ android {
         applicationId = "dev.atrix.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = appVersion
+            ?.split(".")
+            ?.map { it.toInt() }
+            ?.let { (major, minor, patch) -> major * 10000 + minor * 100 + patch }
+            ?: 4
+        versionName = appVersion ?: "0.4.0"
 
         ndk {
             abiFilters += (findProperty("abis") as String? ?: "arm64-v8a,x86_64").split(",")
@@ -20,7 +27,21 @@ android {
         manifestPlaceholders["nativeLibraryName"] = "atrix_mobile"
     }
 
+    signingConfigs {
+        create("atrix") {
+            keystore?.let { storeFile = file(it) }
+            storePassword = System.getenv("ATRIX_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ATRIX_KEY_ALIAS")
+            keyPassword = System.getenv("ATRIX_KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
+        debug {
+            if (keystore != null) {
+                signingConfig = signingConfigs.getByName("atrix")
+            }
+        }
         release {
             isMinifyEnabled = false
         }

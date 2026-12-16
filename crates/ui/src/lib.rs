@@ -15,13 +15,14 @@ mod onboarding;
 mod options;
 mod picker;
 mod pop;
+mod privacy;
 mod seen;
 mod settings;
 mod smooth;
 mod style;
 mod touch;
 mod transcript;
-mod update;
+pub mod update;
 pub mod voice;
 mod workspace;
 
@@ -183,6 +184,7 @@ pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
     cx.set_reduce_motion(!settings.motion);
     cx.set_global(settings);
     cx.set_global(inbox::Inbox::default());
+    privacy::init(cx);
     cx.set_global(Runtime(runtime));
     cx.set_global(profile);
 }
@@ -214,7 +216,8 @@ fn open_main(
 ) -> anyhow::Result<()> {
     cx.open_window(window_options(cx, bounds, focus), |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(remote, window, cx));
-        let frame = cx.new(|_| Frame(workspace));
+        let lock = (!touch::MOBILE).then(|| cx.new(|cx| privacy::Lock::new(window, cx)));
+        let frame = cx.new(|_| Frame { workspace, lock });
         cx.new(|cx| Root::new(frame, window, cx))
     })?;
 
@@ -236,17 +239,22 @@ fn window_options(cx: &App, bounds: Option<Bounds<Pixels>>, focus: bool) -> Wind
     options
 }
 
-struct Frame(Entity<Workspace>);
+struct Frame {
+    workspace: Entity<Workspace>,
+    lock: Option<Entity<privacy::Lock>>,
+}
 
 impl Render for Frame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .relative()
             .child(
-                self.0
+                self.workspace
                     .clone()
                     .cached(StyleRefinement::default().size_full()),
             )
+            .children(self.lock.clone())
             .when(touch::MOBILE, |frame| frame.child(touch::release()))
     }
 }

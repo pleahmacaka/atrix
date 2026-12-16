@@ -24,6 +24,7 @@ pub struct Thread {
     pub status: ToolCallStatus,
     pub background: bool,
     pub codex: bool,
+    pub live: bool,
     pub since: Option<Instant>,
     pub took: Option<Duration>,
     pub items: Vec<Item>,
@@ -40,6 +41,7 @@ impl Thread {
             status: ToolCallStatus::InProgress,
             background: false,
             codex: false,
+            live: false,
             since: None,
             took: None,
             items: Vec::new(),
@@ -125,6 +127,15 @@ impl Threads {
         self.list.get(*self.index.get(id)?)
     }
 
+    pub fn finish(&mut self) {
+        for thread in &mut self.list {
+            thread.live = false;
+            if thread.running() {
+                thread.settle(ToolCallStatus::Completed, true);
+            }
+        }
+    }
+
     pub fn take(&mut self, update: &SessionUpdate, live: bool) -> bool {
         match update {
             SessionUpdate::ToolCall(call) => {
@@ -136,9 +147,11 @@ impl Threads {
                         id: id.clone(),
                         title: call.title.clone(),
                         status: call.status,
+                        kind: call.kind,
                         detail: Box::default(),
                     };
                     let thread = &mut self.list[at];
+                    thread.live |= live;
                     match thread.tool(&id) {
                         Some(item) => *item = tool,
                         None => thread.items.push(tool),
@@ -151,6 +164,7 @@ impl Threads {
                     let at = self.thread(&id);
                     let thread = &mut self.list[at];
                     thread.codex = codex;
+                    thread.live |= live;
                     if !codex {
                         thread.title.clone_from(&call.title);
                     }
@@ -166,6 +180,7 @@ impl Threads {
                     .child(meta, &id)
                     .or_else(|| self.owner.get(&id).copied());
                 if let Some(at) = owner {
+                    self.list[at].live |= live;
                     if let Some(Item::Tool { title, status, .. }) = self.list[at].tool(&id) {
                         if let Some(next_title) = &next.fields.title {
                             title.clone_from(next_title);
@@ -179,6 +194,7 @@ impl Threads {
 
                 if let Some(&at) = self.index.get(&id) {
                     let thread = &mut self.list[at];
+                    thread.live |= live;
                     if let Some(title) = &next.fields.title
                         && !thread.codex
                     {
@@ -197,6 +213,7 @@ impl Threads {
                     return false;
                 };
                 let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
+                self.list[at].live |= live;
                 self.list[at].say(chunk, thought);
                 true
             }

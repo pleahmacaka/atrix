@@ -59,7 +59,7 @@ pub fn prompt(
     cx: &mut Context<TextareaState>,
 ) -> TextareaState {
     TextareaState::new(window, cx)
-        .auto_grow(1, 10)
+        .auto_grow(1, 8)
         .submit_on_enter(true)
         .placeholder(placeholder)
         .context_menu(false)

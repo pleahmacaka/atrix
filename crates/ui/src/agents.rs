@@ -198,24 +198,21 @@ pub fn meter(
             };
             let text = |text: &String| {
                 div()
-                    .whitespace_nowrap()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
                     .child(SharedString::from(text.clone()))
                     .into_any_element()
             };
 
             h_flex()
-                .gap_3()
+                .w_full()
+                .min_w_0()
+                .gap_2()
                 .pt_1()
                 .text_size(rems(0.6875))
-                .child(div().flex_none().w(rems(4.5)))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .justify_between()
-                        .child(motion::slot(elapsed, text))
-                        .child(motion::slot(resets, text)),
-                )
-                .child(div().flex_none().w(rems(2.5)))
+                .child(motion::slot(elapsed, text).flex_1().min_w_0())
+                .child(motion::slot(resets, text).flex_1().min_w_0().text_right())
                 .into_any_element()
         }))
 }

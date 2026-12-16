@@ -17,6 +17,13 @@ const IDLE: usize = 10;
 
 const REACH: Duration = Duration::from_secs(5);
 
+const OPENING: Duration = Duration::from_secs(120);
+
+const UNLISTED: &str =
+    "Cannot load channels from this device's host. Restart Atrix, then try again.";
+
+const DELETED: &str = "This channel was deleted. Pick another channel.";
+
 #[derive(Default)]
 pub(crate) struct ChannelSessions(HashSet<String>);
 
@@ -57,8 +64,17 @@ impl Workspace {
                 };
                 if let Some(listed) = listed {
                     let applied = this.update_in(cx, |this, window, cx| match listed {
-                        Ok(listed) => this.apply_channels(listed, window, cx),
-                        Err(error) => log::debug!("cannot list channels: {error:#}"),
+                        Ok(listed) => {
+                            this.channels.unlisted = None;
+                            this.apply_channels(listed, window, cx);
+                        }
+                        Err(error) => {
+                            log::warn!("cannot list channels: {error:#}");
+                            if this.channels.unlisted.is_none() {
+                                this.channels.unlisted = Some(UNLISTED.into());
+                                cx.notify();
+                            }
+                        }
                     });
                     if applied.is_err() {
                         break;
@@ -162,6 +178,27 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn channel_status(&self, id: &str) -> Result<SharedString, SharedString> {
+        if let Some(note) = self.channels.failed.get(id) {
+            return Err(note.clone());
+        }
+        if let Some(unlisted) = &self.channels.unlisted {
+            return Err(unlisted.clone());
+        }
+        let Some(channel) = self.channels.find(id) else {
+            return Err(DELETED.into());
+        };
+        if channel.owner.is_empty() {
+            return Ok("Connecting".into());
+        }
+        let device = self
+            .owner(channel)
+            .map(|remote| remote.name)
+            .unwrap_or_default();
+
+        Ok(format!("Starting {} on {device}", channel.harness).into())
+    }
+
     fn owner(&self, channel: &Channel) -> Result<Remote, SharedString> {
         self.devices
             .iter()
@@ -210,6 +247,7 @@ impl Workspace {
 
         let remote = owner.clone();
         let asked = id.clone();
+        let harness = channel.harness.clone();
         let opened = spawn(cx, async move {
             let reached = tokio::time::timeout(REACH, remote.version()).await;
             anyhow::ensure!(
@@ -218,7 +256,14 @@ impl Workspace {
                 remote.name
             );
 
-            remote.open_channel(&asked, fresh).await
+            match tokio::time::timeout(OPENING, remote.open_channel(&asked, fresh)).await {
+                Ok(opened) => opened,
+                Err(_) => Err(Refused(format!(
+                    "{harness} did not start on {} in time. Open this channel again.",
+                    remote.name
+                ))
+                .into()),
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let opened = opened
@@ -291,7 +336,7 @@ impl Workspace {
                     cx.notify();
                 }
                 ChatEvent::Back => this.show(Page::Home, cx),
-                ChatEvent::Renamed | ChatEvent::PopOut => {}
+                ChatEvent::Renamed | ChatEvent::PopOut | ChatEvent::Sent => {}
             }
         });
 

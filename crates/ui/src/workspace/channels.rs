@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -57,6 +58,7 @@ pub(super) struct Channels {
     fresh: HashSet<String>,
     failed: HashMap<String, SharedString>,
     offline: HashSet<String>,
+    unlisted: Option<SharedString>,
     naming: Option<Naming>,
     watching: bool,
     pinging: bool,
@@ -81,6 +83,7 @@ impl Channels {
             fresh: HashSet::new(),
             failed: HashMap::new(),
             offline: HashSet::new(),
+            unlisted: None,
             naming: None,
             watching: false,
             pinging: false,
@@ -97,10 +100,6 @@ impl Channels {
 
     pub(super) fn chat(&self, id: &str) -> Option<Entity<Chat>> {
         self.chats.get(id).map(|attached| attached.chat.clone())
-    }
-
-    pub(super) fn note(&self, id: &str) -> Option<SharedString> {
-        self.failed.get(id).cloned()
     }
 }
 
@@ -503,12 +502,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chat = self.channels.chat(id);
-        let note = self.channels.note(id);
-        let key = (chat.as_ref().map(Entity::entity_id), note.clone());
-        let current = Some((key, (chat, note)));
+        let status = self.channel_status(id);
+        let key = (chat.as_ref().map(Entity::entity_id), status.clone());
+        let current = Some((key, (chat, status)));
         let shown = motion::presence_by("channel-page", current, window, cx);
 
-        motion::stage(shown, |(chat, note)| match chat {
+        motion::stage(shown, |(chat, status)| match chat {
             Some(chat) => {
                 chat.update(cx, |chat, cx| {
                     chat.set_back(back, cx);
@@ -517,7 +516,9 @@ impl Workspace {
                 chat.clone().into_any_element()
             }
             None => {
-                let state = ChannelState { note: note.clone() };
+                let state = ChannelState {
+                    status: status.clone(),
+                };
                 if !back {
                     return state.into_any_element();
                 }
@@ -553,16 +554,15 @@ impl Workspace {
 
 #[derive(IntoElement)]
 struct ChannelState {
-    note: Option<SharedString>,
+    status: Result<SharedString, SharedString>,
 }
 
 impl RenderOnce for ChannelState {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let tone = if self.note.is_some() {
-            palette.danger
-        } else {
-            palette.muted
+        let (tone, text, waiting) = match self.status {
+            Ok(label) => (palette.muted, label, true),
+            Err(note) => (palette.danger, note, false),
         };
 
         v_flex()
@@ -570,9 +570,18 @@ impl RenderOnce for ChannelState {
             .items_center()
             .justify_center()
             .gap_3()
+            .px_6()
             .text_sm()
+            .text_center()
             .text_color(tone)
             .child(Icon::new(IconName::Hash).size_5().text_color(palette.muted))
-            .child(self.note.unwrap_or_else(|| "Starting".into()))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(waiting, |row| {
+                        row.child(Spinner::new().xsmall().color(palette.muted))
+                    })
+                    .child(text),
+            )
     }
 }

@@ -1,18 +1,26 @@
+mod tasks;
 mod threads;
 mod tools;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 use acp_room::event::{Down, Event, Participant, text_of};
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema,
     EmbeddedResourceResource, EnumOption, MessageId, MultiSelectItems, PermissionOption,
-    RequestPermissionRequest, SessionConfigOption, SessionUpdate, ToolCallStatus,
+    RequestPermissionRequest, SessionConfigOption, SessionUpdate, ToolCallStatus, ToolKind,
 };
 use atrix_client::history::SessionUri;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use gpui_kit::{Image, ImageFormat};
 
+pub use self::tasks::{Task, Tasks};
 pub use self::threads::{Thread, Threads};
-pub use self::tools::{Detail, Mark, Output};
+pub use self::tools::{Detail, Hunk, Line, Mark, Output};
+use acp_room::attach::{STEERS_KEY, TASK_KEY};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -26,6 +34,7 @@ pub enum Item {
         id: String,
         title: String,
         status: ToolCallStatus,
+        kind: ToolKind,
         detail: Box<Detail>,
     },
     Permission {
@@ -72,14 +81,24 @@ pub struct Transcript {
     pub options: Vec<SessionConfigOption>,
     pub me: Option<String>,
     pub running: bool,
+    pub steers: bool,
+    pub mirrored: bool,
+    pub released: bool,
+    pub tasks: Tasks,
     pub threads: Threads,
+    pub images: HashMap<usize, Vec<Arc<Image>>>,
     message: Option<MessageId>,
     tools: HashMap<String, usize>,
     asks: Vec<usize>,
+    asked: Option<Instant>,
     dirty: Option<usize>,
 }
 
 impl Transcript {
+    pub const fn holds(&self) -> bool {
+        (self.running && !self.steers) || self.mirrored
+    }
+
     pub fn apply(&mut self, down: Down) {
         match down {
             Down::Hello { present, .. } => {
@@ -107,7 +126,13 @@ impl Transcript {
             }
             Event::Leave {
                 who: Participant::Agent(name),
-            } => self.agents.retain(|agent| *agent != name),
+            } => {
+                self.agents.retain(|agent| *agent != name);
+                if self.agents.is_empty() {
+                    self.end_turn();
+                    self.released = std::mem::take(&mut self.mirrored);
+                }
+            }
             Event::Message {
                 from: Participant::Human(_),
                 content,
@@ -120,6 +145,10 @@ impl Transcript {
                 }
                 for (name, uri) in linked(&content) {
                     text.push_str(&format!("\n[@{name}]({uri})"));
+                }
+                let pictures: Vec<_> = content.iter().filter_map(picture).collect();
+                if !pictures.is_empty() {
+                    self.images.insert(self.items.len(), pictures);
                 }
                 self.push(Item::User(text));
             }
@@ -160,12 +189,7 @@ impl Transcript {
                 }
             }
             Event::AgentUpdate { update, .. } => self.update(update, true),
-            Event::TurnEnd { .. } => {
-                self.running = false;
-                for ix in std::mem::take(&mut self.asks) {
-                    self.answer(ix);
-                }
-            }
+            Event::TurnEnd { .. } => self.end_turn(),
             Event::PermissionAsk { id, req, .. } => self.ask(id, req),
             Event::QuestionAsk { id, req, .. } => self.question(id, req),
             Event::PermissionAnswer {
@@ -184,6 +208,7 @@ impl Transcript {
                     let ix = self.asks.remove(at);
                     self.answer(ix);
                 }
+                self.resume();
             }
             _ => {}
         }
@@ -203,7 +228,10 @@ impl Transcript {
             Item::Tool { id, .. } => {
                 self.tools.insert(id.clone(), ix);
             }
-            Item::Permission { .. } | Item::Question { .. } => self.asks.push(ix),
+            Item::Permission { .. } | Item::Question { .. } => {
+                self.asked.get_or_insert_with(Instant::now);
+                self.asks.push(ix);
+            }
             _ => {}
         }
         self.touch(ix);
@@ -215,6 +243,35 @@ impl Transcript {
         self.touch(ix);
 
         self.items.last_mut()
+    }
+
+    fn end_turn(&mut self) {
+        self.running = false;
+        for ix in std::mem::take(&mut self.asks) {
+            self.answer(ix);
+        }
+        self.resume();
+    }
+
+    fn resume(&mut self) {
+        if !self.asks.is_empty() {
+            return;
+        }
+        let Some(asked) = self.asked.take() else {
+            return;
+        };
+        let waited = asked.elapsed();
+        for item in &mut self.items {
+            if let Item::Tool {
+                status: ToolCallStatus::Pending | ToolCallStatus::InProgress,
+                detail,
+                ..
+            } = item
+                && let Some(since) = detail.since.as_mut().filter(|since| **since <= asked)
+            {
+                *since += waited;
+            }
+        }
     }
 
     fn answer(&mut self, ix: usize) {
@@ -270,6 +327,15 @@ impl Transcript {
         }
         match update {
             SessionUpdate::UserMessageChunk(chunk) => {
+                if let Some(image) = picture(&chunk.content) {
+                    if !matches!(self.items.last(), Some(Item::User(_))) {
+                        self.push(Item::User(String::new()));
+                    }
+                    let ix = self.items.len() - 1;
+                    self.touch(ix);
+                    self.images.entry(ix).or_default().push(image);
+                    return;
+                }
                 let text = match linked(std::slice::from_ref(&chunk.content)).pop() {
                     Some((name, uri)) => format!("[@{name}]({uri})"),
                     None => unspoken(&block_text(&chunk.content)),
@@ -319,6 +385,7 @@ impl Transcript {
                     id: id.clone(),
                     title: call.title,
                     status: call.status,
+                    kind: call.kind,
                     detail,
                 };
                 match self.tool(&id) {
@@ -331,6 +398,7 @@ impl Transcript {
                 if let Some(Item::Tool {
                     title,
                     status,
+                    kind,
                     detail,
                     ..
                 }) = self.tool(&id)
@@ -340,6 +408,9 @@ impl Transcript {
                     }
                     if let Some(next_status) = next.fields.status {
                         *status = next_status;
+                    }
+                    if let Some(next_kind) = next.fields.kind {
+                        *kind = next_kind;
                     }
                     detail.absorb(
                         next.fields.raw_input.as_ref(),
@@ -360,6 +431,22 @@ impl Transcript {
                     .collect();
             }
             SessionUpdate::ConfigOptionUpdate(update) => self.options = update.config_options,
+            SessionUpdate::SessionInfoUpdate(info) => {
+                let steers = info.meta.as_ref().and_then(|meta| meta.get(STEERS_KEY));
+                if let Some(steers) = steers.and_then(serde_json::Value::as_bool) {
+                    self.steers = steers;
+                }
+                let mirrored = info
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(atrix_client::MIRROR_KEY));
+                if let Some(mirrored) = mirrored.and_then(serde_json::Value::as_bool) {
+                    self.mirrored = mirrored;
+                }
+                if let Some(task) = info.meta.as_ref().and_then(|meta| meta.get(TASK_KEY)) {
+                    self.tasks.apply(task);
+                }
+            }
             _ => {}
         }
     }
@@ -475,7 +562,6 @@ fn attached(content: &[ContentBlock]) -> Vec<String> {
         .iter()
         .filter(|block| !is_session(block))
         .filter_map(|block| match block {
-            ContentBlock::Image(_) => Some("image".to_owned()),
             ContentBlock::ResourceLink(link) => Some(link.name.clone()),
             ContentBlock::Resource(resource) => Some(match &resource.resource {
                 EmbeddedResourceResource::TextResourceContents(text) => file_name(&text.uri),
@@ -625,4 +711,14 @@ fn links(text: &str) -> (String, Vec<(String, String)>) {
     body.push_str(rest);
 
     (body, found)
+}
+
+pub fn picture(block: &ContentBlock) -> Option<Arc<Image>> {
+    let ContentBlock::Image(image) = block else {
+        return None;
+    };
+    let format = ImageFormat::from_mime_type(&image.mime_type)?;
+    let bytes = STANDARD.decode(&image.data).ok()?;
+
+    Some(Arc::new(Image::from_bytes(format, bytes)))
 }

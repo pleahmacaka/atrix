@@ -16,6 +16,12 @@ use gpui_kit::{
     Style, StyleRefinement, Window, accesskit, div, ease_out_quint, point, px, size,
 };
 
+mod fly;
+mod sink;
+
+pub use fly::fly;
+pub use sink::sink;
+
 pub const ENTER: Duration = Duration::from_millis(220);
 
 const SPRING: SpringConfig = SpringConfig::new(420., 40., 1.);

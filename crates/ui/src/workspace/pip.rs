@@ -65,6 +65,7 @@ impl Workspace {
             return;
         }
 
+        self.forget_tab(chat.entity_id());
         self.remove_pane(chat.entity_id(), window, cx);
     }
 
@@ -175,7 +176,7 @@ impl Pip {
                     this.refresh(cx);
                     window.remove_window();
                 }
-                ChatEvent::Failed | ChatEvent::Back | ChatEvent::PopOut => {}
+                ChatEvent::Failed | ChatEvent::Back | ChatEvent::PopOut | ChatEvent::Sent => {}
             }),
             cx.observe_window_bounds(window, |this, window, _| this.bounds = window.bounds()),
             cx.on_app_quit(|this, cx| {

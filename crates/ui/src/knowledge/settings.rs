@@ -285,20 +285,7 @@ impl Render for VaultSettings {
 
         v_flex()
             .w_full()
-            .child(
-                div()
-                    .px_3p5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(palette.selected)
-                    .bg(palette.hover)
-                    .overflow_hidden()
-                    .child(
-                        v_flex()
-                            .mt(gpui_kit::px(-1.))
-                            .children(rows.iter().map(|row| self.render_row(row, window, cx))),
-                    ),
-            )
+            .children(rows.iter().map(|row| self.render_row(row, window, cx)))
             .child(motion::band(failure, |error| {
                 div()
                     .pt_2()

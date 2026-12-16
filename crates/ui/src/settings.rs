@@ -34,12 +34,18 @@ pub struct Settings {
     pub bot: bool,
     pub bot_harness: String,
     pub knowledge: bool,
+    pub tabs: bool,
     pub voice: bool,
     pub share_speech: bool,
     pub speech_device: Option<String>,
     pub microphone: Option<String>,
     pub intro: Option<String>,
     pub voice_instruction: Option<String>,
+    pub share_blur: bool,
+    pub blur: Blur,
+    pub lock_minutes: Option<u32>,
+    pub pin: Option<String>,
+    pub locked: bool,
 }
 
 impl Default for Settings {
@@ -67,12 +73,18 @@ impl Default for Settings {
             bot: false,
             bot_harness: "claude-code".to_owned(),
             knowledge: false,
+            tabs: false,
             voice: false,
             share_speech: true,
             speech_device: None,
             microphone: None,
             intro: None,
             voice_instruction: None,
+            share_blur: true,
+            blur: Blur::Everything,
+            lock_minutes: None,
+            pin: None,
+            locked: false,
         }
     }
 }
@@ -234,4 +246,22 @@ pub enum Group {
     Folder,
     Harness,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Blur {
+    #[default]
+    Everything,
+    Sidebar,
+    Content,
+}
+
+impl Blur {
+    pub fn sidebar(self) -> bool {
+        self != Self::Content
+    }
+
+    pub fn content(self) -> bool {
+        self != Self::Sidebar
+    }
 }

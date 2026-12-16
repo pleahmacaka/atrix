@@ -39,7 +39,16 @@ impl Workspace {
         });
 
         TitleBar::new()
-            .child(h_flex().pl_1().child(toggle))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl_1()
+                    .gap_1()
+                    .child(toggle)
+                    .child(self.render_tabs(window, cx)),
+            )
             .child(self.render_inbox(window, cx))
     }
 

@@ -1,7 +1,8 @@
-mod mark;
+pub(crate) mod mark;
 mod ssh;
 pub mod suggest;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -16,8 +17,8 @@ use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex}
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnimationExt, AnyElement, Context, Div, Entity, EventEmitter, Focusable,
-    KeystrokeEvent, PathPromptOptions, SharedString, SpringAnimationElement, Subscription, Task,
-    WeakEntity, Window, div, px, rems,
+    KeystrokeEvent, PathPromptOptions, Pixels, SharedString, SpringAnimationElement, Subscription,
+    Task, WeakEntity, Window, canvas, div, px, rems,
 };
 
 use self::suggest::{Key, Suggest};
@@ -73,6 +74,7 @@ pub struct Compose {
     suggest: Suggest,
     mentions: Vec<Target>,
     ssh: ssh::Ssh,
+    card_top: Rc<Cell<Option<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,7 +115,7 @@ impl Compose {
                 if let InputEvent::PressEnter { .. } | InputEvent::Blur = event {
                     let typed = path.read(cx).value().trim().to_owned();
                     if !typed.is_empty() {
-                        this.folder = Some(typed);
+                        this.choose(typed);
                     }
                     this.typing_path = false;
                     this.input.update(cx, |input, cx| input.focus(window, cx));
@@ -142,6 +144,7 @@ impl Compose {
             suggest: Suggest::default(),
             mentions: Vec::new(),
             ssh,
+            card_top: Rc::default(),
             _subscriptions: subscriptions,
         };
         compose.pick_place(place, cx);
@@ -228,7 +231,46 @@ impl Compose {
 
     fn pick_harness(&mut self, harness: Option<String>, cx: &mut Context<Self>) {
         self.harness = harness;
+        self.learn(cx);
         cx.notify();
+    }
+
+    fn learn(&mut self, cx: &mut Context<Self>) {
+        let Some(harness) = self.harness.clone() else {
+            return;
+        };
+        let known = Settings::get(cx)
+            .options
+            .get(&harness)
+            .is_some_and(|options| !options.is_empty());
+        let Some(remote) = self
+            .places
+            .get(self.place)
+            .map(|place| place.remote.clone())
+        else {
+            return;
+        };
+        if known {
+            return;
+        }
+
+        let asked = harness.clone();
+        let probed = spawn(cx, async move { remote.options(&asked).await });
+        cx.spawn(async move |this, cx| {
+            let options = match probed.await {
+                Ok(Ok(options)) => options,
+                Ok(Err(error)) => {
+                    log::warn!("cannot read the options of {harness}: {error:#}");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let _ = this.update(cx, |_, cx| {
+                Settings::remember(&harness, &options, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn options(&self, cx: &Context<Self>) -> Vec<SessionConfigOption> {
@@ -280,11 +322,16 @@ impl Compose {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.folder = Some(path.display().to_string());
+                this.choose(path.display().to_string());
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn choose(&mut self, folder: String) {
+        self.folder = Some(folder);
+        self.note = None;
     }
 
     fn type_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -293,6 +340,7 @@ impl Compose {
         self.path.update(cx, |path, cx| {
             path.set_value(current, window, cx);
             path.focus(window, cx);
+            path.select_all(window, cx);
         });
         cx.notify();
     }
@@ -368,6 +416,10 @@ impl Compose {
         self.calling = true;
         self.start(cx);
         self.calling &= self.busy;
+    }
+
+    pub fn card_top(&self) -> Option<Pixels> {
+        self.card_top.get()
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -605,7 +657,7 @@ impl Compose {
                             .on_click(move |_, _, cx| {
                                 let picked = picked.clone();
                                 let _ = view.update(cx, |this, cx| {
-                                    this.folder = Some(picked);
+                                    this.choose(picked);
                                     cx.notify();
                                 });
                             }),
@@ -641,8 +693,9 @@ pub fn card(id: &'static str, focused: bool, palette: &Palette) -> SpringAnimati
 
     v_flex()
         .w_full()
-        .gap_3()
-        .p_3()
+        .gap_1p5()
+        .px_2()
+        .py_1p5()
         .rounded_2xl()
         .border_1()
         .border_color(border)
@@ -690,7 +743,7 @@ pub fn chips<K: Hash + Eq + Clone + 'static, T: Clone + 'static, V: 'static>(
         .collect();
 
     row.first()
-        .map(|phase| motion::row(phase, h_flex().flex_wrap().gap_2().pb_3().children(chips)))
+        .map(|phase| motion::row(phase, h_flex().flex_wrap().gap_2().pb_2().children(chips)))
 }
 
 pub fn pick<V: 'static>(
@@ -801,7 +854,6 @@ impl Render for Compose {
             .child(
                 div().children(self.render_mentions(window, cx)).child(
                     menu::editable(&self.input)
-                        .min_h(rems(3.))
                         .child(Textarea::new(&self.input).appearance(false).px_0()),
                 ),
             )
@@ -862,7 +914,12 @@ impl Render for Compose {
             .max_w(rems(40.))
             .gap_2()
             .child(motion::rise(
-                div().relative().w_full().children(picker).child(composer),
+                div()
+                    .relative()
+                    .w_full()
+                    .children(picker)
+                    .child(composer)
+                    .child(card_probe(self.card_top.clone())),
                 "compose",
             ))
             .child(h_flex().px_1().child(place))
@@ -900,9 +957,18 @@ impl Render for Compose {
                     .justify_center()
                     .gap_10()
                     .px_4()
-                    .child(mark::Wordmark::new(if MOBILE { 5. } else { 7. }))
+                    .child(mark::Logo::new(if MOBILE { 2.5 } else { 3. }))
                     .children(center),
             )
-            .children(bottom.map(|body| div().w_full().px_3().pb_3().child(body)))
+            .children(bottom.map(|body| div().w_full().px_3().pb_2().child(body)))
     }
+}
+
+fn card_probe(card: Rc<Cell<Option<Pixels>>>) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| card.set(Some(bounds.top())),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }

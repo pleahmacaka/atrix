@@ -1,183 +1,105 @@
+use gpui_kit::component::StyledExt;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Div, Hsla, Window, div, px};
+use gpui_kit::{App, Div, Rgba, Window, div, px, rgb};
 
 use crate::motion;
-use crate::style::Palette;
 
-const LETTERS: [[&str; 6]; 5] = [
-    [
-        " █████╗ ",
-        "██╔══██╗",
-        "███████║",
-        "██╔══██║",
-        "██║  ██║",
-        "╚═╝  ╚═╝",
-    ],
-    [
-        "████████╗",
-        "╚══██╔══╝",
-        "   ██║   ",
-        "   ██║   ",
-        "   ██║   ",
-        "   ╚═╝   ",
-    ],
-    [
-        "██████╗ ",
-        "██╔══██╗",
-        "██████╔╝",
-        "██╔══██╗",
-        "██║  ██║",
-        "╚═╝  ╚═╝",
-    ],
-    ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
-    [
-        "██╗  ██╗",
-        "╚██╗██╔╝",
-        " ╚███╔╝ ",
-        " ██╔██╗ ",
-        "██╔╝ ██╗",
-        "╚═╝  ╚═╝",
-    ],
+const LOGO: [&str; 22] = [
+    "                    -",
+    "                   +@.",
+    "                  +@@+",
+    "                 =@@@%",
+    "                -@@@@@:",
+    "               :@@@@@@=",
+    "              :%@@@@@@+  -:",
+    "             .%@@@@@@@#  :%.",
+    "            .%@@@@@@@@#  .@%.",
+    "            #@@@@@@@@@#  .@@#",
+    "           *@@@@@@@@@@#  .@@@*",
+    "          *@@@@@@@@@@@*  :@@@@*",
+    "         +@@@@@@@@@@@@+  -@@@@@+",
+    "        =@@@@@@@@@@@@@-  +@@@@@@=",
+    "       -@@@@@@@@@@@@@@.  #@@@@@@@-",
+    "      -@@@@@@@@@@@@@@#  .@@@@@@@@@-",
+    "     :%@@@@@@@@@@@@@@=  =@@@@@@@@@%:",
+    "    .%@@@@@@@@@@@@@@%   %@@@@@@@@@@%.",
+    "   .%@@@@@@@@@@@@@@@=  -@@@@@@@@@@@@%.",
+    "  .#@@@@@@@@@@@@@@@%   %@@@@@@@@@@@@@#.",
+    "  #@@@@@@@@@@@@@@@@-  =@@@@@@@@@@@@@@@#",
+    " -****************+   *****************-",
 ];
 
-const BLOCK: char = '█';
+const TONES: [u32; 2] = [0x9e6add, 0xbaa3db];
 
 #[derive(IntoElement)]
-pub struct Wordmark {
+pub struct Logo {
     cell: f32,
 }
 
-impl Wordmark {
+impl Logo {
     pub fn new(cell: f32) -> Self {
         Self { cell }
     }
 }
 
-struct Cell {
-    width: f32,
-    height: f32,
-    stroke: f32,
-    gap: f32,
+struct Glyph {
+    text: &'static str,
+    column: usize,
+    row: usize,
+    tone: Rgba,
 }
 
-impl Cell {
-    fn new(width: f32) -> Self {
-        Self {
-            width,
-            height: width * 2.,
-            stroke: (width * 0.16).max(1.),
-            gap: width * 0.2,
-        }
-    }
+fn glyphs() -> impl Iterator<Item = Glyph> {
+    LOGO.iter().enumerate().flat_map(|(row, line)| {
+        let mut runs = 0;
+        let mut previous = ' ';
 
-    fn across(&self, y: f32, from: f32, to: f32) -> [f32; 4] {
-        [from, y - self.stroke / 2., to - from, self.stroke]
-    }
+        line.char_indices().filter_map(move |(column, glyph)| {
+            if glyph != ' ' && previous == ' ' {
+                runs += 1;
+            }
+            previous = glyph;
 
-    fn down(&self, x: f32, from: f32, to: f32) -> [f32; 4] {
-        [x - self.stroke / 2., from, self.stroke, to - from]
-    }
-
-    fn strokes(&self, glyph: char) -> Vec<[f32; 4]> {
-        let (w, h, g, t) = (self.width, self.height, self.gap, self.stroke / 2.);
-        let (x, y) = (w / 2., h / 2.);
-
-        match glyph {
-            '═' => vec![self.across(y - g, 0., w), self.across(y + g, 0., w)],
-            '║' => vec![self.down(x - g, 0., h), self.down(x + g, 0., h)],
-            '╗' => vec![
-                self.across(y - g, 0., x + g + t),
-                self.down(x + g, y - g - t, h),
-                self.across(y + g, 0., x - g + t),
-                self.down(x - g, y + g - t, h),
-            ],
-            '╔' => vec![
-                self.across(y - g, x - g - t, w),
-                self.down(x - g, y - g - t, h),
-                self.across(y + g, x + g - t, w),
-                self.down(x + g, y + g - t, h),
-            ],
-            '╚' => vec![
-                self.down(x - g, 0., y + g + t),
-                self.across(y + g, x - g - t, w),
-                self.down(x + g, 0., y - g + t),
-                self.across(y - g, x + g - t, w),
-            ],
-            '╝' => vec![
-                self.down(x + g, 0., y + g + t),
-                self.across(y + g, 0., x + g + t),
-                self.down(x - g, 0., y - g + t),
-                self.across(y - g, 0., x - g + t),
-            ],
-            _ => Vec::new(),
-        }
-    }
-}
-
-fn rows() -> Vec<Vec<char>> {
-    (0..6)
-        .map(|row| {
-            LETTERS
-                .iter()
-                .flat_map(|letter| letter[row].chars())
-                .collect()
+            (glyph != ' ').then(|| Glyph {
+                text: &line[column..column + 1],
+                column,
+                row,
+                tone: rgb(TONES[(runs - 1).min(TONES.len() - 1)]),
+            })
         })
-        .collect()
+    })
 }
 
-fn rect([x, y, w, h]: [f32; 4], color: Hsla) -> Div {
+fn cell(glyph: Glyph, width: f32, height: f32) -> Div {
     div()
         .absolute()
-        .left(px(x))
-        .top(px(y))
-        .w(px(w))
-        .h(px(h))
-        .bg(color)
+        .left(px(glyph.column as f32 * width))
+        .top(px(glyph.row as f32 * height))
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(glyph.tone)
+        .child(glyph.text)
 }
 
-fn paint(cell: &Cell, palette: &Palette) -> (f32, Vec<Div>) {
-    let rows = rows();
-    let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
-    let mut parts = Vec::new();
-
-    for (row, glyphs) in rows.iter().enumerate() {
-        let top = row as f32 * cell.height;
-        let mut column = 0;
-        while column < glyphs.len() {
-            let left = column as f32 * cell.width;
-            let run = glyphs[column..]
-                .iter()
-                .take_while(|glyph| **glyph == BLOCK)
-                .count();
-            if run > 0 {
-                let width = run as f32 * cell.width;
-                parts.push(rect([left, top, width, cell.height], palette.text));
-                column += run;
-                continue;
-            }
-            parts.extend(
-                cell.strokes(glyphs[column])
-                    .into_iter()
-                    .map(|[x, y, w, h]| rect([left + x, top + y, w, h], palette.muted)),
-            );
-            column += 1;
-        }
-    }
-
-    (columns as f32 * cell.width, parts)
-}
-
-impl RenderOnce for Wordmark {
+impl RenderOnce for Logo {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let scale = window.scale_factor();
-        let cell = Cell::new((self.cell * scale).round() / scale);
-        let (width, parts) = paint(&cell, &Palette::of(cx));
+        let width = (self.cell * scale).round() / scale;
+        let height = width * 1.9;
+        let columns = LOGO.iter().map(|line| line.len()).max().unwrap_or_default();
+
         let mark = div()
             .relative()
             .flex_none()
-            .w(px(width))
-            .h(px(cell.height * 6.))
-            .children(parts);
+            .w(px(width * columns as f32))
+            .h(px(height * LOGO.len() as f32))
+            .text_size(px(height * 0.78))
+            .line_height(px(height))
+            .font_semibold()
+            .children(glyphs().map(|glyph| cell(glyph, width, height)));
 
         if cx.reduce_motion() {
             mark.into_any_element()

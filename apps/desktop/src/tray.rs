@@ -6,20 +6,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 #[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_QUIT,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
 const SIZE: u32 = 32;
-
-const SAMPLES: u32 = 4;
-
-const ACCENT: [f32; 3] = [59., 130., 246.];
 
 const DEBOUNCE: Duration = Duration::from_millis(800);
 
@@ -51,7 +43,7 @@ impl Tray {
 pub fn spawn(runtime: Handle, token: String, dir: PathBuf) -> Tray {
     let (ready, started) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
-        if let Err(error) = run(runtime, token, dir, ready) {
+        if let Err(error) = run(quitter(runtime, token, dir), &ready) {
             log::warn!("cannot show the tray icon: {error:#}");
         }
     });
@@ -62,39 +54,255 @@ pub fn spawn(runtime: Handle, token: String, dir: PathBuf) -> Tray {
     }
 }
 
-fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<Stop>) -> anyhow::Result<()> {
+fn quitter(runtime: Handle, token: String, dir: PathBuf) -> impl Fn() + 'static {
+    move || {
+        if let Err(error) = std::fs::write(dir.join(crate::QUIT), "") {
+            log::warn!("cannot mark the quit: {error:#}");
+        }
+        let token = token.clone();
+        runtime.spawn(async move {
+            if let Ok((host, _)) = atrix_client::local(crate::port(), &token).await
+                && let Err(error) = host.quit().await
+            {
+                log::warn!("cannot stop the host: {error:#}");
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+fn run(quit: impl Fn() + 'static, ready: &Sender<Stop>) -> anyhow::Result<()> {
+    native::run(Box::new(quit), || {
+        let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
+    })
+}
+
+#[cfg(windows)]
+mod native {
+    use std::cell::RefCell;
+    use std::ptr::{null, null_mut};
+
+    use anyhow::bail;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, MF_STRING, MSG,
+        PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    };
+
+    const CALLBACK: u32 = WM_APP + 1;
+
+    const OPEN: i32 = 1;
+
+    const QUIT: i32 = 2;
+
+    struct State {
+        data: NOTIFYICONDATAW,
+        restart: u32,
+        quit: Box<dyn Fn()>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn run(quit: Box<dyn Fn()>, started: impl FnOnce()) -> anyhow::Result<()> {
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let class = wide("atrix_tray");
+        let window = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { RegisterClassW(&window) } == 0 {
+            bail!(std::io::Error::last_os_error());
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            bail!(std::io::Error::last_os_error());
+        }
+
+        let mut pixels = super::glyph()?;
+        let mask: Vec<u8> = pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .map(|pixel| {
+                pixel.swap(0, 2);
+                u8::MAX - pixel[3]
+            })
+            .collect();
+        let size = super::SIZE as i32;
+        let icon = unsafe {
+            CreateIcon(
+                null_mut(),
+                size,
+                size,
+                1,
+                32,
+                mask.as_ptr(),
+                pixels.as_ptr(),
+            )
+        };
+        if icon.is_null() {
+            bail!(std::io::Error::last_os_error());
+        }
+
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 1;
+        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        data.uCallbackMessage = CALLBACK;
+        data.hIcon = icon;
+        for (slot, unit) in data.szTip.iter_mut().zip("Atrix".encode_utf16()) {
+            *slot = unit;
+        }
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+            bail!("the shell refused the tray icon");
+        }
+        let restart = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+        STATE.set(Some(State {
+            data,
+            restart,
+            quit,
+        }));
+        started();
+
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+
+        STATE.set(None);
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &data);
+            DestroyIcon(icon);
+            DestroyWindow(hwnd);
+        }
+
+        Ok(())
+    }
+
+    unsafe extern "system" fn procedure(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == CALLBACK {
+            match lparam as u32 {
+                WM_LBUTTONUP => super::show(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
+                _ => {}
+            }
+            return 0;
+        }
+        let restarted = STATE.with_borrow(|state| {
+            let state = state.as_ref().filter(|state| state.restart == message)?;
+            unsafe { Shell_NotifyIconW(NIM_ADD, &state.data) };
+
+            Some(())
+        });
+        if restarted.is_some() {
+            return 0;
+        }
+
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    fn menu(hwnd: HWND) {
+        let (open, quit) = (wide("Open Atrix"), wide("Quit Atrix"));
+        let mut at = POINT { x: 0, y: 0 };
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            AppendMenuW(menu, MF_STRING, OPEN as usize, open.as_ptr());
+            AppendMenuW(menu, MF_STRING, QUIT as usize, quit.as_ptr());
+            GetCursorPos(&mut at);
+            // the menu never closes on an outside click unless the owner is foreground first
+            SetForegroundWindow(hwnd);
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                at.x,
+                at.y,
+                0,
+                hwnd,
+                null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+
+            picked
+        };
+
+        match picked {
+            OPEN => super::show(),
+            QUIT => STATE.with_borrow(|state| {
+                if let Some(state) = state {
+                    (state.quit)();
+                }
+            }),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run(quit: impl Fn() + Send + Sync + 'static, ready: &Sender<Stop>) -> anyhow::Result<()> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
     let open = MenuItem::new("Open Atrix", true, None);
-    let quit = MenuItem::new("Quit Atrix", true, None);
-    let menu = Menu::with_items(&[&open, &quit])?;
+    let quitting = MenuItem::new("Quit Atrix", true, None);
+    let menu = Menu::with_items(&[&open, &quitting])?;
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip("Atrix")
-        .with_icon(Icon::from_rgba(glyph(), SIZE, SIZE)?)
+        .with_icon(Icon::from_rgba(glyph()?, SIZE, SIZE)?)
         .build()?;
-    #[cfg(windows)]
-    let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
-    #[cfg(not(windows))]
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    #[cfg(not(windows))]
     let _ = ready.send(Some(stop));
 
-    let (opening, quitting) = (open.id().clone(), quit.id().clone());
+    let (opening, quitting) = (open.id().clone(), quitting.id().clone());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         if event.id == opening {
             show();
         } else if event.id == quitting {
-            let token = token.clone();
-            if let Err(error) = std::fs::write(dir.join(crate::QUIT), "") {
-                log::warn!("cannot mark the quit: {error:#}");
-            }
-            runtime.spawn(async move {
-                if let Ok((host, _)) = atrix_client::local(crate::port(), &token).await
-                    && let Err(error) = host.quit().await
-                {
-                    log::warn!("cannot stop the host: {error:#}");
-                }
-            });
+            quit();
         }
     })));
     TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
@@ -108,17 +316,6 @@ fn run(runtime: Handle, token: String, dir: PathBuf, ready: Sender<Stop>) -> any
         }
     }));
 
-    #[cfg(windows)]
-    {
-        let mut message: MSG = unsafe { std::mem::zeroed() };
-        while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
-            unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-    }
-    #[cfg(not(windows))]
     while stopped.recv().is_ok() {}
 
     Ok(())
@@ -149,59 +346,11 @@ fn show() {
     }
 }
 
-fn segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+fn glyph() -> anyhow::Result<Vec<u8>> {
+    let logo = image::load_from_memory(include_bytes!("../atrix.png"))?;
 
-    ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
-}
-
-fn inside_square(p: (f32, f32)) -> bool {
-    let (size, radius) = (SIZE as f32, 7.);
-    let qx = (p.0 - size / 2.).abs() - (size / 2. - radius);
-    let qy = (p.1 - size / 2.).abs() - (size / 2. - radius);
-
-    (qx.max(0.).powi(2) + qy.max(0.).powi(2)).sqrt() + qx.max(qy).min(0.) <= radius
-}
-
-fn on_letter(p: (f32, f32)) -> bool {
-    let strokes = [
-        ((9.5, 25.), (16., 7.)),
-        ((16., 7.), (22.5, 25.)),
-        ((12., 19.), (20., 19.)),
-    ];
-
-    strokes.iter().any(|(a, b)| segment(p, *a, *b) <= 1.8)
-}
-
-fn glyph() -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let total = (SAMPLES * SAMPLES) as f32;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (mut fill, mut letter) = (0., 0.);
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let p = (
-                        x as f32 + (sx as f32 + 0.5) / SAMPLES as f32,
-                        y as f32 + (sy as f32 + 0.5) / SAMPLES as f32,
-                    );
-                    if inside_square(p) {
-                        fill += 1.;
-                        if on_letter(p) {
-                            letter += 1.;
-                        }
-                    }
-                }
-            }
-            let white = if fill > 0. { letter / fill } else { 0. };
-            for channel in ACCENT {
-                rgba.push((channel + (255. - channel) * white).round() as u8);
-            }
-            rgba.push((fill / total * 255.).round() as u8);
-        }
-    }
-
-    rgba
+    Ok(logo
+        .resize_exact(SIZE, SIZE, image::imageops::FilterType::Lanczos3)
+        .to_rgba8()
+        .into_raw())
 }

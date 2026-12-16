@@ -65,7 +65,7 @@ impl Workspace {
         }
 
         self.set_upgrade(Upgrade::Ready(version.into()), cx);
-        if Settings::get(cx).auto_update {
+        if Settings::get(cx).auto_update && !super::MOBILE {
             self.install_update(false, cx);
         }
         cx.notify();
@@ -108,7 +108,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let version = preferences::value(palette, env!("CARGO_PKG_VERSION"));
-        if super::MOBILE {
+        if cfg!(target_os = "ios") {
             return preferences::row("Version")
                 .child(version)
                 .into_any_element();
@@ -295,6 +295,9 @@ impl Workspace {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("The update stopped unexpectedly.")));
             let _ = this.update(cx, |this, cx| {
                 match installed {
+                    Ok(version) if super::MOBILE => {
+                        this.set_upgrade(Upgrade::Ready(version.into()), cx);
+                    }
                     Ok(version) => {
                         this.set_upgrade(Upgrade::Installed(version.into()), cx);
                         if restart {

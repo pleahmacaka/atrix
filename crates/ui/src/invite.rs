@@ -51,11 +51,8 @@ impl Invite {
         cx.on_release(|this, cx| this.revoke(cx)).detach();
         cx.spawn(async move |this, cx| {
             loop {
-                let sharing = cx
-                    .background_spawn(async { is_screen_sharing::is_screen_sharing() })
-                    .await;
                 let alive = this.update(cx, |this, cx| {
-                    this.sharing = sharing;
+                    this.sharing = crate::privacy::sharing(cx);
                     if let Code::Live { born, .. } = &this.code {
                         if born.elapsed() >= INVITE_LIFETIME {
                             this.request(cx);

@@ -33,24 +33,22 @@ pub enum Section {
     Instructions,
     Mcp,
     Skills,
-    Sync,
     Appearance,
+    Privacy,
     Voice,
-    Knowledge,
     Experimental,
 }
 
-pub(super) const SECTIONS: [(Section, IconName, &str); 11] = [
+pub(super) const SECTIONS: [(Section, IconName, &str); 10] = [
     (Section::General, IconName::Settings, "General"),
     (Section::Devices, IconName::Monitor, "Devices"),
     (Section::Agents, IconName::Bot, "Agents"),
     (Section::Instructions, IconName::ScrollText, "Instructions"),
     (Section::Mcp, IconName::Plug, "MCP"),
     (Section::Skills, IconName::Sparkles, "Skills"),
-    (Section::Sync, IconName::ArrowLeftRight, "Sync"),
     (Section::Appearance, IconName::Palette, "Appearance"),
+    (Section::Privacy, IconName::Shield, "Privacy"),
     (Section::Voice, IconName::Mic, "Voice"),
-    (Section::Knowledge, IconName::Library, "Knowledge"),
     (
         Section::Experimental,
         IconName::FlaskConical,
@@ -236,7 +234,22 @@ impl Workspace {
                         "Settings"
                     })),
             ))
-            .child(h_flex().flex_1().min_h_0().items_start().child(body))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .when(!back && !self.sidebar, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .w_56()
+                                .h_full()
+                                .child(self.render_settings_nav(section, &palette, window, cx)),
+                        )
+                    })
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -251,18 +264,18 @@ impl Workspace {
         let filter = self.filter(section, cx);
         let body = match section {
             Section::General => self.render_general(&filter, palette, window, cx),
-            Section::Devices => self.render_devices(&filter, palette, window, cx),
+            Section::Devices => v_flex()
+                .child(self.render_devices(&filter, palette, window, cx))
+                .child(self.render_sync(&filter, palette, window, cx))
+                .into_any_element(),
             Section::Agents => self.render_agents(&filter, palette, window, cx),
             Section::Instructions => super::instructions::section(window, cx),
             Section::Mcp => self.render_shelf::<McpSettings>(window, cx),
             Section::Skills => self.render_shelf::<SkillsSettings>(window, cx),
-            Section::Sync => self.render_sync(&filter, palette, window, cx),
             Section::Appearance => self.render_appearance(&filter, palette, window, cx),
+            Section::Privacy => super::privacy::section(window, cx),
             Section::Voice => self.render_voice(&filter, palette, window, cx),
             Section::Experimental => self.render_experimental(&filter, palette, window, cx),
-            Section::Knowledge => {
-                crate::knowledge::settings::section(self.remote.clone(), window, cx)
-            }
         };
         let body = div().mt_2().child(body);
 
@@ -346,10 +359,12 @@ impl Workspace {
     }
 
     fn admits(&self, section: Section, cx: &App) -> bool {
-        if section == Section::Knowledge && !Settings::get(cx).knowledge {
-            return false;
-        }
-        if super::MOBILE && matches!(section, Section::Voice | Section::Mcp | Section::Skills) {
+        if super::MOBILE
+            && matches!(
+                section,
+                Section::Voice | Section::Mcp | Section::Skills | Section::Privacy
+            )
+        {
             return false;
         }
         let filter = self.filter(section, cx);
@@ -412,7 +427,15 @@ impl Workspace {
             Section::Instructions => &super::instructions::TITLES,
             Section::Mcp => &["Atrix MCP", "Add server"],
             Section::Skills => &["Add skill"],
-            Section::Sync => &["Pair a device", "Add device"],
+            Section::Devices => &["Pair a device", "Add device"],
+            Section::Appearance if super::MOBILE => &[
+                "UI scale",
+                "Text size",
+                "Primary color",
+                "Noise",
+                "Noise level",
+                "Animations",
+            ],
             Section::Appearance => &[
                 "Acrylic window",
                 "Window opacity",
@@ -424,8 +447,15 @@ impl Workspace {
                 "Noise level",
                 "Animations",
             ],
-            Section::Experimental => &["Bot", "Bot harness", "Knowledge"],
-            Section::Devices | Section::Agents | Section::Voice | Section::Knowledge => &[],
+            Section::Experimental => &[
+                "Bot",
+                "Bot harness",
+                "Knowledge",
+                "Knowledge settings",
+                "Tabs",
+            ],
+            Section::Privacy => &super::privacy::TITLES,
+            Section::Agents | Section::Voice => &[],
         };
         let dynamic: Vec<String> = match section {
             Section::Devices => (self.devices.iter())
@@ -544,14 +574,11 @@ impl Workspace {
             .child(slider(palette, &self.grain, cx))
             .into_any_element();
         let window_rows = v_flex()
-            .when(!super::MOBILE, |column| {
-                column
-                    .child(self.keep(filter, "Acrylic window", acrylic, window, cx))
-                    .child(self.keep(filter, "Window opacity", opacity, window, cx))
-            })
+            .child(self.keep(filter, "Acrylic window", acrylic, window, cx))
+            .child(self.keep(filter, "Window opacity", opacity, window, cx))
             .child(self.keep(filter, "Compact mode", compact, window, cx));
-        let window_open = filter.admits("Compact mode")
-            || (!super::MOBILE && filter.any(&["Acrylic window", "Window opacity"]));
+        let window_open =
+            !super::MOBILE && filter.any(&["Acrylic window", "Window opacity", "Compact mode"]);
         let scale = v_flex()
             .child(self.keep(filter, "UI scale", ui_scale, window, cx))
             .child(self.keep(filter, "Text size", text_scale, window, cx));
@@ -632,12 +659,32 @@ impl Workspace {
             harnesses.insert(0, current.clone());
         }
         let view = cx.entity().downgrade();
-        let knowledge = row("Knowledge").child(
+        let knowledge_on = Settings::get(cx).knowledge;
+        let knowledge_toggle = row("Knowledge").child(
             Switch::new("knowledge")
-                .checked(Settings::get(cx).knowledge)
+                .checked(knowledge_on)
                 .cursor_pointer()
                 .on_click(cx.listener(|this, checked: &bool, window, cx| {
                     this.change(window, cx, |settings| settings.knowledge = *checked);
+                })),
+        );
+        let knowledge_body = crate::knowledge::settings::section(self.remote.clone(), window, cx);
+        let knowledge = nest(
+            filter,
+            ("Knowledge", knowledge_toggle),
+            knowledge_on,
+            vec![("Knowledge settings", knowledge_body)],
+            palette,
+            window,
+            cx,
+        );
+
+        let tabs = row("Tabs").child(
+            Switch::new("tabs")
+                .checked(Settings::get(cx).tabs)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                    this.change(window, cx, |settings| settings.tabs = *checked);
                 })),
         );
 
@@ -691,9 +738,17 @@ impl Workspace {
             ))
             .child(group(
                 "experimental-knowledge",
-                filter.admits("Knowledge"),
+                filter.any(&["Knowledge", "Knowledge settings"]),
                 palette,
                 knowledge,
+                window,
+                cx,
+            ))
+            .child(group(
+                "experimental-tabs",
+                filter.admits("Tabs"),
+                palette,
+                tabs,
                 window,
                 cx,
             ))
@@ -741,7 +796,7 @@ pub(super) fn row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div>
         .py_2p5()
 }
 
-fn child_row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
+pub(super) fn child_row(title: impl Into<SharedString>) -> motion::Edge<gpui_kit::Div> {
     line(title).text_color(rgba(0xffffffb3)).pt_0p5().pb_2p5()
 }
 
@@ -761,6 +816,7 @@ pub(super) fn value(palette: &Palette, text: impl Into<SharedString>) -> gpui_ki
         .child(text.into())
 }
 
+#[derive(Default)]
 pub(super) struct Filter(Option<String>);
 
 impl Filter {

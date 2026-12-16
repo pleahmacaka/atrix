@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use agent_client_protocol::v1::schema::SessionConfigOption;
 use serde::{Deserialize, Serialize};
 
 use crate::{Remote, SessionEntry};
@@ -34,6 +35,12 @@ impl Remote {
 
     pub async fn accepts(&self, harness: &str) -> anyhow::Result<Accepts> {
         let answer = self.ask("asset_accepts", &[("harness", harness)]).await?;
+
+        Ok(serde_json::from_str(self.answered(&answer)?)?)
+    }
+
+    pub async fn options(&self, harness: &str) -> anyhow::Result<Vec<SessionConfigOption>> {
+        let answer = self.ask("asset_options", &[("harness", harness)]).await?;
 
         Ok(serde_json::from_str(self.answered(&answer)?)?)
     }

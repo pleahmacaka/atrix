@@ -15,6 +15,7 @@ OutputBaseFilename=atrix-{#Version}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=atrix.ico
 UninstallDisplayName=Atrix
 UninstallDisplayIcon={app}\atrix.exe
 ; the background host has no window, so Restart Manager can only close it by force

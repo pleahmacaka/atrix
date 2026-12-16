@@ -31,6 +31,7 @@ pub(super) struct RowsKey {
     group: Group,
     seen: u64,
     collapsed: HashSet<String>,
+    split: Vec<String>,
 }
 
 pub(super) type Rows = (Rc<Vec<Row>>, Rc<Vec<Row>>);
@@ -54,7 +55,14 @@ pub(super) enum Row {
         pinned: bool,
         selected: bool,
         unread: bool,
+        bundle: Option<Bundle>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bundle {
+    first: bool,
+    last: bool,
 }
 
 impl Workspace {
@@ -79,6 +87,7 @@ impl Workspace {
             group: settings.group,
             seen: self.seen.revision(),
             collapsed: self.collapsed.clone(),
+            split: self.split_keys(cx),
         };
 
         let mut cache = self.rows.borrow_mut();
@@ -87,13 +96,18 @@ impl Workspace {
         {
             return rows.clone();
         }
-        let rows = self.build_rows(key.selected.clone(), cx);
+        let rows = self.build_rows(key.selected.clone(), &key.split, cx);
         *cache = Some((key, rows.clone()));
 
         rows
     }
 
-    fn build_rows(&self, selected: Option<(String, String, String)>, cx: &Context<Self>) -> Rows {
+    fn build_rows(
+        &self,
+        selected: Option<(String, String, String)>,
+        split: &[String],
+        cx: &Context<Self>,
+    ) -> Rows {
         let settings = Settings::get(cx);
         let pinned = self.seen.pinned();
         let session = |index: usize, device: &Device, entry: &SessionEntry| {
@@ -112,6 +126,7 @@ impl Workspace {
                 selected,
                 unread: !selected && self.seen.unread(&text, entry.updated_at.as_deref()),
                 key: text.into(),
+                bundle: None,
             }
         };
         let shown = |text: &str, entry: &SessionEntry| match settings.show {
@@ -253,6 +268,8 @@ impl Workspace {
             ));
         }
 
+        bundle(&mut rows, split);
+
         (Rc::new(tops), Rc::new(rows))
     }
 
@@ -269,6 +286,10 @@ impl Workspace {
     }
 
     pub(super) fn jump(&mut self, nth: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if super::tabs::tabbed(cx) {
+            self.jump_tab(nth, window, cx);
+            return;
+        }
         let Some((device, entry)) = self.listed_sessions(cx).into_iter().nth(nth) else {
             return;
         };
@@ -535,10 +556,73 @@ fn render_row(
     let compact = Settings::get(cx).compact && !MOBILE;
     let gap = if compact { px(1.) } else { px(2.) };
 
+    let bundle = match row {
+        Row::Session { bundle, .. } => *bundle,
+        _ => None,
+    };
+    let level = motion::presence(
+        SharedString::from(format!("bundle/{key}")),
+        bundle,
+        window,
+        cx,
+    )
+    .first()
+    .map_or(0., |phase| phase.level);
+    let edge = palette.border.opacity(level);
+    let ends = bundle.unwrap_or(Bundle {
+        first: true,
+        last: true,
+    });
+
+    let frame = div()
+        .absolute()
+        .inset_0()
+        .border_x_1()
+        .border_color(edge)
+        .when(ends.first, |frame| frame.border_t_1().rounded_t_xl())
+        .when(ends.last, |frame| frame.border_b_1().rounded_b_xl());
+
     div()
         .w_full()
+        .relative()
         .py(gap)
+        .child(frame)
         .child(row_content(key, row, compact, palette, view, window, cx))
+}
+
+fn bundle(rows: &mut Vec<Row>, split: &[String]) {
+    let member = |row: &Row| match row {
+        Row::Session { key, .. } => split.iter().position(|wanted| wanted == key.as_ref()),
+        _ => None,
+    };
+    let Some(at) = rows.iter().position(|row| member(row).is_some()) else {
+        return;
+    };
+
+    let mut members = Vec::new();
+    let mut rest = Vec::new();
+    for row in rows.drain(..) {
+        match member(&row) {
+            Some(order) => members.push((order, row)),
+            None => rest.push(row),
+        }
+    }
+    members.sort_by_key(|(order, _)| *order);
+
+    let count = members.len();
+    let members = members.into_iter().enumerate().map(|(n, (_, mut row))| {
+        if let Row::Session { bundle, .. } = &mut row
+            && count > 1
+        {
+            *bundle = Some(Bundle {
+                first: n == 0,
+                last: n + 1 == count,
+            });
+        }
+        row
+    });
+    rest.splice(at..at, members);
+    *rows = rest;
 }
 
 fn row_content(
@@ -694,10 +778,15 @@ fn row_content(
                     )
                 })
                 .cursor_pointer()
-                .on_click(move |_, window, cx| {
+                .on_click(move |event, window, cx| {
                     let picked = picked.clone();
-                    let _ =
-                        click_view.update(cx, |this, cx| this.select(device, picked, window, cx));
+                    let pin = event.click_count() >= 2;
+                    let _ = click_view.update(cx, |this, cx| {
+                        this.select(device, picked, window, cx);
+                        if pin {
+                            this.pin_active(cx);
+                        }
+                    });
                 })
                 .when(!MOBILE, |row| {
                     row.on_drag(

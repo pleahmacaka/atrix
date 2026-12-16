@@ -55,6 +55,7 @@ impl Autoscroll {
 }
 
 pub fn overlay<V: 'static>(
+    id: &'static str,
     state: Option<&Autoscroll>,
     view: WeakEntity<V>,
     slot: Slot<V>,
@@ -62,7 +63,7 @@ pub fn overlay<V: 'static>(
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
-    let marks = motion::presence("autoscroll", state.map(|state| state.origin), window, cx);
+    let marks = motion::presence(id, state.map(|state| state.origin), window, cx);
 
     state
         .map(|_| listener(view, slot))

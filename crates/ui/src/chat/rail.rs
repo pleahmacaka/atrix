@@ -3,12 +3,14 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, Div, FollowMode, SharedString, Window, div, px, rems,
+    AnimationExt, AnyElement, Context, Div, FollowMode, MouseButton, MouseDownEvent, SharedString,
+    Window, div, px, rems,
 };
 
 use super::Chat;
 use super::seek::{Seek, Target};
 use super::subagents::relayed;
+use crate::autoscroll::Autoscroll;
 use crate::style::Palette;
 use crate::transcript::{Item, tidy};
 use crate::{motion, smooth};
@@ -19,9 +21,9 @@ const LABEL_STAGGER: f32 = 0.035;
 
 const LABEL_STAGGER_MAX: f32 = 0.45;
 
-const RAIL_WIDTH: f32 = 2.75;
+const RAIL_WIDTH: f32 = 1.75;
 
-const RAIL_GAP: f32 = 0.5;
+const RAIL_GAP: f32 = 0.25;
 
 const COLUMN: f32 = 45.;
 
@@ -50,12 +52,13 @@ pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
 
 impl Chat {
     fn rail_inset(&self) -> f32 {
-        if self.back { 0.25 } else { 1. }
+        0.25
     }
 
     pub(super) fn lane(&self, row: Div) -> Div {
-        let left = if self.back { 1. } else { 1.5 };
-        let right = self.rail_inset() + RAIL_WIDTH + RAIL_GAP;
+        let left = if self.back { 0.75 } else { 1. };
+        let overlap = 0.25;
+        let right = self.rail_inset() + RAIL_WIDTH + RAIL_GAP - overlap;
 
         row.w_full()
             .max_w(rems(left + COLUMN + right))
@@ -224,12 +227,31 @@ impl Chat {
             })
             .collect::<Vec<_>>();
 
+        if !labels && let Some(current) = current {
+            self.marker_scroll.scroll_to_item(current);
+        }
         let markers = v_flex()
             .id("markers")
             .max_h(rems(20.))
             .overflow_y_scroll()
+            .track_scroll(&self.marker_scroll)
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.rail_scroll = Some(Autoscroll::new(event.position));
+                    cx.notify();
+                }),
+            )
             .children(rows.into_iter().map(|row| motion::edge(div().child(row))));
-        let markers = smooth::region("markers-scroll", markers, window, cx);
+        let markers = smooth::scroll(
+            "markers-scroll",
+            self.marker_scroll.clone(),
+            markers,
+            window,
+            cx,
+        )
+        .surface(gpui_kit::black().opacity(0.));
 
         v_flex()
             .id("rail")

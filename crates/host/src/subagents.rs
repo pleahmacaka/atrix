@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use atrix_client::subagent::{Step, Thread};
@@ -10,6 +11,18 @@ use serde_json::Value;
 use crate::{Key, search};
 
 const STALE: Duration = Duration::from_secs(300);
+
+const LOOKBACK: u64 = 4 << 20;
+
+const HUSH: Duration = Duration::from_secs(10);
+
+const ENDINGS: [&str; 3] = [
+    "<status>completed</status>",
+    "<status>killed</status>",
+    "<status>failed</status>",
+];
+
+static SCANS: LazyLock<Mutex<HashMap<String, (u64, bool)>>> = LazyLock::new(Default::default);
 
 const TITLE_LIMIT: usize = 120;
 
@@ -36,9 +49,14 @@ pub(crate) async fn serve(key: Key, agent: String, hint: String) -> anyhow::Resu
 fn read(harness: &str, session: &str, agent: &str, hint: &str) -> Option<Thread> {
     let (path, name, mut thread) = match tackroom::split(harness).0 {
         "claude-code" => {
-            let (path, name) = claude_file(session, agent, hint)?;
+            let parent = search::transcript(session)?;
+            let (path, name) = claude_file(&parent, agent, hint)?;
+            let info = meta(&path);
             let mut thread = claude(&lines(&path));
-            thread.kind = meta(&path)["agentType"].as_str().map(str::to_owned);
+            thread.kind = info["agentType"].as_str().map(str::to_owned);
+            thread.done |= info["finished"].as_bool() == Some(true)
+                || info["stoppedByUser"].as_bool() == Some(true)
+                || idle(&path) > HUSH && notified(&parent, agent);
             (path, name, thread)
         }
         "codex" => {
@@ -95,8 +113,54 @@ fn settle(thread: &mut Thread, path: &Path) {
         .map(|took| took.as_secs());
 }
 
-fn claude_file(session: &str, key: &str, hint: &str) -> Option<(PathBuf, String)> {
-    let parent = search::transcript(session)?;
+fn idle(path: &Path) -> Duration {
+    path.metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .unwrap_or_default()
+}
+
+fn notified(parent: &Path, key: &str) -> bool {
+    let Ok(len) = parent.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    let Ok(mut scans) = SCANS.lock() else {
+        return false;
+    };
+    let scan = scans
+        .entry(key.to_owned())
+        .or_insert((len.saturating_sub(LOOKBACK), false));
+    if scan.1 || len <= scan.0 {
+        return scan.1;
+    }
+    let Ok(mut file) = File::open(parent) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(scan.0)).is_err() {
+        return false;
+    }
+
+    let id = format!("<tool-use-id>{key}</tool-use-id>");
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if !line.ends_with('\n') => break,
+            Ok(read) => scan.0 += read as u64,
+        }
+        if line.contains(&id) && ENDINGS.iter().any(|ending| line.contains(ending)) {
+            scan.1 = true;
+            break;
+        }
+    }
+
+    scan.1
+}
+
+fn claude_file(parent: &Path, key: &str, hint: &str) -> Option<(PathBuf, String)> {
     let dir = parent.with_extension("").join("subagents");
     let hint = hint.trim();
     let mut guessed: Option<(SystemTime, PathBuf, String)> = None;
@@ -204,7 +268,11 @@ fn claude(lines: &[Value]) -> Thread {
                 }
             }
             let stop = line["message"]["stop_reason"].as_str();
-            thread.done = !called && matches!(stop, Some("end_turn" | "stop_sequence"));
+            thread.done = !called
+                && matches!(
+                    stop,
+                    Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
+                );
             continue;
         }
 

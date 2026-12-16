@@ -42,6 +42,8 @@ pub const DENIED: &str = "denied";
 
 pub const EXPIRED: &str = "This QR code or link has expired. Show a new one on the other device.";
 
+pub const MIRROR_KEY: &str = "atrix/mirror";
+
 pub const INVITE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 static VIA: OnceLock<(u16, String)> = OnceLock::new();

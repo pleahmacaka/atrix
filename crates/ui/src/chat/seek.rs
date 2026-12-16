@@ -72,3 +72,15 @@ impl Seek {
         })
     }
 }
+
+// gpui re-engages a paused tail while unmeasured items below count as zero height, yanking the view down
+pub fn hold_tail(list: &ListState, nudged: bool) {
+    if !list.is_following_tail() {
+        list.set_follow_mode(FollowMode::Normal);
+    }
+    let offset = -list.scroll_px_offset_for_scrollbar().y;
+    let bottom = offset >= list.max_offset_for_scrollbar().y - px(1.);
+    if nudged && bottom && !list.is_following_tail() {
+        list.set_follow_mode(FollowMode::Tail);
+    }
+}

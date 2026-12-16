@@ -77,6 +77,9 @@ impl Chat {
         let modifiers = keystroke.modifiers;
 
         if keystroke.key == "escape" {
+            if self.viewer.is_some() {
+                return self.close_view(cx);
+            }
             if self
                 .naming
                 .as_ref()
@@ -114,12 +117,7 @@ impl Chat {
         if !slash || window.has_focused_input(cx) || !self.claim(true, window, cx) {
             return false;
         }
-        self.input.update(cx, |input, cx| {
-            if input.value().is_empty() {
-                input.set_value("/", window, cx);
-            }
-            input.focus(window, cx);
-        });
+        self.input.update(cx, |input, cx| input.focus(window, cx));
 
         true
     }

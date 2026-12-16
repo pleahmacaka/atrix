@@ -1,15 +1,16 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, SpringAnimationElement,
+    Anchor, AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, SpringAnimationElement,
     Stateful, Window, div, px,
 };
 
 use super::{MOBILE, Page, Section, Workspace};
+use crate::menu::Dropdown;
 use crate::motion;
 use crate::style::Palette;
 use crate::touch::Touch;
@@ -25,6 +26,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::of(cx);
+        let return_page = window.use_keyed_state("settings-return-page", cx, |_, _| Page::Home);
+        if !matches!(self.page, Page::Settings(_)) {
+            return_page.update(cx, |page, _| *page = self.page.clone());
+        }
 
         if full {
             return self.render_home(surface, &palette, window, cx);
@@ -39,7 +44,6 @@ impl Workspace {
                 .child(keys)
         };
         let mode = match self.page {
-            Page::Settings(section) => Mode::Settings(section),
             Page::Search => Mode::Search,
             Page::Knowledge(_) => Mode::Knowledge,
             _ if self.chatting(cx) => Mode::Chat,
@@ -64,9 +68,6 @@ impl Workspace {
                 .into_any_element()
         });
         let middle = motion::stage(modes, |mode| match mode {
-            Mode::Settings(section) => self
-                .render_settings_nav(*section, &palette, window, cx)
-                .into_any_element(),
             Mode::Search => self.render_facets(&palette, window, cx).into_any_element(),
             Mode::Knowledge => match self.knowledge.clone() {
                 Some(knowledge) => {
@@ -145,13 +146,51 @@ impl Workspace {
                 .unwrap_or_else(|| div().into_any_element())
         });
 
+        let main = v_flex()
+            .size_full()
+            .child(switch)
+            .child(navs)
+            .child(div().flex_1().min_h_0().child(middle))
+            .into_any_element();
+        let view = match self.page {
+            Page::Settings(section) if self.sidebar => SidebarView::Settings(section),
+            _ => SidebarView::Main,
+        };
+        let key = std::mem::discriminant(&view);
+        let views = motion::presence_by("sidebar-view", Some((key, view)), window, cx);
+        let mut main = Some(main);
+        let back_to = return_page.read(cx).clone();
+        let panel = motion::stage(views, |view| match view {
+            SidebarView::Main => main.take().unwrap_or_else(|| div().into_any_element()),
+            SidebarView::Settings(section) => {
+                let target = back_to.clone();
+                let back = h_flex().flex_none().h_12().px_2().items_center().child(
+                    Button::new("settings-back")
+                        .ghost()
+                        .small()
+                        .touch()
+                        .icon(Icon::new(IconName::ArrowLeft))
+                        .label("Back")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.section_open = false;
+                            this.show(target.clone(), cx);
+                        })),
+                );
+
+                v_flex()
+                    .size_full()
+                    .child(back)
+                    .child(self.render_settings_nav(*section, &palette, window, cx))
+                    .into_any_element()
+            }
+        });
+
         v_flex()
             .h_full()
             .w(px(self.sidebar_width))
             .flex_none()
-            .child(switch)
-            .child(navs)
-            .child(div().flex_1().min_h_0().child(middle))
+            .child(div().flex_1().min_h_0().child(panel))
             .child(self.render_footer(window, cx))
             .into_any_element()
     }
@@ -339,14 +378,11 @@ impl Workspace {
             .map_or('?', |c| c.to_ascii_uppercase())
             .to_string();
         let settings = matches!(self.page, Page::Settings(_));
-        let device = h_flex()
-            .id("device")
+        let (hovered, track) = motion::hovering("device-hover", window, cx);
+        let agents = self.agents.clone();
+        let profile = h_flex()
+            .w_full()
             .gap_2p5()
-            .px_2()
-            .h_9()
-            .relative()
-            .rounded_lg()
-            .child(motion::highlight("selection", settings, palette.selected))
             .child(
                 div()
                     .flex_none()
@@ -371,13 +407,40 @@ impl Workspace {
             )
             .when(cfg!(debug_assertions), |row| {
                 row.child(crate::agents::plan("dev", &palette, cx))
-            })
-            .child(
-                Icon::new(IconName::Settings)
-                    .size_4()
-                    .text_color(palette.muted),
-            )
+            });
+        let device = Button::new("device")
+            .custom(ButtonCustomVariant::new(cx).foreground(palette.text))
+            .relative()
+            .w_full()
+            .min_w_0()
+            .h_9()
+            .px_2()
+            .rounded_lg()
             .cursor_pointer()
+            .on_hover(track)
+            .child(motion::highlight("device-hover", hovered, palette.hover))
+            .child(profile)
+            .dropdown(Anchor::BottomLeft, move |menu, _, cx| {
+                super::profile::build(menu, agents.clone(), cx)
+            });
+        let (gear_hovered, gear_track) = motion::hovering("settings-hover", window, cx);
+        let gear = h_flex()
+            .id("open-settings")
+            .relative()
+            .flex_none()
+            .size_9()
+            .justify_center()
+            .rounded_lg()
+            .text_color(palette.muted)
+            .cursor_pointer()
+            .on_hover(gear_track)
+            .child(motion::highlight("selection", settings, palette.selected))
+            .child(motion::highlight(
+                "settings-hover",
+                gear_hovered,
+                palette.hover,
+            ))
+            .child(Icon::new(IconName::Settings).size_4())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.section_open = false;
                 this.show(Page::Settings(Section::General), cx);
@@ -390,13 +453,13 @@ impl Workspace {
             .pt_1()
             .gap_2()
             .children(self.render_upgrade(window, cx))
-            .child(motion::hovered(
-                "device-hover",
-                device,
-                window,
-                cx,
-                move |row, t| row.bg(palette.hover.opacity(t)),
-            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(device))
+                    .child(gear),
+            )
     }
 
     fn open_knowledge(&mut self, cx: &mut Context<Self>) {
@@ -455,9 +518,14 @@ impl Workspace {
 enum Mode {
     Sessions,
     Chat,
-    Settings(Section),
     Search,
     Knowledge,
+}
+
+#[derive(Clone, Copy)]
+enum SidebarView {
+    Main,
+    Settings(Section),
 }
 
 pub(super) fn nav_item(

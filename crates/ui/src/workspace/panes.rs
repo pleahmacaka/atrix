@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use gpui_kit::component::resizable::{
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, AnyElement, Bounds, Context, DragMoveEvent, Entity, EntityId, Pixels, Point,
+    AnimationExt, AnyElement, App, Bounds, Context, DragMoveEvent, Entity, EntityId, Pixels, Point,
     SharedString, StyleRefinement, Subscription, Window, div, px, rems,
 };
 
@@ -41,6 +42,28 @@ pub(super) struct Closing {
     pane: Pane,
     since: Instant,
 }
+
+#[derive(Clone, Default)]
+struct Clock {
+    token: Rc<Cell<u64>>,
+    animating: Rc<Cell<bool>>,
+}
+
+#[derive(Default)]
+struct Flow {
+    anchors: Vec<EntityId>,
+    closings: Vec<(usize, Instant)>,
+    clock: Clock,
+}
+
+struct Column<'a> {
+    cells: Vec<(&'a Pane, Option<Instant>)>,
+    closing: Option<Instant>,
+}
+
+mod columns;
+
+use columns::Shift;
 
 #[derive(Clone)]
 pub(super) struct DraggedSession {
@@ -166,10 +189,12 @@ impl Workspace {
                 ChatEvent::Failed => {}
                 ChatEvent::Back => this.remove_pane(chat.entity_id(), window, cx),
                 ChatEvent::Closed => {
+                    this.forget_tab(chat.entity_id());
                     this.remove_pane(chat.entity_id(), window, cx);
                     this.refresh(cx);
                 }
                 ChatEvent::PopOut => this.pop_out(chat.clone(), window, cx),
+                ChatEvent::Sent => this.pin_tab(chat.entity_id(), cx),
             });
 
         Pane {
@@ -205,7 +230,11 @@ impl Workspace {
             self.activate(chat, typing, window, cx);
             return;
         }
+        if self.reopen_tab(&key, typing, window, cx) {
+            return;
+        }
         if let Some(pane) = self.new_pane(device, entry, window, cx) {
+            self.preview_tab(&pane.chat, cx);
             self.place(pane, typing, window, cx);
         }
     }
@@ -239,7 +268,7 @@ impl Workspace {
             .any(|pane| pane.chat.read(cx).composing(window, cx))
     }
 
-    fn activate(
+    pub(super) fn activate(
         &mut self,
         chat: Entity<Chat>,
         typing: bool,
@@ -467,7 +496,7 @@ impl Workspace {
             .relative()
             .child(chat.cached(StyleRefinement::default().size_full()))
             .child(
-                div().absolute().top_2().right_2().child(
+                div().absolute().top_1().right_1().child(
                     Button::new(("close-pane", id.as_u64()))
                         .ghost()
                         .small()
@@ -490,6 +519,7 @@ impl Workspace {
         let border = div()
             .absolute()
             .inset_0()
+            .rounded_xl()
             .border_1()
             .border_color(primary.opacity(0.35))
             .with_spring(
@@ -525,59 +555,116 @@ impl Workspace {
     }
 
     pub(super) fn render_panes(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut columns: Vec<Vec<(&Pane, Option<Instant>)>> = self
+        let mut columns: Vec<Column> = self
             .panes
             .iter()
-            .map(|panes| panes.iter().map(|pane| (pane, None)).collect())
+            .map(|panes| Column {
+                cells: panes.iter().map(|pane| (pane, None)).collect(),
+                closing: None,
+            })
             .collect();
         for closing in self.closing.iter().rev() {
             let cell = (&closing.pane, Some(closing.since));
             if closing.alone {
-                columns.insert(closing.column.min(columns.len()), vec![cell]);
-            } else if let Some(cells) = columns.get_mut(closing.column) {
-                cells.insert(closing.row.min(cells.len()), cell);
+                columns.insert(
+                    closing.column.min(columns.len()),
+                    Column {
+                        cells: vec![cell],
+                        closing: Some(closing.since),
+                    },
+                );
+            } else if let Some(column) = columns.get_mut(closing.column) {
+                column
+                    .cells
+                    .insert(closing.row.min(column.cells.len()), cell);
             }
         }
+
+        let id = SharedString::from("panes-columns");
+        let state = group(&id, window, cx);
+        let flow = window.use_keyed_state(SharedString::from("panes-columns/flow"), cx, |_, _| {
+            Flow::default()
+        });
+        let anchors: Vec<EntityId> = columns
+            .iter()
+            .map(|column| column.cells[0].0.chat.entity_id())
+            .collect();
+        let closings: Vec<(usize, Instant)> = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, column)| column.closing.map(|since| (ix, since)))
+            .collect();
+        let prev_anchors = flow.read(cx).anchors.clone();
+        let prev_closings = flow.read(cx).closings.clone();
+        let clock = flow.read(cx).clock.clone();
+        let container = state.read(cx).container_size();
+
+        Shift {
+            state: &state,
+            prev_anchors: &prev_anchors,
+            prev_closings: &prev_closings,
+            anchors: &anchors,
+            closings: &closings,
+            container,
+            clock: &clock,
+        }
+        .run(window, cx);
+
+        if prev_anchors != anchors || prev_closings != closings {
+            flow.update(cx, |flow, _| {
+                flow.anchors = anchors;
+                flow.closings = closings;
+            });
+        }
+
+        let free = clock.animating.get();
         let shape = columns
             .iter()
-            .map(|cells| cells.len().to_string())
+            .map(|column| column.cells.len().to_string())
             .collect::<Vec<_>>()
             .join("-");
 
-        let columns = columns
+        let panels = columns
             .into_iter()
             .enumerate()
-            .map(|(column, cells)| {
-                let rows = cells
+            .map(|(column_ix, column)| {
+                let rows = column
+                    .cells
                     .into_iter()
                     .map(|(pane, leaving)| {
                         let body = self.render_pane(pane, leaving, window, cx);
 
                         resizable_panel()
                             .size_range(MIN_HEIGHT..Pixels::MAX)
+                            .flex_basis(px(0.))
                             .child(body)
                     })
                     .collect::<Vec<_>>();
 
-                let id = SharedString::from(format!("panes-{shape}-{column}"));
+                let id = SharedString::from(format!("panes-{shape}-{column_ix}"));
                 let state = group(&id, window, cx);
+                let range = if free || column.closing.is_some() {
+                    px(0.)..Pixels::MAX
+                } else {
+                    MIN_WIDTH..Pixels::MAX
+                };
 
-                resizable_panel().size_range(MIN_WIDTH..Pixels::MAX).child(
-                    v_resizable(id)
-                        .with_state(&state)
-                        .with_handle_appearance(resettable(state))
-                        .children(rows),
-                )
+                resizable_panel()
+                    .size_range(range)
+                    .flex_basis(px(0.))
+                    .child(
+                        v_resizable(id)
+                            .with_state(&state)
+                            .with_handle_appearance(resettable(state))
+                            .children(rows),
+                    )
             })
             .collect::<Vec<_>>();
-
-        let id = SharedString::from(format!("panes-{shape}"));
-        let state = group(&id, window, cx);
 
         h_resizable(id)
             .with_state(&state)
             .with_handle_appearance(resettable(state))
-            .children(columns)
+            .children(panels)
             .into_any_element()
     }
 
@@ -590,7 +677,7 @@ impl Workspace {
         let Page::Chat(chat) = page else {
             return None;
         };
-        let current = self.paned().then(|| (chat.entity_id(), chat.clone()));
+        let current = self.paned().then(|| ((), chat.clone()));
         let phases = motion::presence_by("shared-composer", current, window, cx);
         if phases.is_empty() {
             return None;
@@ -606,13 +693,24 @@ impl Workspace {
         Some(
             div()
                 .w_full()
-                .max_w(rems(48.))
+                .max_w(rems(47.))
                 .mx_auto()
                 .flex_none()
-                .pb_3()
+                .pt_2()
+                .pb_2()
                 .child(dock)
                 .into_any_element(),
         )
+    }
+
+    pub(super) fn split_keys(&self, cx: &App) -> Vec<String> {
+        if !self.paned() {
+            return Vec::new();
+        }
+
+        (self.panes.iter().flatten())
+            .map(|pane| super::sessions::key_text(&pane.chat.read(cx).key()))
+            .collect()
     }
 
     pub(super) fn pane_chat(&self, id: EntityId) -> Option<Entity<Chat>> {
@@ -675,6 +773,12 @@ impl Workspace {
     }
 
     pub(super) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active.filter(|id| {
+            super::tabs::tabbed(cx) && self.tabs.iter().any(|tab| tab.entity_id() == *id)
+        }) {
+            self.close_tab(id, window, cx);
+            return;
+        }
         let Some(id) = self.active.filter(|_| self.active_pane().is_some()) else {
             cx.propagate();
             return;

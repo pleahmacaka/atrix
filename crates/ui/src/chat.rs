@@ -2,6 +2,7 @@ mod ask;
 mod attach;
 mod blocks;
 mod call;
+mod composer;
 mod draft;
 mod find;
 mod mention;
@@ -9,12 +10,18 @@ mod outbox;
 mod place;
 mod rail;
 mod seek;
+mod shells;
 mod slash;
 mod subagents;
+mod tilde;
 mod title;
 mod tool;
+mod viewer;
+mod work;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use acp_room::event::{Down, Event, Participant};
@@ -26,14 +33,13 @@ use futures::future::{Either, select};
 use futures::{FutureExt, StreamExt};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::{Icon, Sizable, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncApp, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, FollowMode, ListAlignment, ListState, MouseButton, MouseDownEvent, SharedString,
-    Subscription, Task, WeakEntity, Window, div, px, rems,
+    Focusable, FollowMode, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
+    SharedString, Subscription, Task, WeakEntity, Window, div, px, rems,
 };
 
 use self::ask::Answers;
@@ -52,9 +58,9 @@ use crate::settings::Settings;
 use crate::style::Palette;
 use crate::transcript::Transcript;
 use crate::voice::call::Call;
-use crate::voice::mic::{Bar, Mic};
+use crate::voice::mic::Mic;
 use crate::workspace::header;
-use crate::{Profile, compose, spawn};
+use crate::{Profile, spawn};
 use crate::{menu, motion, options, smooth};
 
 const FOLLOW: Duration = Duration::from_secs(3);
@@ -62,6 +68,8 @@ const FOLLOW: Duration = Duration::from_secs(3);
 const SETTLE: Duration = Duration::from_millis(400);
 
 const RELOAD_LIMIT: Duration = Duration::from_secs(20);
+
+const OPEN_LIMIT: Duration = Duration::from_secs(3);
 
 const BATCH: usize = 4096;
 
@@ -75,6 +83,7 @@ pub enum ChatEvent {
     Closed,
     Renamed,
     PopOut,
+    Sent,
 }
 
 pub struct Chat {
@@ -107,11 +116,17 @@ pub struct Chat {
     opened: Option<Instant>,
     born: HashMap<usize, Instant>,
     autoscroll: Option<Autoscroll>,
+    rail_scroll: Option<Autoscroll>,
+    launch: Option<(Pixels, Instant)>,
+    work: Entity<work::WorkState>,
+    marker_scroll: gpui_kit::ScrollHandle,
+    wheeled: Rc<Cell<bool>>,
     slash: Suggest,
     queued: Option<(String, Vec<Attachment>)>,
     mentions: mention::Mentions,
     outbox: Outbox,
     started: Option<Instant>,
+    paused: Option<Instant>,
     ticker: Task<()>,
     naming: Option<Naming>,
     retitling: bool,
@@ -122,6 +137,7 @@ pub struct Chat {
     call: Entity<Call>,
     kept: Task<()>,
     subagents: Subagents,
+    viewer: Option<viewer::Viewer>,
     _subscription: Subscription,
     _intercept: Subscription,
     _mic: [Subscription; 2],
@@ -148,16 +164,16 @@ impl Chat {
             let _ = chat.update(cx, |this, cx| this.intercept(event, window, cx));
         });
 
+        let wheeled = Rc::new(Cell::new(false));
         let me = cx.global::<Profile>().me.clone();
         let attach = mcp || Settings::get(cx).atrix_mcp;
         let opened = spawn(cx, open(remote.clone(), entry.clone(), me, attach));
 
         cx.spawn(async move |this, cx| {
-            let frames = match opened.await {
+            let mut frames = match opened.await {
                 Ok(Ok((room, frames))) => {
                     let _ = this.update(cx, |this, cx| {
                         this.room = Some(room);
-                        this.opened = Some(Instant::now());
                         if let Some((text, attachments)) = this.queued.take() {
                             this.post(text, attachments, cx);
                         }
@@ -179,7 +195,17 @@ impl Chat {
                 Err(_) => return,
             };
 
-            Self::follow(this, frames, 0, cx).await;
+            let staged = settle(&mut frames, OPEN_LIMIT, cx).await;
+            let swapped = this.update(cx, |this, cx| {
+                if !staged.options.is_empty() {
+                    Settings::remember(&this.entry.harness, &staged.options, cx);
+                }
+                this.swap(staged, cx);
+                this.opened = Some(Instant::now());
+            });
+            if swapped.is_ok() {
+                Self::follow(this, frames, 0, cx).await;
+            }
         })
         .detach();
         Self::watch(cx);
@@ -195,6 +221,8 @@ impl Chat {
             list: {
                 let list = ListState::new(0, ListAlignment::Top, px(1000.));
                 list.set_follow_mode(FollowMode::Tail);
+                let wheeled = wheeled.clone();
+                list.set_scroll_handler(move |_, _, _| wheeled.set(true));
                 list
             },
             blocks: Vec::new(),
@@ -218,11 +246,17 @@ impl Chat {
             opened: None,
             born: HashMap::new(),
             autoscroll: None,
+            rail_scroll: None,
+            launch: None,
+            work: cx.new(|_| work::WorkState::default()),
+            marker_scroll: gpui_kit::ScrollHandle::new(),
+            wheeled,
             slash: Suggest::default(),
             queued: None,
             mentions: mention::Mentions::default(),
             outbox: Outbox::default(),
             started: None,
+            paused: None,
             ticker: Task::ready(()),
             naming: None,
             retitling: false,
@@ -233,6 +267,7 @@ impl Chat {
             call,
             kept: Task::ready(()),
             subagents: Subagents::default(),
+            viewer: None,
             _subscription: subscription,
             _intercept: intercept,
             _mic: heard_mic,
@@ -294,13 +329,19 @@ impl Chat {
             }
             if running && !ours {
                 self.started = Some(Instant::now());
+                self.paused = None;
                 self.tick(cx);
             }
             if !running {
                 self.started = None;
+                self.paused = None;
             }
             ended |= ours && !running;
         }
+        if std::mem::take(&mut self.transcript.released) {
+            self.reload(self.stamp.clone().unwrap_or_default(), cx);
+        }
+        self.hold_clock();
 
         if configured {
             Settings::remember(&self.entry.harness, &self.transcript.options, cx);
@@ -311,6 +352,28 @@ impl Chat {
             self.flush(cx);
         }
         cx.notify();
+    }
+
+    fn hold_clock(&mut self) {
+        let waiting = self.started.is_some() && self.pending().is_some();
+        self.paused = match (self.paused, waiting) {
+            (None, true) => Some(Instant::now()),
+            (Some(since), false) => {
+                if let Some(started) = &mut self.started {
+                    *started += since.elapsed();
+                }
+                None
+            }
+            (paused, _) => paused,
+        };
+    }
+
+    fn worked(&self) -> Duration {
+        self.started.map_or(Duration::ZERO, |started| {
+            self.paused
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(started)
+        })
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -356,6 +419,7 @@ impl Chat {
             && !self.reloading
             && !self.retitling
             && !self.transcript.running
+            && !self.transcript.mirrored
             && self.heard.elapsed() >= FOLLOW.max(self.reload_cost * 2)
     }
 
@@ -398,52 +462,47 @@ impl Chat {
             let (room, mut frames) = match opened.await {
                 Ok(Ok(opened)) => opened,
                 result => {
-                    if let Ok(Err(error)) = result {
+                    if let Ok(Err(error)) = &result {
                         log::warn!("cannot reload session: {error:#}");
                     }
+                    let reason: SharedString =
+                        "Cannot reload this session. Reopen it to try again.".into();
                     let _ = this.update(cx, |this, cx| {
                         this.reloading = false;
-                        this.failed =
-                            Some("Cannot reload this session. Reopen it to try again.".into());
+                        this.failed = Some(reason);
                         cx.notify();
                     });
                     return;
                 }
             };
 
-            let mut staged = Transcript::default();
-            loop {
-                let wait = if staged.items.is_empty() {
-                    RELOAD_LIMIT
-                } else {
-                    SETTLE
-                };
-                match select(frames.next(), cx.background_executor().timer(wait)).await {
-                    Either::Left((Some(frame), _)) => staged.apply(frame),
-                    Either::Left((None, _)) | Either::Right(_) => break,
-                }
-            }
-
+            let staged = settle(&mut frames, RELOAD_LIMIT, cx).await;
             let swapped = this.update(cx, |this, cx| {
                 this.room = Some(room);
-                this.transcript = staged;
-                this.started = this.transcript.running.then(Instant::now);
-                if this.started.is_some() {
-                    this.tick(cx);
-                }
-                this.relist();
-                this.threads_changed(cx);
+                this.swap(staged, cx);
                 this.reloading = false;
                 this.reload_cost = started.elapsed();
-                this.heard = Instant::now();
-                this.flush(cx);
-                cx.notify();
             });
             if swapped.is_ok() {
                 Self::follow(this, frames, generation, cx).await;
             }
         })
         .detach();
+    }
+
+    fn swap(&mut self, staged: Transcript, cx: &mut Context<Self>) {
+        self.transcript = staged;
+        self.started = self.transcript.running.then(Instant::now);
+        self.paused = None;
+        self.hold_clock();
+        if self.started.is_some() {
+            self.tick(cx);
+        }
+        self.relist();
+        self.threads_changed(cx);
+        self.heard = Instant::now();
+        self.flush(cx);
+        cx.notify();
     }
 
     pub fn key(&self) -> (String, String, String) {
@@ -513,9 +572,8 @@ impl Chat {
         div()
             .relative()
             .w_full()
-            .px_6()
+            .px_4()
             .children(self.render_commands(true, window, cx))
-            .child(self.render_outbox(true, &palette, window, cx))
             .child(self.render_composer(&palette, window, cx))
             .into_any_element()
     }
@@ -536,6 +594,11 @@ impl Chat {
             .me
             .clone()
             .unwrap_or_else(|| cx.global::<Profile>().me.clone())
+    }
+
+    pub fn launch(&mut self, top: Pixels, cx: &mut Context<Self>) {
+        self.launch = Some((top, Instant::now()));
+        cx.notify();
     }
 
     pub fn queue(
@@ -578,16 +641,24 @@ impl Chat {
         cx.notify();
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send(&mut self, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        if self.room.is_none() || (text.is_empty() && self.attachments.is_empty()) {
+        if text.is_empty() && self.attachments.is_empty() {
             return;
         }
 
         let text = self.forward(text, cx);
         let attachments = std::mem::take(&mut self.attachments);
-        if self.transcript.running || !self.outbox.is_empty() {
-            self.outbox.push(text, attachments);
+        cx.emit(ChatEvent::Sent);
+        if now && self.transcript.holds() {
+            self.outbox.defer(text, attachments);
+            self.cancel(cx);
+        } else if self.transcript.holds() || self.room.is_none() || !self.outbox.is_empty() {
+            if now {
+                self.outbox.defer(text, attachments);
+            } else {
+                self.outbox.push(text, attachments);
+            }
             self.flush(cx);
         } else {
             self.post(text, attachments, cx);
@@ -644,143 +715,10 @@ impl Chat {
             self.list
                 .scroll_by(delta.clamp(-current, (max - current).max(px(0.))));
         }
-    }
-
-    fn render_composer(
-        &self,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let focused = self.input.focus_handle(cx).is_focused(window);
-        let dictating = self.mic.read(cx).active();
-        let controls = motion::presence("controls", Some(dictating), window, cx);
-
-        let chat = cx.entity().downgrade();
-        let input = menu::editable(&self.input).child(
-            Textarea::new(&self.input)
-                .appearance(false)
-                .px_0()
-                .on_paste(move |clipboard, window, cx| {
-                    chat.update(cx, |this, cx| this.paste(clipboard, window, cx))
-                        .unwrap_or(false)
-                }),
-        );
-
-        compose::card("composer-focus", focused, palette)
-            .child(
-                div()
-                    .children(self.render_chips(palette, window, cx))
-                    .child(input),
-            )
-            .child(motion::blend(controls, |dictating| {
-                if *dictating {
-                    Bar::new(&self.mic).into_any_element()
-                } else {
-                    self.render_controls(palette, window, cx)
-                }
-            }))
-            .into_any_element()
-    }
-
-    fn render_controls(
-        &self,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let running = self.transcript.running;
-        let ready = self.room.is_some();
-
-        let status = if let Some(failed) = &self.failed {
-            Some((true, failed.clone()))
-        } else if let Some(error) = self.mic.read(cx).error() {
-            Some((true, error))
-        } else if !ready {
-            Some((false, SharedString::from("Opening session")))
-        } else {
-            None
-        };
-        let status = motion::slot(
-            motion::presence("status", status, window, cx),
-            |(failed, text)| {
-                if *failed {
-                    div()
-                        .text_color(palette.danger)
-                        .child(text.clone())
-                        .into_any_element()
-                } else {
-                    ShimmerText::new(text.clone()).into_any_element()
-                }
-            },
-        );
-
-        let pickers = options::render(
-            "option",
-            &self.transcript.options,
-            &Settings::defaults(&self.entry.harness, cx),
-            &compose::pick(cx.entity().downgrade(), Self::configure),
-            palette,
-            window,
-            cx,
-        )
-        .into_any_element();
-
-        let action = motion::slot(
-            motion::presence("action", Some(running), window, cx),
-            |running| {
-                if *running {
-                    Button::new("cancel")
-                        .primary()
-                        .small()
-                        .icon(Icon::new(IconName::Square))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-                        .into_any_element()
-                } else {
-                    Button::new("send")
-                        .primary()
-                        .small()
-                        .icon(Icon::new(IconName::ArrowRight))
-                        .rounded_full()
-                        .disabled(!ready)
-                        .when(ready, |button| button.cursor_pointer())
-                        .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                        .into_any_element()
-                }
-            },
-        );
-
-        h_flex()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child(
-                        Button::new("attach")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Paperclip))
-                            .tooltip("Attach files")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
-                    )
-                    .child(pickers)
-                    .child(status),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(self.mic.clone())
-                    .child(self.call.clone())
-                    .child(action),
-            )
-            .into_any_element()
+        seek::hold_tail(&self.list, self.wheeled.take() || self.autoscroll.is_some());
+        if let Some(state) = self.rail_scroll.as_mut() {
+            autoscroll::scroll(&self.marker_scroll, state.step(window));
+        }
     }
 }
 
@@ -800,13 +738,24 @@ impl Render for Chat {
         let transcript = self.render_view(&palette, window, cx);
         let rail = self.render_rail(&palette, window, cx);
         let commands = self.render_commands(!self.shared, window, cx);
-        let outbox = self.render_outbox(!self.shared, &palette, window, cx);
+        self.arm_tuck(cx);
+        let outbox = self.render_outbox(&palette, window, cx);
         let tree = self.render_tree(&palette, window, cx);
         let finder = self.render_find(&palette, window, cx);
         let autoscroll = autoscroll::overlay(
+            "autoscroll",
             self.autoscroll.as_ref(),
             cx.entity().downgrade(),
             |this| &mut this.autoscroll,
+            &palette,
+            window,
+            cx,
+        );
+        let rail_scroll = autoscroll::overlay(
+            "rail-autoscroll",
+            self.rail_scroll.as_ref(),
+            cx.entity().downgrade(),
+            |this| &mut this.rail_scroll,
             &palette,
             window,
             cx,
@@ -827,12 +776,15 @@ impl Render for Chat {
                 this.attach(attach::files(paths), window, cx);
             }))
             .child(div().absolute().size_0().track_focus(&self.anchor))
+            .children(self.render_viewer(window, cx))
             .children(autoscroll)
+            .children(rail_scroll)
             .when(self.place != Place::Window, |column| {
                 column.child(
                     header(title.flex_1())
-                        .h_10()
-                        .when(self.shared, |row| row.pr_10())
+                        .h_8()
+                        .px_3()
+                        .when(self.shared, |row| row.pr_9())
                         .when(self.back, |row| {
                             row.child(
                                 Button::new("find-open")
@@ -866,15 +818,17 @@ impl Render for Chat {
                     .children(rail)
                     .child(finder),
             )
-            .child(
+            .child(motion::fly(
+                self.launch,
                 div()
                     .w_full()
-                    .max_w(rems(48.))
+                    .max_w(rems(if self.back { 47.75 } else { 48. }))
                     .mx_auto()
-                    .when(self.back, |column| column.px_3())
-                    .when(!self.back, |column| column.px_6())
+                    .when(self.back, |column| column.pl_3())
+                    .when(!self.back, |column| column.pl_4())
+                    .pr_8()
                     .flex_none()
-                    .pb_3()
+                    .pb_2()
                     .relative()
                     .children(commands)
                     .child(outbox)
@@ -894,7 +848,7 @@ impl Render for Chat {
                         }
                         None => self.render_composer(&palette, window, cx),
                     })),
-            )
+            ))
     }
 }
 
@@ -915,4 +869,23 @@ async fn open(
     });
 
     Ok((room, rx))
+}
+
+async fn settle(frames: &mut Frames, limit: Duration, cx: &mut AsyncApp) -> Transcript {
+    let mut staged = Transcript::default();
+    let began = Instant::now();
+    loop {
+        let left = limit.saturating_sub(began.elapsed());
+        let wait = if staged.items.is_empty() {
+            left
+        } else {
+            SETTLE.min(left)
+        };
+        match select(frames.next(), cx.background_executor().timer(wait)).await {
+            Either::Left((Some(frame), _)) => staged.apply(frame),
+            Either::Left((None, _)) | Either::Right(_) => break,
+        }
+    }
+
+    staged
 }

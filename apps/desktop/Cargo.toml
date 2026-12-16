@@ -6,10 +6,10 @@ edition.workspace = true
 [dependencies]
 agent-client-protocol = "5.6"
 anyhow = "1.0.105"
-atrix-client = { version = "0.4.6", path = "../../crates/client" }
-atrix-host = { version = "0.4.6", path = "../../crates/host" }
+atrix-client = { version = "0.4.7", path = "../../crates/client" }
+atrix-host = { version = "0.4.7", path = "../../crates/host" }
 atrix-remote = { version = "0.4.6", path = "../../crates/remote" }
-atrix-ui = { version = "0.4.6", path = "../../crates/ui" }
+atrix-ui = { version = "0.4.7", path = "../../crates/ui" }
 base64 = "0.23.1"
 dirs = "7.0.0"
 env_logger = "0.11.12"
@@ -24,14 +24,17 @@ rmcp = { version = "3.13.0", default-features = false, features = ["server", "ma
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
-tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [features]
 hot-reload = ["dep:gpui-pre"]
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 x11rb = "0.13.2"
+
+[build-dependencies]
+embed-resource = "3.0.12"

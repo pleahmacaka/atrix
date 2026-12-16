@@ -1,4 +1,5 @@
 mod bar;
+mod barge;
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, Task, WeakEntity, Window, div};
 
 use self::bar::Bar;
-use super::listen::{Dictation, Failure};
+use self::barge::Barge;
+use super::listen::{self, Dictation, Failure};
 use super::route;
 use super::speak::{self, Speaker};
 use crate::chat::Chat;
@@ -26,12 +28,6 @@ Do not use markdown, lists, tables, links or code unless asked.";
 const POLL: Duration = Duration::from_millis(50);
 
 const SPEECH: f32 = 0.02;
-
-const BARGE: f32 = 0.06;
-
-const BARGE_HOLD: Duration = Duration::from_millis(350);
-
-const BARGE_GAP: Duration = Duration::from_millis(300);
 
 const TAIL: Duration = Duration::from_millis(800);
 
@@ -53,14 +49,8 @@ enum Stage {
     Listening,
     Closing,
     Sending(String),
-    Thinking {
-        seen: bool,
-        since: Instant,
-    },
-    Speaking {
-        since: Instant,
-        loud: Option<(Instant, Instant)>,
-    },
+    Thinking { seen: bool, since: Instant },
+    Speaking { since: Instant, barge: Barge },
 }
 
 struct Live {
@@ -74,6 +64,9 @@ struct Live {
     loud: Instant,
     hushed: Option<Instant>,
     held: Vec<f32>,
+    spoken: String,
+    check: Option<Task<()>>,
+    doubted: bool,
     level: f32,
     _poll: Task<()>,
 }
@@ -140,6 +133,9 @@ impl Call {
             loud: Instant::now(),
             hushed: None,
             held: Vec::new(),
+            spoken: String::new(),
+            check: None,
+            doubted: false,
             level: 0.,
             _poll: poll,
         });
@@ -200,6 +196,18 @@ impl Call {
         self.live.as_ref().is_some_and(|live| live.muted)
     }
 
+    fn checked(&mut self, echo: bool, cx: &mut Context<Self>) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        live.check = None;
+        let doubted = std::mem::replace(&mut live.doubted, !echo);
+        if !echo && doubted && matches!(live.stage, Stage::Speaking { .. }) {
+            interrupt(live);
+            cx.notify();
+        }
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(live) = self.live.as_mut() else {
             return false;
@@ -219,8 +227,8 @@ impl Call {
                 think(live, seen, since, &self.chat, cx);
                 Ok(())
             }
-            Stage::Speaking { since, loud } => {
-                speaking(live, since, loud, cx);
+            Stage::Speaking { since, barge } => {
+                speaking(live, since, barge, cx);
                 Ok(())
             }
         };
@@ -340,22 +348,25 @@ fn think(
         live.stage = Stage::Listening;
         return;
     }
-    live.speaker.say(spoken);
+    live.speaker.say(spoken.clone());
+    live.spoken = spoken;
     live.stage = Stage::Speaking {
         since: Instant::now(),
-        loud: None,
+        barge: Barge::default(),
     };
 }
 
-fn speaking(live: &mut Live, since: Instant, loud: Option<(Instant, Instant)>, cx: &Context<Call>) {
+fn speaking(live: &mut Live, since: Instant, mut barge: Barge, cx: &mut Context<Call>) {
     if live.speaker.speaking() || since.elapsed() <= POLL * 4 {
         live.hushed = None;
     } else if live.hushed.get_or_insert_with(Instant::now).elapsed() > TAIL {
         live.hushed = None;
         live.ear = None;
+        live.check = None;
+        live.doubted = false;
         return;
     }
-    live.stage = Stage::Speaking { since, loud };
+    live.stage = Stage::Speaking { since, barge };
     if live.muted {
         return;
     }
@@ -364,20 +375,41 @@ fn speaking(live: &mut Live, since: Instant, loud: Option<(Instant, Instant)>, c
         return;
     };
 
-    let now = Instant::now();
-    let loud = match loud {
-        _ if ear.level() <= BARGE => loud.filter(|(_, last)| last.elapsed() < BARGE_GAP),
-        Some((began, _)) => Some((began, now)),
-        None => Some((now, now)),
-    };
-    if loud.is_some_and(|(began, _)| began.elapsed() > BARGE_HOLD) {
-        live.held = ear.held();
-        live.speaker.stop();
-        live.ear = None;
-        live.stage = Stage::Listening;
+    let loud = barge.hear(ear.level());
+    live.stage = Stage::Speaking { since, barge };
+    if !loud || !live.speaker.audible() || live.check.is_some() {
         return;
     }
-    live.stage = Stage::Speaking { since, loud };
+    let Some((model, folder)) = super::selected(cx) else {
+        interrupt(live);
+        return;
+    };
+    let (samples, rate) = ear.recent();
+    let spoken = live.spoken.clone();
+    live.check = Some(cx.spawn(async move |this, cx| {
+        let echo = cx
+            .background_spawn(async move {
+                let heard = listen::once(&folder, model, &samples, rate);
+                let echo = heard
+                    .as_deref()
+                    .is_some_and(|heard| barge::echo(heard, &spoken));
+                log::debug!("barge check heard {heard:?}, echo {echo}");
+
+                echo
+            })
+            .await;
+        let _ = this.update(cx, |this, cx| this.checked(echo, cx));
+    }));
+}
+
+fn interrupt(live: &mut Live) {
+    if let Some(ear) = live.ear.take() {
+        live.held = ear.held();
+    }
+    live.speaker.stop();
+    live.check = None;
+    live.doubted = false;
+    live.stage = Stage::Listening;
 }
 
 impl Render for Call {

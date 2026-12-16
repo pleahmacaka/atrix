@@ -84,7 +84,7 @@ impl Workspace {
         }
     }
 
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         if matches!(self.page, Page::Settings(_)) || self.remote.is_none() {
             return;
         }

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use atrix_client::Remote;
@@ -55,6 +55,7 @@ pub struct Shared {
     done: AtomicBool,
     failed: Mutex<Option<Failure>>,
     held: Arc<Mutex<Vec<f32>>>,
+    rate: AtomicI32,
 }
 
 impl Shared {
@@ -64,6 +65,11 @@ impl Shared {
 
     pub fn set_level(&self, level: f32) {
         self.level.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn set_rate(&self, rate: i32) {
+        self.rate.store(rate, Ordering::Relaxed);
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -100,6 +106,17 @@ impl Dictation {
             .lock()
             .map(|mut held| std::mem::take(&mut *held))
             .unwrap_or_default()
+    }
+
+    pub fn recent(&self) -> (Vec<f32>, i32) {
+        let held = self
+            .shared
+            .held
+            .lock()
+            .map(|held| held.clone())
+            .unwrap_or_default();
+
+        (held, self.shared.rate.load(Ordering::Relaxed))
     }
 
     pub fn meter(input: Option<String>) -> Self {
@@ -182,7 +199,12 @@ fn meter(_: Option<&str>, _: &Arc<Shared>) -> Result<(), Failure> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use super::engine::{has_input, inputs};
+pub use super::engine::{has_input, inputs, once};
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn once(_: &std::path::Path, _: &Model, _: &[f32], _: i32) -> Option<String> {
+    None
+}
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn inputs() -> Vec<(String, String)> {

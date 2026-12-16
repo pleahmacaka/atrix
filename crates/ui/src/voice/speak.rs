@@ -126,6 +126,10 @@ impl Speaker {
     pub fn speaking(&self) -> bool {
         false
     }
+
+    pub fn audible(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -209,6 +213,10 @@ mod native {
 
         pub fn speaking(&self) -> bool {
             self.queued.load(Ordering::Acquire) > 0 || self.speaking.load(Ordering::Relaxed)
+        }
+
+        pub fn audible(&self) -> bool {
+            self.speaking.load(Ordering::Relaxed)
         }
     }
 

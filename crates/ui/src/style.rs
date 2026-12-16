@@ -40,13 +40,13 @@ impl Palette {
     }
 
     pub fn new(tint: Option<f32>) -> Self {
-        let alpha = tint.unwrap_or(1.);
+        let alpha = (tint.unwrap_or(1.) + 0.15).min(1.);
         let window: Hsla = rgb(0x0a0a0a).into();
         let panel: Hsla = rgb(0x181818).into();
 
         Self {
             window: window.opacity(alpha),
-            panel: panel.opacity((alpha + 0.15).min(1.)),
+            panel: panel.opacity(alpha),
             raised: rgb(0x212121).into(),
             bubble: rgb(0x2a2a2a).into(),
             border: rgb(0x262626).into(),

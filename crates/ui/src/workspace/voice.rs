@@ -7,7 +7,7 @@ use bytesize::ByteSize;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, Context, SharedString, Task, Window, div, px, relative, rems, rgba,
@@ -23,6 +23,8 @@ use crate::style::Palette;
 use crate::voice::{self, Fetch, MODELS, Model};
 
 const PROGRESS: Duration = Duration::from_millis(250);
+
+const OLD: &str = "Old model files";
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -193,10 +195,18 @@ impl Workspace {
         .detach();
     }
 
-    fn discard(&mut self, data: PathBuf, name: String, cx: &mut Context<Self>) {
+    fn discard(&mut self, data: PathBuf, cx: &mut Context<Self>) {
+        let names: Vec<String> = self
+            .voice
+            .leftovers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         let removed = cx.background_executor().spawn(async move {
-            if let Err(error) = voice::discard(&data, &name) {
-                log::warn!("cannot remove {name}: {error:#}");
+            for name in names {
+                if let Err(error) = voice::discard(&data, &name) {
+                    log::warn!("cannot remove {name}: {error:#}");
+                }
             }
             voice::leftovers(&data)
         });
@@ -218,20 +228,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let shown = self
-            .voice
-            .leftovers
-            .iter()
-            .filter(|(name, _)| filter.admits(name))
-            .map(|leftover| (leftover.0.clone(), leftover.clone()))
-            .collect();
+        let size: u64 = self.voice.leftovers.iter().map(|(_, size)| size).sum();
+        let shown = (!self.voice.leftovers.is_empty() && filter.admits(OLD)).then_some(size);
 
-        motion::presence_list("voice-leftovers", shown, window, cx)
+        motion::presence("voice-leftovers", shown, window, cx)
             .iter()
             .map(|phase| {
-                let (name, size) = phase.value.clone();
                 let data = data.to_owned();
-                let line = titled(name.clone(), name.contains("cohere"), palette).child(
+                let line = titled(OLD, false, palette).child(
                     h_flex()
                         .flex_none()
                         .gap_3()
@@ -240,16 +244,16 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(palette.muted)
-                                .child(ByteSize::b(size).display().si().to_string()),
+                                .child(ByteSize::b(phase.value).display().si().to_string()),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("remove-leftover/{name}")))
+                            Button::new("remove-leftovers")
                                 .ghost()
                                 .small()
                                 .label("Remove")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.discard(data.clone(), name.clone(), cx);
+                                    this.discard(data.clone(), cx);
                                 })),
                         ),
                 );
@@ -271,12 +275,16 @@ impl Workspace {
         };
 
         let installed = !self.voice.installed.is_empty() || voice::route::remote_ready(cx);
+        let fetching = !self.voice.fetches.is_empty();
+        let fetch = data.clone();
         let enable = row("Voice input").child(
             Switch::new("voice-input")
-                .checked(installed && Settings::get(cx).voice)
-                .disabled(!installed)
-                .when(installed, |switch| switch.cursor_pointer())
-                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                .checked((installed || fetching) && Settings::get(cx).voice)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                    if *checked && !installed && this.voice.fetches.is_empty() {
+                        this.fetch(fetch.clone(), &MODELS[0], cx);
+                    }
                     this.change(window, cx, |settings| settings.voice = *checked);
                 })),
         );
@@ -301,11 +309,7 @@ impl Workspace {
         }));
         let models = models.children(self.render_leftovers(filter, &data, palette, window, cx));
         let models_open = MODELS.iter().any(|model| filter.admits(model.name))
-            || self
-                .voice
-                .leftovers
-                .iter()
-                .any(|(name, _)| filter.admits(name));
+            || self.voice.leftovers.iter().any(|_| filter.admits(OLD));
 
         v_flex()
             .child(group(
@@ -438,6 +442,7 @@ pub(super) fn names() -> Vec<String> {
     ]
     .into_iter()
     .chain(MODELS.iter().map(|model| model.name))
+    .chain([OLD])
     .map(str::to_owned)
     .collect()
 }
