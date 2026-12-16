@@ -89,7 +89,7 @@ jobs:
           git clone --filter=blob:none https://github.com/k2-fsa/sherpa-onnx sherpa-src
           git -C sherpa-src checkout bac966d783e45b7661235bae406a0a38232cb3c4
           cmake -S sherpa-src -B sherpa-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSHERPA_ONNX_ENABLE_C_API=ON -DSHERPA_ONNX_ENABLE_TTS=OFF -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF -DSHERPA_ONNX_ENABLE_BINARY=OFF -DSHERPA_ONNX_ENABLE_TESTS=OFF -DSHERPA_ONNX_ENABLE_PYTHON=OFF -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_BUILD_C_API_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=sherpa-install
-          cmake --build sherpa-build --config Release --target install --parallel
+          cmake --build sherpa-build --config Release --target install --parallel "$(nproc)"
           mkdir sherpa-lib
           cp sherpa-install/lib/*.a sherpa-lib
       - run: echo "SHERPA_ONNX_LIB_DIR=$GITHUB_WORKSPACE/sherpa-lib" >> "$GITHUB_ENV"
