@@ -54,6 +54,7 @@ pub struct Shared {
     stop: AtomicBool,
     done: AtomicBool,
     failed: Mutex<Option<Failure>>,
+    held: Arc<Mutex<Vec<f32>>>,
 }
 
 impl Shared {
@@ -63,6 +64,11 @@ impl Shared {
 
     pub fn set_level(&self, level: f32) {
         self.level.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn buffer(&self) -> Arc<Mutex<Vec<f32>>> {
+        self.held.clone()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -81,7 +87,19 @@ pub struct Dictation {
 
 impl Dictation {
     pub fn start(resolve: Resolve, input: Option<String>) -> Self {
-        Self::spawn(move |shared| run(resolve, input.as_deref(), shared))
+        Self::resume(resolve, input, Vec::new())
+    }
+
+    pub fn resume(resolve: Resolve, input: Option<String>, held: Vec<f32>) -> Self {
+        Self::spawn(move |shared| run(resolve, input.as_deref(), held, shared))
+    }
+
+    pub fn held(&self) -> Vec<f32> {
+        self.shared
+            .held
+            .lock()
+            .map(|mut held| std::mem::take(&mut *held))
+            .unwrap_or_default()
     }
 
     pub fn meter(input: Option<String>) -> Self {
@@ -139,12 +157,17 @@ impl Drop for Dictation {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
-    super::engine::run(resolve, input, shared)
+fn run(
+    resolve: Resolve,
+    input: Option<&str>,
+    held: Vec<f32>,
+    shared: &Arc<Shared>,
+) -> Result<(), Failure> {
+    super::engine::run(resolve, input, held, shared)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn run(_: Resolve, _: Option<&str>, _: &Arc<Shared>) -> Result<(), Failure> {
+fn run(_: Resolve, _: Option<&str>, _: Vec<f32>, _: &Arc<Shared>) -> Result<(), Failure> {
     Err(Failure::Microphone)
 }
 

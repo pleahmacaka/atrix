@@ -22,6 +22,8 @@ const POLL: Duration = Duration::from_millis(40);
 
 const SEND: Duration = Duration::from_millis(120);
 
+const HELD_SECONDS: usize = 1;
+
 const LANGUAGES: [&str; 14] = [
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
@@ -93,7 +95,7 @@ fn transcribe(recognizer: &OfflineRecognizer, samples: &[f32], language: &str) -
 
     stream
         .get_result()
-        .map(|result| result.text.trim().to_owned())
+        .map(|result| result.text.replace("<unk>", "").trim().to_owned())
         .unwrap_or_default()
 }
 
@@ -107,8 +109,13 @@ pub fn recognize(data: &Path, samples: &[f32], language: &str) -> anyhow::Result
     Ok(transcribe(&recognizer, samples, language))
 }
 
-pub fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
-    let raw = Arc::new(Mutex::new(Vec::new()));
+pub fn run(
+    resolve: Resolve,
+    input: Option<&str>,
+    held: Vec<f32>,
+    shared: &Arc<Shared>,
+) -> Result<(), Failure> {
+    let raw = Arc::new(Mutex::new(held));
     let (stream, rate) = open(raw.clone(), input, shared).map_err(|error| {
         log::warn!("cannot open the microphone: {error:#}");
         if super::listen::has_input() {
@@ -206,8 +213,8 @@ pub fn run(resolve: Resolve, input: Option<&str>, shared: &Arc<Shared>) -> Resul
 }
 
 pub fn meter(input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
-    let raw = Arc::new(Mutex::new(Vec::new()));
-    let (stream, _) = open(raw.clone(), input, shared).map_err(|error| {
+    let raw = shared.buffer();
+    let (stream, rate) = open(raw.clone(), input, shared).map_err(|error| {
         log::warn!("cannot open the microphone: {error:#}");
         Failure::Busy
     })?;
@@ -215,7 +222,8 @@ pub fn meter(input: Option<&str>, shared: &Arc<Shared>) -> Result<(), Failure> {
     while !shared.stopping() {
         std::thread::sleep(POLL);
         if let Ok(mut raw) = raw.lock() {
-            raw.clear();
+            let excess = raw.len().saturating_sub(rate as usize * HELD_SECONDS);
+            raw.drain(..excess);
         }
     }
     drop(stream);

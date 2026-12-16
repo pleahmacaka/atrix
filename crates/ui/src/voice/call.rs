@@ -31,6 +31,10 @@ const BARGE: f32 = 0.06;
 
 const BARGE_HOLD: Duration = Duration::from_millis(350);
 
+const BARGE_GAP: Duration = Duration::from_millis(300);
+
+const TAIL: Duration = Duration::from_millis(800);
+
 const SILENCE: Duration = Duration::from_millis(1300);
 
 const STARTING: Duration = Duration::from_secs(20);
@@ -55,7 +59,7 @@ enum Stage {
     },
     Speaking {
         since: Instant,
-        loud: Option<Instant>,
+        loud: Option<(Instant, Instant)>,
     },
 }
 
@@ -68,6 +72,8 @@ struct Live {
     heard: String,
     changed: Instant,
     loud: Instant,
+    hushed: Option<Instant>,
+    held: Vec<f32>,
     level: f32,
     _poll: Task<()>,
 }
@@ -132,6 +138,8 @@ impl Call {
             heard: String::new(),
             changed: Instant::now(),
             loud: Instant::now(),
+            hushed: None,
+            held: Vec::new(),
             level: 0.,
             _poll: poll,
         });
@@ -245,7 +253,11 @@ fn listen(live: &mut Live, closing: bool, cx: &mut Context<Call>) -> Result<(), 
     let Some(ear) = &live.ear else {
         let resolve = route::plan(cx).ok_or(Failure::Model)?;
         let input = Settings::get(cx).microphone.clone();
-        live.ear = Some(Dictation::start(resolve, input));
+        live.ear = Some(Dictation::resume(
+            resolve,
+            input,
+            std::mem::take(&mut live.held),
+        ));
         live.seen = 0;
         live.heard.clear();
         live.changed = Instant::now();
@@ -335,8 +347,11 @@ fn think(
     };
 }
 
-fn speaking(live: &mut Live, since: Instant, loud: Option<Instant>, cx: &Context<Call>) {
-    if !live.speaker.speaking() && since.elapsed() > POLL * 4 {
+fn speaking(live: &mut Live, since: Instant, loud: Option<(Instant, Instant)>, cx: &Context<Call>) {
+    if live.speaker.speaking() || since.elapsed() <= POLL * 4 {
+        live.hushed = None;
+    } else if live.hushed.get_or_insert_with(Instant::now).elapsed() > TAIL {
+        live.hushed = None;
         live.ear = None;
         return;
     }
@@ -349,12 +364,14 @@ fn speaking(live: &mut Live, since: Instant, loud: Option<Instant>, cx: &Context
         return;
     };
 
-    let loud = if ear.level() > BARGE {
-        Some(loud.unwrap_or_else(Instant::now))
-    } else {
-        None
+    let now = Instant::now();
+    let loud = match loud {
+        _ if ear.level() <= BARGE => loud.filter(|(_, last)| last.elapsed() < BARGE_GAP),
+        Some((began, _)) => Some((began, now)),
+        None => Some((now, now)),
     };
-    if loud.is_some_and(|loud| loud.elapsed() > BARGE_HOLD) {
+    if loud.is_some_and(|(began, _)| began.elapsed() > BARGE_HOLD) {
+        live.held = ear.held();
         live.speaker.stop();
         live.ear = None;
         live.stage = Stage::Listening;
