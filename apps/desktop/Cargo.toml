@@ -6,10 +6,10 @@ edition.workspace = true
 [dependencies]
 agent-client-protocol = "5.6"
 anyhow = "1.0.105"
-atrix-client = { version = "0.4.5", path = "../../crates/client" }
-atrix-host = { version = "0.4.5", path = "../../crates/host" }
-atrix-remote = { version = "0.4.5", path = "../../crates/remote" }
-atrix-ui = { version = "0.4.5", path = "../../crates/ui" }
+atrix-client = { version = "0.4.6", path = "../../crates/client" }
+atrix-host = { version = "0.4.6", path = "../../crates/host" }
+atrix-remote = { version = "0.4.6", path = "../../crates/remote" }
+atrix-ui = { version = "0.4.6", path = "../../crates/ui" }
 base64 = "0.23.1"
 dirs = "7.0.0"
 env_logger = "0.11.12"
