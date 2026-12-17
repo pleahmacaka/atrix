@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use gpui_kit::{FollowMode, ListOffset, ListState, Window, px};
 
 use crate::smooth;
@@ -26,6 +28,7 @@ impl Target {
 pub struct Seek {
     pub target: Target,
     left: ListOffset,
+    last: Option<Instant>,
 }
 
 impl Seek {
@@ -33,6 +36,7 @@ impl Seek {
         Self {
             target,
             left: list.logical_scroll_top(),
+            last: None,
         }
     }
 
@@ -63,11 +67,16 @@ impl Seek {
             return None;
         }
 
-        list.scroll_by(smooth::ease(remaining));
+        let now = Instant::now();
+        let elapsed = self
+            .last
+            .map_or(smooth::FRAME, |last| (now - last).as_secs_f32());
+        list.scroll_by(smooth::ease(remaining, elapsed));
         window.request_animation_frame();
 
         Some(Self {
             left: list.logical_scroll_top(),
+            last: Some(now),
             ..self
         })
     }

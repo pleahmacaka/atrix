@@ -5,6 +5,7 @@ mod call;
 mod composer;
 mod draft;
 mod find;
+mod memo;
 mod mention;
 mod outbox;
 mod place;
@@ -31,10 +32,8 @@ use atrix_client::{Remote, SessionEntry};
 use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
 use futures::{FutureExt, StreamExt};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::{Icon, Sizable, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncApp, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
@@ -59,7 +58,7 @@ use crate::style::Palette;
 use crate::transcript::Transcript;
 use crate::voice::call::Call;
 use crate::voice::mic::Mic;
-use crate::workspace::header;
+use crate::workspace::MOBILE;
 use crate::{Profile, spawn};
 use crate::{menu, motion, options, smooth};
 
@@ -125,6 +124,7 @@ pub struct Chat {
     queued: Option<(String, Vec<Attachment>)>,
     mentions: mention::Mentions,
     outbox: Outbox,
+    last_agent: Option<usize>,
     started: Option<Instant>,
     paused: Option<Instant>,
     ticker: Task<()>,
@@ -255,6 +255,7 @@ impl Chat {
             queued: None,
             mentions: mention::Mentions::default(),
             outbox: Outbox::default(),
+            last_agent: None,
             started: None,
             paused: None,
             ticker: Task::ready(()),
@@ -734,7 +735,14 @@ impl Render for Chat {
         self.scroll(window);
 
         let palette = Palette::of(cx);
-        let title = self.render_title(&palette, window, cx);
+        let floating = self.place != Place::Window && (self.back || MOBILE);
+        let headed = self.place != Place::Window && !floating;
+        let header = motion::presence("chat-header", headed.then_some(()), window, cx);
+        let header = motion::band(header, |_| {
+            self.render_header(&palette, window, cx).into_any_element()
+        });
+        let chrome = motion::presence("chat-chrome", floating.then_some(()), window, cx);
+        let chrome = motion::slot(chrome, |_| self.render_chrome(&palette, window, cx));
         let transcript = self.render_view(&palette, window, cx);
         let rail = self.render_rail(&palette, window, cx);
         let commands = self.render_commands(!self.shared, window, cx);
@@ -771,6 +779,7 @@ impl Render for Chat {
         );
 
         v_flex()
+            .relative()
             .size_full()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach(attach::files(paths), window, cx);
@@ -779,27 +788,7 @@ impl Render for Chat {
             .children(self.render_viewer(window, cx))
             .children(autoscroll)
             .children(rail_scroll)
-            .when(self.place != Place::Window, |column| {
-                column.child(
-                    header(title.flex_1())
-                        .h_8()
-                        .px_3()
-                        .when(self.shared, |row| row.pr_9())
-                        .when(self.back, |row| {
-                            row.child(
-                                Button::new("find-open")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(IconName::Search))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_find(window, cx)
-                                    })),
-                            )
-                        })
-                        .children(self.render_pop(cx)),
-                )
-            })
+            .child(header)
             .child(tree)
             .child(
                 div()
@@ -807,6 +796,7 @@ impl Render for Chat {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .when(floating, |area| area.pt(px(72.)))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -849,6 +839,7 @@ impl Render for Chat {
                         None => self.render_composer(&palette, window, cx),
                     })),
             ))
+            .child(div().absolute().top_0().left_0().right_0().child(chrome))
     }
 }
 

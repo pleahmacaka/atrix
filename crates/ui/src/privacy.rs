@@ -40,9 +40,11 @@ pub fn init(cx: &mut App) {
 
     cx.spawn(async move |cx| {
         loop {
-            let sharing = cx
-                .background_spawn(async { is_screen_sharing::is_screen_sharing() })
-                .await;
+            let wanted = cx.update(|cx| Settings::get(cx).share_blur);
+            let sharing = wanted
+                && cx
+                    .background_spawn(async { is_screen_sharing::is_screen_sharing() })
+                    .await;
             cx.update(|cx| {
                 if cx.global::<Sharing>().0 != sharing {
                     cx.set_global(Sharing(sharing));

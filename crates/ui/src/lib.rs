@@ -35,8 +35,8 @@ use futures::channel::oneshot;
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::{
     App, AppContext, Bounds, Context, Edges, Entity, Global, IntoElement, KeyBinding,
-    ParentElement, Pixels, Render, StyleRefinement, Styled, Window, WindowBounds, WindowOptions,
-    div, prelude::FluentBuilder,
+    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder,
 };
 
 gpui_kit::actions!(
@@ -249,11 +249,7 @@ impl Render for Frame {
         div()
             .size_full()
             .relative()
-            .child(
-                self.workspace
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            )
+            .child(self.workspace.clone())
             .children(self.lock.clone())
             .when(touch::MOBILE, |frame| frame.child(touch::release()))
     }

@@ -20,7 +20,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let wide = window.viewport_size().width >= px(WIDE);
-        let toggle = motion::presence("sidebar-toggle", wide.then_some(()), window, cx);
+        let toggle = motion::presence(
+            "sidebar-toggle",
+            (wide && !self.sidebar).then_some(()),
+            window,
+            cx,
+        );
         let toggle = motion::slot(toggle, |_| {
             div()
                 .occlude()

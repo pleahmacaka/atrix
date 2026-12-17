@@ -309,6 +309,7 @@ impl Chat {
         answers: Vec<(String, anyhow::Result<Option<Disk>>)>,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
         for (id, found) in answers {
             let found = match found {
                 Ok(found) => found,
@@ -320,16 +321,25 @@ impl Chat {
             let watch = self.subagents.watch.entry(id).or_default();
             let restarted = found.as_ref().is_some_and(|disk| !disk.done);
             let expired = watch.awaiting.is_some_and(|since| since.elapsed() > AWAIT);
-            if restarted || expired {
-                watch.awaiting = None;
+            if (restarted || expired) && watch.awaiting.take().is_some() {
+                changed = true;
             }
             match found {
-                Some(disk) => watch.disk = Some(disk),
-                None => watch.misses += 1,
+                Some(disk) if watch.disk.as_ref() != Some(&disk) => {
+                    watch.disk = Some(disk);
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    watch.misses += 1;
+                    changed = true;
+                }
             }
         }
-        self.refresh_thread();
-        cx.notify();
+        if changed {
+            self.refresh_thread();
+            cx.notify();
+        }
     }
 
     fn refresh_thread(&mut self) {

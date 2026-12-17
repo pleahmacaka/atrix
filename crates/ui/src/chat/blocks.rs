@@ -1,3 +1,6 @@
+#[path = "actions.rs"]
+mod actions;
+
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::ToolCallStatus;
@@ -11,15 +14,14 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, ElementId, ObjectFit, SharedString, Window, div, img, list, px,
-    relative, rems,
+    AnyElement, App, Context, Div, ElementId, ObjectFit, SharedString, StyleRefinement, Window,
+    div, img, list, px, relative, rems,
 };
 
-use super::subagents::relayed;
 use super::tool::work;
 use super::{Chat, rail};
 use crate::style::Palette;
-use crate::transcript::{Item, Tidy, tidy};
+use crate::transcript::Item;
 use crate::{mention, menu, motion, smooth};
 
 const HISTORY: Duration = Duration::from_millis(800);
@@ -78,7 +80,12 @@ impl Chat {
             self.born.extend((old..blocks.len()).map(|ix| (ix, now)));
         }
         self.born.retain(|_, at| at.elapsed() < motion::ENTER);
-        self.markers = rail::markers(&blocks, items);
+        self.last_agent = items
+            .iter()
+            .rposition(|item| matches!(item, Item::Agent { .. }));
+        if blocks != self.blocks {
+            self.markers = rail::markers(&blocks, items);
+        }
         self.blocks = blocks;
         self.refind();
     }
@@ -151,20 +158,14 @@ impl Chat {
 
         match item {
             Item::User(text) => {
-                let (relay, text) = match relayed(text) {
-                    Some((order, body)) => (Some(self.relay_target(order)), body),
-                    None => (None, text.as_str()),
-                };
-                let Tidy {
-                    body,
-                    files,
-                    sessions,
-                } = tidy(text);
-                let relay =
-                    relay.map(|(thread, name)| self.render_relay(index, thread, name, palette, cx));
+                let said = super::memo::said(index, text);
+                let relay = said.relay.as_deref().map(|order| {
+                    let (thread, name) = self.relay_target(order);
+                    self.render_relay(index, thread, name, palette, cx)
+                });
                 let mut chips: Vec<_> = relay
                     .into_iter()
-                    .chain(files.into_iter().map(|name| {
+                    .chain(said.files.iter().cloned().map(|name| {
                         h_flex()
                             .gap_1()
                             .px_2()
@@ -174,23 +175,30 @@ impl Chat {
                             .text_xs()
                             .text_color(palette.muted)
                             .child(Icon::new(IconName::Paperclip).size_3())
-                            .child(SharedString::from(name))
+                            .child(name)
                             .into_any_element()
                     }))
                     .collect();
-                chips.extend(sessions.into_iter().enumerate().map(|(n, (name, uri))| {
-                    let link = uri.to_string();
-                    let name = mention::find(&link, cx).map_or(name, |target| target.entry.label());
-                    mention::chip(&uri.harness, name, palette)
-                        .id(("mentioned", n))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(palette.raised)
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| mention::ask(&link, cx))
-                        .into_any_element()
-                }));
+                chips.extend(
+                    said.sessions
+                        .iter()
+                        .cloned()
+                        .enumerate()
+                        .map(|(n, (name, uri))| {
+                            let link = uri.to_string();
+                            let name = mention::find(&link, cx)
+                                .map_or(name, |target| target.entry.label());
+                            mention::chip(&uri.harness, name, palette)
+                                .id(("mentioned", n))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(palette.raised)
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| mention::ask(&link, cx))
+                                .into_any_element()
+                        }),
+                );
 
                 let pictures = self.transcript.images.get(&index).cloned();
                 let pictures = pictures.map(|pictures| {
@@ -220,33 +228,29 @@ impl Chat {
                         v_flex()
                             .id(("user", index))
                             .children(pictures)
-                            .context_menu(menu::copy_message(body.clone()))
+                            .context_menu(menu::copy_message(said.body.clone()))
                             .max_w(relative(0.8))
                             .items_end()
                             .gap_1p5()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_xl()
+                            .px_4()
+                            .py_2()
+                            .rounded_3xl()
                             .bg(palette.bubble)
                             .when(!chips.is_empty(), |bubble| {
                                 bubble.child(h_flex().flex_wrap().gap_1p5().children(chips))
                             })
-                            .when(!body.is_empty(), |bubble| {
+                            .when(!said.body.is_empty(), |bubble| {
                                 bubble.child(div().w_full().child(SelectableText::new(
                                     ("user-text", index),
-                                    SharedString::from(body.clone()),
+                                    said.body.clone(),
                                 )))
                             }),
                     )
                     .into_any_element()
             }
-            Item::Agent { text, .. } => div()
-                .id(("agent-menu", index))
-                .context_menu(menu::copy_message(text.clone()))
-                .w_full()
-                .min_w_0()
-                .child(prose(("agent", index), text, cx))
-                .into_any_element(),
+            Item::Agent { text, live } => {
+                self.render_agent(index, text, *live, palette, window, cx)
+            }
             Item::Thought(_) | Item::Tool { .. } => self.render_work(start, palette, window, cx),
             Item::Permission { .. } | Item::Question { .. } => {
                 let waiting = self.pending() == Some(index);
@@ -333,6 +337,8 @@ impl Chat {
                 .child(title.clone())
                 .into_any_element()
         });
+        let active = window.is_window_active();
+        let muted = Palette::of(cx).muted;
         let line = self
             .lane(div())
             .children(phases.first().map(|phase| {
@@ -342,11 +348,14 @@ impl Chat {
                         .pb_5()
                         .gap_2()
                         .min_w_0()
-                        .child(
+                        .child(div().flex_none().child(if active {
+                            ShimmerText::new(phase.value.clone()).into_any_element()
+                        } else {
                             div()
-                                .flex_none()
-                                .child(ShimmerText::new(phase.value.clone())),
-                        )
+                                .text_color(muted)
+                                .child(phase.value.clone())
+                                .into_any_element()
+                        }))
                         .child(tool.min_w_0().overflow_hidden()),
                 )
             }))
@@ -380,7 +389,13 @@ impl Chat {
                         .justify_center()
                         .gap_3()
                         .text_color(palette.muted)
-                        .child(Spinner::new().color(palette.muted))
+                        .child(if window.is_window_active() {
+                            Spinner::new().color(palette.muted).into_any_element()
+                        } else {
+                            Icon::new(IconName::Loader)
+                                .text_color(palette.muted)
+                                .into_any_element()
+                        })
                         .child("Loading conversation")
                         .into_any_element()
                 } else {
@@ -422,14 +437,23 @@ pub(super) fn clock(elapsed: Duration) -> String {
 
 pub(super) fn prose(id: impl Into<ElementId>, text: &str, cx: &App) -> TextView {
     let theme = cx.theme();
+    let palette = Palette::of(cx);
     let style = TextViewStyle {
         paragraph_gap: rems(0.5),
         highlight_theme: theme.highlight_theme.clone(),
+        code_block: StyleRefinement::default()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.raised),
         is_dark: theme.is_dark(),
         ..TextViewStyle::default()
     };
 
-    TextView::markdown(id, super::tilde::literal(text))
+    let id = id.into();
+    let shown = super::memo::prose(&id, text).shown.clone();
+
+    TextView::markdown(id, shown)
         .style(style)
         .w_full()
         .line_height(relative(1.5))
@@ -448,14 +472,28 @@ pub(super) fn took(elapsed: Duration) -> String {
     }
 }
 
-pub(super) fn status_mark(status: ToolCallStatus, palette: &Palette) -> AnyElement {
+pub(super) fn spinner(active: bool, palette: &Palette) -> AnyElement {
+    if active {
+        Spinner::new()
+            .xsmall()
+            .color(palette.muted)
+            .into_any_element()
+    } else {
+        Icon::new(IconName::Loader)
+            .xsmall()
+            .text_color(palette.muted)
+            .into_any_element()
+    }
+}
+
+pub(super) fn status_mark(status: ToolCallStatus, active: bool, palette: &Palette) -> AnyElement {
     let (label, color) = match status {
         ToolCallStatus::Pending => ("Pending", palette.muted),
         ToolCallStatus::InProgress => {
             return h_flex()
                 .flex_none()
                 .gap_1p5()
-                .child(Spinner::new().xsmall().color(palette.muted))
+                .child(spinner(active, palette))
                 .child("Running")
                 .into_any_element();
         }

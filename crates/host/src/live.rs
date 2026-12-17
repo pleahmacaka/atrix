@@ -70,12 +70,16 @@ fn agents_of(session: &str) -> Vec<sysinfo::Pid> {
 }
 
 pub(crate) fn foreign(session: &str) -> bool {
+    !foreign_agents(session).is_empty()
+}
+
+pub(crate) fn foreign_agents(session: &str) -> Vec<sysinfo::Pid> {
     let agents = agents_of(session);
     if agents.is_empty() {
-        return false;
+        return Vec::new();
     }
     let Ok(mut system) = sysinfo::System::new() else {
-        return false;
+        return Vec::new();
     };
     system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
@@ -84,9 +88,25 @@ pub(crate) fn foreign(session: &str) -> bool {
     );
 
     let me = sysinfo::Pid::from_u32(std::process::id());
-    agents.into_iter().any(|agent| {
-        system.process(agent).is_some() && !ancestors(&system, agent).any(|pid| pid == me)
-    })
+    agents
+        .into_iter()
+        .filter(|agent| {
+            system.process(*agent).is_some() && !ancestors(&system, *agent).any(|pid| pid == me)
+        })
+        .collect()
+}
+
+pub(crate) fn alive(pids: &[sysinfo::Pid]) -> bool {
+    let Ok(mut system) = sysinfo::System::new() else {
+        return false;
+    };
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(pids),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+
+    pids.iter().any(|pid| system.process(*pid).is_some())
 }
 
 pub(crate) fn end_agent(session: &str) {

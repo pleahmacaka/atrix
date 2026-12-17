@@ -5,6 +5,10 @@ use atrix_client::{Hit, SessionEntry, find_all};
 
 use crate::{SEARCH_LIMIT, SNIPPET_AFTER, SNIPPET_BEFORE};
 
+const WARMERS: usize = 2;
+
+const WARM_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub(crate) fn transcripts() -> HashMap<String, PathBuf> {
     let mut files = HashMap::new();
     let Some(home) = std::env::home_dir() else {
@@ -45,35 +49,15 @@ fn collect(dir: &Path, depth: usize, files: &mut HashMap<String, PathBuf>) {
 }
 
 pub(crate) fn snippet(path: &Path, query: &str) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let lowered = query.to_ascii_lowercase();
-    let holds = |text: &str| text.contains(query) || text.to_ascii_lowercase().contains(&lowered);
-    if !holds(&text) {
-        return None;
-    }
-
-    text.lines()
-        .filter(|line| holds(line))
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|value| quote(&value, query))
+    crate::corpus::find(path, query, |text| around(text, query))
 }
 
-fn quote(value: &serde_json::Value, query: &str) -> Option<String> {
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.get("type").and_then(|kind| kind.as_str()) == Some("tool_result") {
-                return None;
-            }
-            map.iter().find_map(|(key, value)| match value {
-                serde_json::Value::String(text) if key == "text" || key == "content" => {
-                    around(text, query)
-                }
-                _ => quote(value, query),
-            })
-        }
-        serde_json::Value::Array(items) => items.iter().find_map(|item| quote(item, query)),
-        _ => None,
-    }
+pub(crate) fn warm_later() {
+    tokio::spawn(async {
+        tokio::time::sleep(WARM_AFTER).await;
+        let paths = transcripts().into_values().collect();
+        let _ = tokio::task::spawn_blocking(move || crate::corpus::warm(paths, WARMERS)).await;
+    });
 }
 
 fn around(text: &str, query: &str) -> Option<String> {

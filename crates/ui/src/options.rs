@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use agent_client_protocol::v1::schema::{
@@ -105,16 +105,17 @@ fn split_latest(
     Vec<SessionConfigSelectOption>,
 ) {
     let keys: Vec<_> = choices.iter().map(|choice| family(&choice.name)).collect();
-    let newest = |index: usize| {
-        let (name, version) = &keys[index];
-        !keys
-            .iter()
-            .enumerate()
-            .any(|(other, (other_name, other_version))| {
-                other_name == name
-                    && (other_version > version || (other_version == version && other < index))
+    let mut best: HashMap<&str, usize> = HashMap::new();
+    for (index, (name, version)) in keys.iter().enumerate() {
+        best.entry(name)
+            .and_modify(|kept| {
+                if version > &keys[*kept].1 {
+                    *kept = index;
+                }
             })
-    };
+            .or_insert(index);
+    }
+    let newest = |index: usize| best.get(keys[index].0.as_str()) == Some(&index);
 
     let (latest, older): (Vec<_>, Vec<_>) = choices
         .into_iter()

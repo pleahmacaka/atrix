@@ -281,34 +281,21 @@ impl Clock {
         self.animating.set(true);
         let task_token = self.token.clone();
         let animating = self.animating.clone();
-        window
-            .spawn(cx, async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    if task_token.get() != generation {
-                        return;
-                    }
-                    let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
-                    let eased = 1. - (1. - t).powi(3);
-                    let done = t >= 1.;
-                    let applied = cx.update(|window, cx| {
-                        state.update(cx, |state, cx| {
-                            for (ix, from) in from.iter().enumerate().take(from.len() - 1) {
-                                let value = *from + (to[ix] - *from) * eased;
-                                state.resize_panel(ix, value, window, cx);
-                            }
-                        });
-                        if done {
-                            animating.set(false);
-                        }
-                    });
-                    if applied.is_err() || done {
-                        break;
-                    }
+        motion::tween(window, start, duration, false, move |eased, window, cx| {
+            if task_token.get() != generation {
+                return false;
+            }
+            state.update(cx, |state, cx| {
+                for (ix, from) in from.iter().enumerate().take(from.len() - 1) {
+                    let value = *from + (to[ix] - *from) * eased;
+                    state.resize_panel(ix, value, window, cx);
                 }
-            })
-            .detach();
+            });
+            if eased >= 1. {
+                animating.set(false);
+            }
+
+            true
+        });
     }
 }

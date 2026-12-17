@@ -37,9 +37,18 @@ pub(crate) async fn run(mirror: Mirror) -> anyhow::Result<()> {
         update: SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta)),
     });
 
+    let agents = crate::live::foreign_agents(&mirror.session);
     let mut tail = Tail::default();
     loop {
-        let updates = tail.read(&mirror.transcript)?;
+        let path = mirror.transcript.clone();
+        let (read, updates) = tokio::task::spawn_blocking(move || {
+            let updates = tail.read(&path);
+
+            (tail, updates)
+        })
+        .await?;
+        tail = read;
+        let updates = updates?;
         for page in updates.chunks(PAGE) {
             room.send(Event::History {
                 agent: agent.clone(),
@@ -48,7 +57,7 @@ pub(crate) async fn run(mirror: Mirror) -> anyhow::Result<()> {
                 updates: page.to_vec(),
             });
         }
-        if !crate::live::foreign(&mirror.session) {
+        if !crate::live::alive(&agents) {
             break;
         }
         tokio::time::sleep(POLL).await;

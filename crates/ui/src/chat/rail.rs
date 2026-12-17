@@ -4,7 +4,7 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, Context, Div, FollowMode, MouseButton, MouseDownEvent, SharedString,
-    Window, div, px, rems,
+    Window, div, point, px, rems,
 };
 
 use super::Chat;
@@ -27,7 +27,13 @@ const RAIL_GAP: f32 = 0.25;
 
 const COLUMN: f32 = 45.;
 
-pub type Marker = (usize, String);
+const MARKER_ROW: f32 = 1.5;
+
+const MARKER_VIEW: f32 = 20.;
+
+const OVERSCAN: usize = 4;
+
+pub type Marker = (usize, SharedString);
 
 pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
     blocks
@@ -43,7 +49,7 @@ pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
                     .map(|line| line.trim().to_owned())
                     .or_else(|| tidy.files.into_iter().next())
                     .unwrap_or_default();
-                Some((ix, label))
+                Some((ix, label.into()))
             }
             _ => None,
         })
@@ -167,10 +173,21 @@ impl Chat {
         let anchor = current.unwrap_or(markers.len().saturating_sub(1));
         let (muted, text) = (palette.muted, palette.text);
 
-        let rows = markers
+        let rem = window.rem_size();
+        let row = rems(MARKER_ROW).to_pixels(rem);
+        let viewport = Some(self.marker_scroll.bounds().size.height)
+            .filter(|height| *height > px(0.))
+            .unwrap_or_else(|| rems(MARKER_VIEW).to_pixels(rem));
+        let scrolled = -self.marker_scroll.offset().y;
+        let first = ((scrolled / row).floor().max(0.) as usize).saturating_sub(OVERSCAN);
+        let last =
+            (((scrolled + viewport) / row).ceil().max(0.) as usize + OVERSCAN).min(markers.len());
+        let first = first.min(last);
+
+        let rows = markers[first..last]
             .iter()
-            .enumerate()
-            .map(|(n, (ix, label))| {
+            .zip(first..)
+            .map(|((ix, label), n)| {
                 let on = current == Some(n);
                 let ix = *ix;
                 let delay = (n.abs_diff(anchor) as f32 * LABEL_STAGGER).min(LABEL_STAGGER_MAX);
@@ -228,11 +245,23 @@ impl Chat {
             .collect::<Vec<_>>();
 
         if !labels && let Some(current) = current {
-            self.marker_scroll.scroll_to_item(current);
+            let top = row * current as f32;
+            let goal = if top < scrolled {
+                Some(top)
+            } else if top + row > scrolled + viewport {
+                Some(top + row - viewport)
+            } else {
+                None
+            };
+            if let Some(goal) = goal {
+                self.marker_scroll.set_offset(point(px(0.), -goal));
+            }
         }
+        let above = row * first as f32;
+        let below = row * (markers.len() - last) as f32;
         let markers = v_flex()
             .id("markers")
-            .max_h(rems(20.))
+            .max_h(rems(MARKER_VIEW))
             .overflow_y_scroll()
             .track_scroll(&self.marker_scroll)
             .on_mouse_down(
@@ -243,7 +272,9 @@ impl Chat {
                     cx.notify();
                 }),
             )
-            .children(rows.into_iter().map(|row| motion::edge(div().child(row))));
+            .child(div().flex_none().h(above))
+            .children(rows.into_iter().map(|row| motion::edge(div().child(row))))
+            .child(div().flex_none().h(below));
         let markers = smooth::scroll(
             "markers-scroll",
             self.marker_scroll.clone(),

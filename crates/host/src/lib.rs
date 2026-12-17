@@ -3,6 +3,7 @@ mod assets;
 mod bot;
 mod chosen;
 mod configs;
+mod corpus;
 mod extensions;
 mod harness;
 mod live;
@@ -226,6 +227,7 @@ pub async fn start(config: Config) -> anyhow::Result<Arc<Host>> {
 
     host.spread();
     host.replicate();
+    search::warm_later();
 
     Ok(host)
 }
@@ -879,6 +881,7 @@ impl Host {
             task.abort();
             anyhow::bail!("{harness} did not start a session");
         };
+        harness::forget(&harness);
 
         let embeds = lock(&self.catalog)
             .values()

@@ -186,11 +186,14 @@ impl atrix_host::Recognizer for Voice {
 
 async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
     if let Ok((host, version)) = atrix_client::local(port(), token).await {
+        if version == build() {
+            return Ok(host);
+        }
         let busy = host
             .sessions()
             .await
             .is_ok_and(|sessions| sessions.iter().any(|session| session.open));
-        if version == build() || busy {
+        if busy {
             return Ok(host);
         }
 

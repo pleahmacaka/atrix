@@ -15,15 +15,13 @@ use gpui_kit::{
 
 use crate::style::Palette;
 
-const EASE: f32 = 0.22;
-
 const FADE: f32 = 40.;
 
 const LINE: f32 = 36.;
 
 const GLIDE: f32 = 0.07;
 
-const FRAME: f32 = 1. / 60.;
+pub const FRAME: f32 = 1. / 60.;
 
 const SNAP: f32 = 2.;
 
@@ -35,11 +33,11 @@ static BAND: AtomicU32 = AtomicU32::new(NO_BAND);
 
 const NO_BAND: u32 = u32::MAX;
 
-pub fn ease(pending: Pixels) -> Pixels {
+pub fn ease(pending: Pixels, elapsed: f32) -> Pixels {
     if pending.abs() < px(SNAP) {
         pending
     } else {
-        pending * EASE
+        pending * (1. - (-elapsed / GLIDE).exp())
     }
 }
 

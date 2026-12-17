@@ -1,16 +1,19 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, Context, Div, Entity, Focusable, SharedString, Subscription, Window, div, rems,
+    Anchor, AnyElement, Context, Div, Entity, Focusable, SharedString, Subscription, Window, div,
+    px, rems,
 };
 
-use super::{Chat, ChatEvent};
-use crate::style::{Palette, badge};
-use crate::touch::Touch;
-use crate::{menu, motion, spawn};
+use super::{Chat, ChatEvent, Place};
+use crate::menu::{self, Dropdown};
+use crate::style::Palette;
+use crate::workspace::MOBILE;
+use crate::{motion, spawn};
 
 pub struct Naming {
     input: Entity<InputState>,
@@ -98,61 +101,150 @@ impl Chat {
         .detach();
     }
 
+    pub(super) fn render_header(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        h_flex()
+            .flex_none()
+            .h_12()
+            .px_5()
+            .gap_2()
+            .items_center()
+            .when(self.shared, |row| row.pr_9())
+            .child(self.render_title(palette, window, cx))
+            .child(self.render_more("chat-more", cx))
+    }
+
+    pub(super) fn render_chrome(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let back = div()
+            .relative()
+            .occlude()
+            .p_1()
+            .rounded_full()
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border.opacity(0.5))
+            .shadow_lg()
+            .child(
+                Button::new("chat-back")
+                    .ghost()
+                    .small()
+                    .rounded_full()
+                    .size(px(if MOBILE { 48. } else { 36. }))
+                    .icon(Icon::new(IconName::ArrowLeft))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Back))),
+            );
+        let pill = h_flex()
+            .occlude()
+            .items_center()
+            .gap_0p5()
+            .p_1()
+            .rounded_full()
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border.opacity(0.5))
+            .shadow_lg()
+            .child(
+                Button::new("chat-new")
+                    .ghost()
+                    .small()
+                    .rounded_full()
+                    .size(px(if MOBILE { 48. } else { 36. }))
+                    .icon(Icon::new(IconName::Plus))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.dispatch_action(Box::new(crate::NewSession), cx);
+                    })),
+            )
+            .child(self.render_more("chat-more-chrome", cx));
+        let editing = motion::presence(
+            "chat-rename",
+            self.naming.is_some().then_some(()),
+            window,
+            cx,
+        );
+        let rename = motion::slot(editing, |_| {
+            h_flex()
+                .occlude()
+                .min_w(rems(14.))
+                .px_3()
+                .py_1p5()
+                .rounded_2xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.raised)
+                .shadow_lg()
+                .child(self.render_name(palette, window, cx))
+                .into_any_element()
+        });
+        let failed = motion::presence("chat-chrome-failed", self.title_failed.clone(), window, cx);
+        let failed = motion::slot(failed, |text| {
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .bg(palette.raised)
+                .shadow_lg()
+                .text_sm()
+                .text_color(palette.danger)
+                .child(text.clone())
+                .into_any_element()
+        });
+
+        div()
+            .relative()
+            .w_full()
+            .p_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(back)
+                    .child(pill),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(72.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(v_flex().items_center().gap_2().child(rename).child(failed)),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_title(
         &self,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let folder = self.entry.folder();
         let failed = motion::presence("title-failed", self.title_failed.clone(), window, cx);
         let danger = palette.danger;
 
         h_flex()
-            .gap_2()
+            .flex_1()
             .min_w_0()
-            .text_sm()
-            .when(self.back, |row| {
-                row.child(
-                    Button::new("back")
-                        .ghost()
-                        .small()
-                        .touch()
-                        .icon(Icon::new(IconName::ArrowLeft))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Back))),
-                )
-            })
-            .child(badge(&folder, &self.entry.harness))
-            .when_some(self.entry.remote.as_ref(), |row, workspace| {
-                let (live, muted) = (palette.live, palette.muted);
-                row.child(
-                    div()
-                        .flex_none()
-                        .child(Icon::new(IconName::Server).size_3p5())
-                        .with_spring(
-                            "chat-remote",
-                            motion::spring(workspace.connected),
-                            move |icon, phase| {
-                                icon.text_color(motion::mix(muted, live, phase.0.clamp(0., 1.)))
-                            },
-                        ),
-                )
-            })
-            .when(!self.back, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_color(palette.muted)
-                        .child(SharedString::from(folder.clone())),
-                )
-                .child(div().flex_none().text_color(palette.muted).child("/"))
-            })
+            .gap_2()
+            .items_center()
             .child(self.render_name(palette, window, cx))
             .child(
                 motion::slot(failed, |text| {
                     div()
                         .truncate()
+                        .text_sm()
                         .text_color(danger)
                         .child(text.clone())
                         .into_any_element()
@@ -160,6 +252,58 @@ impl Chat {
                 .min_w_0()
                 .overflow_hidden(),
             )
+    }
+
+    fn render_more(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let folder = self.entry.folder();
+        let harness = self.entry.harness.clone();
+        let linked = self
+            .entry
+            .remote
+            .as_ref()
+            .map(|workspace| workspace.connected);
+        let pop = self.place == Place::Pane && !MOBILE;
+
+        Button::new(id)
+            .ghost()
+            .small()
+            .rounded_full()
+            .size(px(if MOBILE { 48. } else { 36. }))
+            .icon(Icon::new(IconName::Ellipsis))
+            .cursor_pointer()
+            .dropdown(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu.label(SharedString::from(format!("{folder} / {harness}")));
+                if let Some(connected) = linked {
+                    menu = menu.label(if connected { "Connected" } else { "Offline" });
+                }
+                menu = menu.separator();
+                let rename = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Rename")
+                        .icon(IconName::SquarePen)
+                        .on_click(move |_, window, cx| {
+                            let _ = rename.update(cx, |this, cx| this.edit_title(window, cx));
+                        }),
+                );
+                let find = view.clone();
+                menu = menu.item(PopupMenuItem::new("Find").icon(IconName::Search).on_click(
+                    move |_, window, cx| {
+                        let _ = find.update(cx, |this, cx| this.open_find(window, cx));
+                    },
+                ));
+                if pop {
+                    let out = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Pop out")
+                            .icon(IconName::PictureInPicture2)
+                            .on_click(move |_, _, cx| {
+                                let _ = out.update(cx, |_, cx| cx.emit(ChatEvent::PopOut));
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     fn render_name(
@@ -175,7 +319,7 @@ impl Chat {
             "title-name",
             SharedString::from(self.entry.label()),
             editing.as_ref(),
-            rems(0.875),
+            rems(0.9375),
             move |_, cx| {
                 let _ = view.update(cx, |this, cx| this.cancel_title(cx));
             },

@@ -147,9 +147,10 @@ impl Chat {
         let (at, status, kind) = (*at, *status, *kind);
         let (muted, text) = (palette.muted, palette.text);
         let took = detail.and_then(|detail| detail.took).map(took);
+        let active = window.is_window_active();
         let mark = motion::slot(
             motion::presence(("tool-status", at), Some(status), window, cx),
-            |status| status_mark(*status, palette),
+            |status| status_mark(*status, active, palette),
         );
         let id = id.clone();
         let head = h_flex()

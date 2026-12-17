@@ -118,7 +118,8 @@ impl Host {
 fn answer(request: Request) -> anyhow::Result<String> {
     let store = store()?;
 
-    Ok(match request {
+    let changes = !matches!(request, Request::List { .. });
+    let answer = match request {
         Request::List { fresh } => serde_json::to_string(&list(store, fresh))?,
         Request::Create {
             harness,
@@ -139,7 +140,12 @@ fn answer(request: Request) -> anyhow::Result<String> {
             store.remove(&name)?;
             "ok".to_owned()
         }
-    })
+    };
+    if changes {
+        agents::rescan();
+    }
+
+    Ok(answer)
 }
 
 fn list(store: &tackroom::Profiles, fresh: bool) -> Profiles {

@@ -1,6 +1,9 @@
 pub(crate) mod mark;
+mod pill;
 mod ssh;
 pub mod suggest;
+
+pub use pill::{pill, round_button};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -16,9 +19,9 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, AnyElement, Context, Div, Entity, EventEmitter, Focusable,
-    KeystrokeEvent, PathPromptOptions, Pixels, SharedString, SpringAnimationElement, Subscription,
-    Task, WeakEntity, Window, canvas, div, px, rems,
+    Anchor, AnyElement, Context, Div, Entity, EventEmitter, Focusable, KeystrokeEvent,
+    PathPromptOptions, Pixels, SharedString, Subscription, Task, WeakEntity, Window, canvas, div,
+    px, rems,
 };
 
 use self::suggest::{Key, Suggest};
@@ -88,7 +91,7 @@ impl Compose {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut input = menu::prompt("Ask anything...", window, cx);
+            let mut input = menu::prompt("Ask anything", window, cx);
             if let Some(text) = draft::load::<String>(DRAFT, cx) {
                 input.set_value(text, window, cx);
             }
@@ -688,24 +691,6 @@ impl Compose {
     }
 }
 
-pub fn card(id: &'static str, focused: bool, palette: &Palette) -> SpringAnimationElement<Div> {
-    let (border, ring) = (palette.border, palette.muted);
-
-    v_flex()
-        .w_full()
-        .gap_1p5()
-        .px_2()
-        .py_1p5()
-        .rounded_2xl()
-        .border_1()
-        .border_color(border)
-        .bg(palette.raised)
-        .shadow_md()
-        .with_spring(id, motion::spring(focused), move |card, phase| {
-            card.border_color(motion::mix(border, ring, 0.6 * phase.0.clamp(0., 1.)))
-        })
-}
-
 pub fn chip(label: impl IntoElement, close: Button, palette: &Palette) -> Div {
     h_flex()
         .gap_0p5()
@@ -763,13 +748,12 @@ fn short(path: &str) -> String {
 }
 
 impl Compose {
-    fn render_controls(
+    fn render_chips(
         &self,
-        ready: bool,
+        palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = Palette::of(cx);
         let pick = pick(cx.entity().downgrade(), Self::configure);
         let options = self.options(cx);
         let defaults = self
@@ -785,52 +769,54 @@ impl Compose {
             cx,
         );
 
-        let send = motion::slot(
-            motion::presence("compose-send", Some((ready, self.busy)), window, cx),
-            |(ready, busy)| {
-                Button::new("send")
-                    .primary()
-                    .small()
-                    .icon(Icon::new(IconName::ArrowRight))
-                    .rounded_full()
-                    .loading(*busy)
-                    .disabled(!*ready)
-                    .when(*ready, |button| button.cursor_pointer())
-                    .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
-                    .into_any_element()
-            },
-        );
-
         h_flex()
-            .justify_between()
             .items_center()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .min_w_0()
-                    .child(self.agent_picker(window, cx))
-                    .child(motion::slot(choices, |(harness, options)| {
-                        options::render(
-                            format!("compose-option/{harness}"),
-                            options,
-                            &defaults,
-                            &pick,
-                            &palette,
-                            window,
-                            cx,
-                        )
-                        .into_any_element()
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(self.mic.clone())
-                    .child(call::launcher("compose-call", window, cx, Self::call))
-                    .child(send),
-            )
+            .gap_1()
+            .min_w_0()
+            .child(self.agent_picker(window, cx))
+            .child(motion::slot(choices, |(harness, options)| {
+                options::render(
+                    format!("compose-option/{harness}"),
+                    options,
+                    &defaults,
+                    &pick,
+                    palette,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            }))
+            .child(self.mic.clone())
+            .child(call::launcher("compose-call", window, cx, Self::call))
             .into_any_element()
+    }
+
+    fn render_action(
+        &self,
+        voice: bool,
+        busy: bool,
+        ready: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if voice {
+            round_button("compose-voice", palette, cx)
+                .icon(Icon::new(IconName::Mic))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.mic.update(cx, |mic, cx| mic.toggle(window, cx));
+                }))
+                .into_any_element()
+        } else {
+            let enabled = ready && !busy;
+            round_button("send", palette, cx)
+                .icon(Icon::new(IconName::ArrowUp))
+                .loading(busy)
+                .disabled(!enabled)
+                .when(enabled, |button| button.cursor_pointer())
+                .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
+                .into_any_element()
+        }
     }
 }
 
@@ -842,7 +828,22 @@ impl Render for Compose {
         let placed = self.folder.is_some() || self.ssh.chosen.is_some();
         let ready = typed && self.harness.is_some() && placed && !self.busy && !self.ssh.busy;
         let dictating = self.mic.read(cx).active();
-        let controls = motion::presence("compose-controls", Some(dictating), window, cx);
+        let bar = motion::presence("compose-bar", dictating.then_some(()), window, cx);
+        let bar_shown = !bar.is_empty();
+        let multiline = self.input.read(cx).display_map().wrap_row_count() > 1;
+        let expanded = multiline || bar_shown || MOBILE;
+        let voice = !typed && Mic::shown(cx);
+        let action = motion::presence_by(
+            "compose-action",
+            (!dictating).then_some(((voice, self.busy), (voice, self.busy))),
+            window,
+            cx,
+        );
+        let action = motion::slot(action, |(voice, busy)| {
+            self.render_action(*voice, *busy, ready, &palette, cx)
+        })
+        .into_any_element();
+        let chips = self.render_chips(&palette, window, cx);
 
         let hits = if focused {
             mention::hits(&self.suggest, &self.input.read(cx).value(), None, cx)
@@ -850,20 +851,29 @@ impl Render for Compose {
             Vec::new()
         };
         let picker = mention::render(&self.suggest, hits, 0., window, cx, Self::mention);
-        let composer = card("compose-focus", focused, &palette)
-            .child(
-                div().children(self.render_mentions(window, cx)).child(
-                    menu::editable(&self.input)
-                        .child(Textarea::new(&self.input).appearance(false).px_0()),
-                ),
-            )
-            .child(motion::blend(controls, |dictating| {
-                if *dictating {
+        let input = menu::editable(&self.input)
+            .flex_1()
+            .min_w_0()
+            .child(Textarea::new(&self.input).appearance(false).px_0().w_full());
+        let mentions = self.render_mentions(window, cx);
+        let text = div().flex_1().min_w_0().children(mentions).child(input);
+        let inline = !dictating && !expanded;
+        let row = h_flex().w_full().items_center().gap_1().child(text);
+        let mut composer = pill("compose-focus", focused, expanded, &palette);
+        composer = if inline {
+            composer.child(row.child(chips).child(action))
+        } else {
+            let mut composer = composer.child(row.child(action));
+            if bar_shown {
+                composer = composer.child(motion::band(bar, |_| {
                     Bar::new(&self.mic).into_any_element()
-                } else {
-                    self.render_controls(ready, window, cx)
-                }
-            }));
+                }));
+            } else {
+                composer =
+                    composer.child(h_flex().w_full().items_center().gap_1().pl_1().child(chips));
+            }
+            composer
+        };
 
         let root = self.ssh.current().map(|workspace| workspace.root.clone());
         let typing = motion::presence("compose-folder", Some((self.typing_path, root)), window, cx);

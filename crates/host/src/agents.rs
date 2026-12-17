@@ -11,6 +11,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const LATEST_TTL: Duration = Duration::from_secs(3600);
 
+const RESCAN: Duration = Duration::from_secs(120);
+
 type Latest = BTreeMap<&'static str, (Instant, Option<String>)>;
 
 static LATEST: Mutex<Latest> = Mutex::new(BTreeMap::new());
@@ -21,12 +23,31 @@ pub fn harnesses() -> Vec<String> {
     launchable().into_iter().map(|(id, _)| id).collect()
 }
 
-pub(crate) fn launchable() -> Vec<(String, tackroom::Detected)> {
-    global()
+type Launchable = Vec<(String, tackroom::Detected)>;
+
+static SCANNED: Mutex<Option<(Instant, Launchable)>> = Mutex::new(None);
+
+pub(crate) fn launchable() -> Launchable {
+    let known = crate::lock(&SCANNED)
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < RESCAN)
+        .map(|(_, found)| found.clone());
+    if let Some(found) = known {
+        return found;
+    }
+
+    let found: Launchable = global()
         .into_iter()
         .map(|detected| (detected.install.harness.id.to_owned(), detected))
         .chain(crate::profiles::installed())
-        .collect()
+        .collect();
+    *crate::lock(&SCANNED) = Some((Instant::now(), found.clone()));
+
+    found
+}
+
+pub(crate) fn rescan() {
+    *crate::lock(&SCANNED) = None;
 }
 
 fn global() -> Vec<tackroom::Detected> {
@@ -171,6 +192,7 @@ pub fn upgrade(harness: &str) -> anyhow::Result<&'static str> {
         "{harness} was not installed through its package manager"
     );
     tackroom::install(install.harness, install.scope, None)?;
+    rescan();
 
     Ok(install.harness.id)
 }

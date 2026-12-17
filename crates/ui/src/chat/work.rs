@@ -383,10 +383,8 @@ fn fenced(language: &str, code: &str) -> String {
     }
     let fence = "`".repeat(count);
 
-    format!(
-        "{fence}{language}\n{}\n{fence}\n",
-        code.trim_end_matches('\n')
-    )
+    // left unclosed so each streamed chunk only appends, letting the view parse the tail instead of the whole input
+    format!("{fence}{language}\n{code}")
 }
 
 #[derive(IntoElement)]

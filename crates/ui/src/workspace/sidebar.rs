@@ -5,8 +5,8 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, SpringAnimationElement,
-    Stateful, Window, div, px,
+    Anchor, AnimationExt, AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString,
+    SpringAnimationElement, Stateful, Window, div, px,
 };
 
 use super::{MOBILE, Page, Section, Workspace};
@@ -35,14 +35,7 @@ impl Workspace {
             return self.render_home(surface, &palette, window, cx);
         }
 
-        let shortcut = |keys: &'static str| {
-            div()
-                .flex_none()
-                .when(MOBILE, |key| key.hidden())
-                .text_xs()
-                .text_color(palette.muted)
-                .child(keys)
-        };
+        let content_surface = palette.panel;
         let mode = match self.page {
             Page::Search => Mode::Search,
             Page::Knowledge(_) => Mode::Knowledge,
@@ -59,12 +52,12 @@ impl Workspace {
             .iter()
             .any(|phase| matches!(phase.value, Mode::Sessions));
         let mut sessions = listed.then(|| {
-            let pinned = self.render_pinned(surface, window, cx);
+            let pinned = self.render_pinned(content_surface, window, cx);
             v_flex()
                 .size_full()
-                .children(pinned.map(|pinned| pinned.pt_3()))
-                .child(self.sessions_header(&palette, cx))
-                .child(self.render_list(false, surface, window, cx))
+                .children(pinned.map(|pinned| pinned.pt_2()))
+                .child(self.sessions_header(&palette, window, cx))
+                .child(self.render_list(false, content_surface, window, cx))
                 .into_any_element()
         });
         let middle = motion::stage(modes, |mode| match mode {
@@ -78,26 +71,41 @@ impl Workspace {
             Mode::Chat => self.render_channels(window, cx).into_any_element(),
             Mode::Sessions => sessions.take().unwrap_or_else(|| div().into_any_element()),
         });
-        let new = self
-            .nav(
-                IconName::SquarePen,
-                "New session",
-                matches!(self.page, Page::New(_) | Page::Home),
-                window,
-                cx,
-                |this, window, cx| this.new_session(window, cx),
-            )
-            .child(shortcut("Ctrl N"));
-        let search = self
-            .nav(
-                IconName::Search,
-                "Search",
-                matches!(self.page, Page::Search),
-                window,
-                cx,
-                |this, window, cx| this.open_finder(window, cx),
-            )
-            .child(shortcut("Ctrl Shift F"));
+        let toggle = round_button(
+            "sidebar-toggle",
+            IconName::PanelLeft,
+            false,
+            false,
+            window,
+            cx,
+            |this, _, cx| this.toggle_sidebar(cx),
+        );
+        let search = round_button(
+            "sidebar-search",
+            IconName::Search,
+            matches!(self.page, Page::Search),
+            false,
+            window,
+            cx,
+            |this, window, cx| this.open_finder(window, cx),
+        );
+        let header = h_flex()
+            .flex_none()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .items_center()
+            .justify_between()
+            .child(toggle)
+            .child(search);
+        let new = self.quiet_nav(
+            IconName::Plus,
+            "New session",
+            matches!(self.page, Page::New(_) | Page::Home),
+            window,
+            cx,
+            |this, window, cx| this.new_session(window, cx),
+        );
 
         let switch = motion::presence(
             "mode-switch",
@@ -106,7 +114,7 @@ impl Workspace {
             cx,
         );
         let switch = motion::band(switch, |_| {
-            self.render_mode_switch(window, cx).into_any_element()
+            self.render_quiet_switch(window, cx).into_any_element()
         });
         let navs = motion::presence(
             "sessions-nav",
@@ -121,7 +129,7 @@ impl Workspace {
             cx,
         );
         let knowledge = motion::band(knowledge, |_| {
-            self.nav(
+            self.quiet_nav(
                 IconName::Library,
                 "Knowledge",
                 matches!(self.page, Page::Knowledge(_)),
@@ -134,8 +142,8 @@ impl Workspace {
         let mut navs_content = Some(
             v_flex()
                 .px_2()
+                .gap_0p5()
                 .child(new)
-                .child(search)
                 .child(knowledge)
                 .children(MOBILE.then(|| self.inbox_nav(window, cx)))
                 .into_any_element(),
@@ -148,6 +156,7 @@ impl Workspace {
 
         let main = v_flex()
             .size_full()
+            .child(header)
             .child(switch)
             .child(navs)
             .child(div().flex_1().min_h_0().child(middle))
@@ -160,7 +169,7 @@ impl Workspace {
         let views = motion::presence_by("sidebar-view", Some((key, view)), window, cx);
         let mut main = Some(main);
         let back_to = return_page.read(cx).clone();
-        let panel = motion::stage(views, |view| match view {
+        let content = motion::stage(views, |view| match view {
             SidebarView::Main => main.take().unwrap_or_else(|| div().into_any_element()),
             SidebarView::Settings(section) => {
                 let target = back_to.clone();
@@ -190,8 +199,18 @@ impl Workspace {
             .h_full()
             .w(px(self.sidebar_width))
             .flex_none()
-            .child(div().flex_1().min_h_0().child(panel))
-            .child(self.render_footer(window, cx))
+            .px_1p5()
+            .pb_1p5()
+            .child(
+                v_flex()
+                    .size_full()
+                    .min_h_0()
+                    .rounded_2xl()
+                    .bg(content_surface)
+                    .overflow_hidden()
+                    .child(div().flex_1().min_h_0().child(content))
+                    .child(self.render_footer(window, cx)),
+            )
             .into_any_element()
     }
 
@@ -364,6 +383,95 @@ impl Workspace {
         )
     }
 
+    fn quiet_nav(
+        &self,
+        icon: IconName,
+        label: &'static str,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> SpringAnimationElement<Stateful<Div>> {
+        let palette = Palette::of(cx);
+        let click = cx.listener(move |this, _, window, cx| click(this, window, cx));
+        let row = h_flex()
+            .id(label)
+            .relative()
+            .gap_2p5()
+            .px_3()
+            .h_9()
+            .when(MOBILE, |row| row.h_12().gap_3().text_base())
+            .rounded_lg()
+            .text_sm()
+            .text_color(palette.text)
+            .child(motion::highlight(
+                SharedString::from(format!("quiet-active/{label}")),
+                active,
+                palette.selected,
+            ))
+            .child(Icon::new(icon).size_4().text_color(palette.muted))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .cursor_pointer()
+            .on_click(click);
+        let hover = palette.hover;
+
+        motion::hovered(
+            SharedString::from(format!("quiet-hover/{label}")),
+            row,
+            window,
+            cx,
+            move |row, t| row.bg(hover.opacity(t)),
+        )
+    }
+
+    fn render_quiet_switch(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::of(cx);
+        let chatting = self.chatting(cx);
+        let hover = palette.hover;
+        let option =
+            |label: &'static str, chat: bool, window: &mut Window, cx: &mut Context<Self>| {
+                let active = chatting == chat;
+                let tab = h_flex()
+                    .id(label)
+                    .flex_1()
+                    .h_7()
+                    .relative()
+                    .items_center()
+                    .justify_center()
+                    .rounded_lg()
+                    .text_xs()
+                    .when(MOBILE, |tab| tab.h_10().text_base())
+                    .text_color(if active { palette.text } else { palette.muted })
+                    .child(motion::highlight(
+                        SharedString::from(format!("quiet-mode/{label}")),
+                        active,
+                        palette.selected,
+                    ))
+                    .child(div().relative().child(label))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_mode(chat, window, cx);
+                    }));
+
+                motion::hovered(
+                    SharedString::from(format!("quiet-mode-hover/{label}")),
+                    tab,
+                    window,
+                    cx,
+                    move |tab, t| tab.bg(hover.opacity(t)),
+                )
+            };
+
+        h_flex()
+            .mx_2()
+            .mb_1()
+            .p_0p5()
+            .gap_0p5()
+            .rounded_lg()
+            .child(option("Sessions", false, window, cx))
+            .child(option("Bot", true, window, cx))
+    }
+
     fn render_footer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         let accent = cx.theme().primary;
@@ -526,6 +634,66 @@ enum Mode {
 enum SidebarView {
     Main,
     Settings(Section),
+}
+
+pub(super) fn round_button(
+    key: &'static str,
+    icon: IconName,
+    active: bool,
+    small: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    click: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> SpringAnimationElement<Stateful<Div>> {
+    let palette = Palette::of(cx);
+    let click = cx.listener(move |this, _, window, cx| click(this, window, cx));
+    let glyph = if small {
+        Icon::new(icon).size_3p5()
+    } else {
+        Icon::new(icon).size_4()
+    };
+    let row = h_flex()
+        .id(key)
+        .relative()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .when(small, |row| row.size_6())
+        .when(!small, |row| {
+            row.when(MOBILE, |row| row.size_12())
+                .when(!MOBILE, |row| row.size_8())
+        })
+        .rounded_full()
+        .text_color(palette.muted)
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded_full()
+                .bg(palette.selected)
+                .with_spring(
+                    SharedString::from(format!("round-active/{key}")),
+                    motion::spring(active),
+                    |layer, phase| layer.opacity(phase.0.clamp(0., 1.)),
+                ),
+        )
+        .child(glyph)
+        .on_click(click);
+    let hover = palette.hover;
+    let muted = palette.muted;
+    let text = palette.text;
+
+    motion::hovered(
+        SharedString::from(format!("round-hover/{key}")),
+        row,
+        window,
+        cx,
+        move |row, t| {
+            row.bg(hover.opacity(t))
+                .text_color(motion::mix(muted, text, t))
+        },
+    )
 }
 
 pub(super) fn nav_item(

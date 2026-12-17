@@ -428,7 +428,7 @@ impl Render for Call {
             window,
             cx,
         );
-        if self.active() && !cx.reduce_motion() {
+        if self.active() && !cx.reduce_motion() && window.is_window_active() {
             window.request_animation_frame();
         }
         let palette = Palette::of(cx);

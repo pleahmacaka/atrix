@@ -1,7 +1,9 @@
 use acp_room::link;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
+
+const BATCH: usize = 256;
 
 pub async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(
     client: tokio_tungstenite::WebSocketStream<S>,
@@ -26,14 +28,32 @@ pub async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
-            message = room_rx.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    observe(text.as_str());
-                    client_tx.send(Message::Text(text)).await?;
+            message = room_rx.next() => {
+                let mut next = Some(message);
+                let mut fed = 0;
+                let mut ended = false;
+                while let Some(message) = next.take() {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            observe(text.as_str());
+                            client_tx.feed(Message::Text(text)).await?;
+                            fed += 1;
+                        }
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                            ended = true;
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                    if fed < BATCH {
+                        next = room_rx.next().now_or_never();
+                    }
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
+                client_tx.flush().await?;
+                if ended {
+                    break;
+                }
+            }
         }
     }
 

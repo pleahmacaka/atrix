@@ -1,0 +1,98 @@
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, Entity, Hsla, StyleRefinement, Subscription, WeakEntity, Window, div,
+};
+
+use super::sessions::key_text;
+use super::{Page, Workspace};
+
+pub(super) const DOCKED: usize = 0;
+pub(super) const PEEK: usize = 1;
+pub(super) const HOME: usize = 2;
+
+#[derive(Clone, PartialEq)]
+struct Inputs {
+    full: bool,
+    surface: Hsla,
+    selected: Option<String>,
+    split: Vec<String>,
+}
+
+pub(super) struct Side {
+    workspace: WeakEntity<Workspace>,
+    inputs: Option<Inputs>,
+    _observe: Subscription,
+}
+
+impl Side {
+    fn new(workspace: &Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        Self {
+            workspace: workspace.downgrade(),
+            inputs: None,
+            _observe: cx.observe(workspace, |_, _, cx| cx.notify()),
+        }
+    }
+}
+
+impl Render for Side {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(Inputs { full, surface, .. }) = self.inputs.clone() else {
+            return div().into_any_element();
+        };
+
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.render_sidebar(full, surface, window, cx)
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+impl Workspace {
+    pub(super) fn ensure_sides(&mut self, cx: &mut Context<Self>) {
+        if !self.sides.is_empty() {
+            return;
+        }
+
+        let workspace = cx.entity();
+        self.sides = (0..=HOME)
+            .map(|_| cx.new(|cx| Side::new(&workspace, cx)))
+            .collect();
+    }
+
+    pub(super) fn side(
+        &self,
+        slot: usize,
+        full: bool,
+        surface: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(side) = self.sides.get(slot).cloned() else {
+            return self.render_sidebar(full, surface, window, cx);
+        };
+        let selected = match &self.page {
+            Page::Chat(chat) => Some(key_text(&chat.read(cx).key())),
+            _ => None,
+        };
+        let inputs = Inputs {
+            full,
+            surface,
+            selected,
+            split: self.split_keys(cx),
+        };
+        let changed = side.update(cx, |side, _| {
+            let changed = side.inputs.as_ref() != Some(&inputs);
+            side.inputs = Some(inputs);
+            changed
+        });
+
+        // a cached view only redraws when notified, and these inputs change without a workspace notify
+        if changed || self.autoscroll.is_some() {
+            side.into_any_element()
+        } else {
+            side.cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        }
+    }
+}

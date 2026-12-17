@@ -4,8 +4,8 @@ use std::rc::Rc;
 use atrix_client::{Remote, SessionEntry};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use super::devices::{Device, Listing};
-use super::panes::DraggedSession;
+use super::sidebar::round_button;
 use super::{MOBILE, Page, Workspace};
 use crate::autoscroll::Autoscroll;
 use crate::menu::{self, Dropdown};
@@ -22,6 +22,10 @@ use crate::settings::{Group, Settings, Show};
 use crate::style::{Palette, badge};
 use crate::touch::Touch;
 use crate::{motion, smooth, spawn};
+
+mod content;
+
+use content::row_content;
 
 #[derive(PartialEq)]
 pub(super) struct RowsKey {
@@ -46,6 +50,7 @@ pub(super) enum Row {
         id: String,
         collapsed: bool,
     },
+    Date(SharedString),
     Note(SharedString),
     Session {
         key: SharedString,
@@ -63,6 +68,41 @@ pub(super) enum Row {
 pub(super) struct Bundle {
     first: bool,
     last: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Day {
+    Today,
+    Yesterday,
+    Week,
+    Older,
+}
+
+impl Day {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::Week => "Previous 7 days",
+            Self::Older => "Older",
+        }
+    }
+
+    fn of(stamp: Option<&str>) -> Self {
+        let Some(at) = stamp.and_then(|text| text.parse::<jiff::Timestamp>().ok()) else {
+            return Self::Older;
+        };
+        let today = jiff::ZonedDateTime::now().date();
+        let date = at.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
+        let days = today.duration_since(date).as_secs() / 86_400;
+
+        match days {
+            ..=0 => Self::Today,
+            1 => Self::Yesterday,
+            2..=7 => Self::Week,
+            _ => Self::Older,
+        }
+    }
 }
 
 impl Workspace {
@@ -181,15 +221,15 @@ impl Workspace {
                 let headed = visible.len() > 1;
                 for index in visible {
                     let device = &self.devices[index];
-                    let collapsed = headed
+                    if headed
                         && header(
                             &mut rows,
                             Icon::new(IconName::Monitor),
                             device.remote.name.clone(),
                             Some(device.remote.link()),
                             device.remote.id.to_string(),
-                        );
-                    if collapsed {
+                        )
+                    {
                         continue;
                     }
                     match &device.listing {
@@ -197,12 +237,29 @@ impl Workspace {
                         Listing::Failed(message) => rows.push(Row::Note(message.clone())),
                         Listing::Ready(_) => {
                             let before = rows.len();
-                            rows.extend(
-                                listed
+                            if headed {
+                                rows.extend(
+                                    listed.iter().filter(|(owner, ..)| *owner == index).map(
+                                        |(index, device, entry)| session(*index, device, entry),
+                                    ),
+                                );
+                            } else {
+                                let mut entries: Vec<_> = listed
                                     .iter()
                                     .filter(|(owner, ..)| *owner == index)
-                                    .map(|(index, device, entry)| session(*index, device, entry)),
-                            );
+                                    .copied()
+                                    .collect();
+                                entries.sort_by(|a, b| b.2.updated_at.cmp(&a.2.updated_at));
+                                let mut shown = None;
+                                for (owner, device, entry) in entries {
+                                    let day = Day::of(entry.updated_at.as_deref());
+                                    if shown != Some(day) {
+                                        rows.push(Row::Date(SharedString::from(day.label())));
+                                        shown = Some(day);
+                                    }
+                                    rows.push(session(owner, device, entry));
+                                }
+                            }
                             if rows.len() == before {
                                 rows.push(Row::Note("No sessions".into()));
                             }
@@ -448,26 +505,39 @@ impl Workspace {
             .child(list)
     }
 
-    pub(super) fn sessions_header(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sessions_header(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         h_flex()
-            .px_4()
+            .px_3()
             .pt_3()
             .pb_1()
             .justify_between()
             .items_center()
-            .child(div().text_xs().text_color(palette.muted).child("Sessions"))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.muted)
+                    .child("Sessions"),
+            )
             .child(
                 h_flex()
                     .gap_0p5()
+                    .items_center()
                     .child(self.filter_menu("filter", true, cx))
-                    .child(
-                        Button::new("refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                    ),
+                    .child(round_button(
+                        "sessions-refresh",
+                        IconName::RefreshCw,
+                        false,
+                        true,
+                        window,
+                        cx,
+                        |this, _, cx| this.refresh(cx),
+                    )),
             )
     }
 
@@ -479,12 +549,19 @@ impl Workspace {
     ) -> impl IntoElement {
         let settings = Settings::get(cx);
         let (show, group) = (settings.show, settings.group);
+        let palette = Palette::of(cx);
         let view = cx.entity().downgrade();
 
         Button::new(id)
-            .ghost()
-            .when(small, |button| button.xsmall())
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(palette.muted)
+                    .hover(palette.hover)
+                    .active(palette.selected),
+            )
+            .when(small, |button| button.xsmall().size_6())
             .when(!small, Touch::touch)
+            .rounded_full()
             .icon(Icon::new(IconName::ListFilter))
             .selected(show != Show::All || group != Group::Device)
             .tooltip("Filter and group")
@@ -536,6 +613,7 @@ fn placed(rows: &Rc<Vec<Row>>) -> Vec<(SharedString, Placed)> {
                     group = SharedString::from(format!("group/{id}"));
                     group.clone()
                 }
+                Row::Date(label) => SharedString::from(format!("date/{label}")),
                 Row::Note(text) => SharedString::from(format!("note/{group}/{text}")),
                 Row::Session { key, .. } => key.clone(),
             };
@@ -623,197 +701,6 @@ fn bundle(rows: &mut Vec<Row>, split: &[String]) {
     });
     rest.splice(at..at, members);
     *rows = rest;
-}
-
-fn row_content(
-    key: &SharedString,
-    row: &Row,
-    compact: bool,
-    palette: &Palette,
-    view: &WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) -> AnyElement {
-    let (muted, text, hover) = (palette.muted, palette.text, palette.hover);
-    let hover_id = SharedString::from(format!("hover/{key}"));
-    let menu_id = SharedString::from(format!("menu/{key}"));
-
-    match row {
-        Row::Group {
-            icon,
-            name,
-            link,
-            id,
-            collapsed,
-        } => {
-            let link = link.clone();
-            let toggled = id.clone();
-            let view = view.clone();
-            let names = motion::presence(
-                SharedString::from(format!("name/{key}")),
-                Some(name.clone()),
-                window,
-                cx,
-            );
-            let header = h_flex()
-                .id(key.clone())
-                .w_full()
-                .h_7()
-                .when(compact, |row| row.h_6())
-                .when(MOBILE, |row| row.h_12())
-                .px_2()
-                .gap_2()
-                .rounded_lg()
-                .text_xs()
-                .text_color(muted)
-                .child((**icon).clone().size_3p5())
-                .child(div().flex_1().min_w_0().child(motion::band(names, |name| {
-                    div().truncate().child(name.clone()).into_any_element()
-                })))
-                .child(motion::chevron(
-                    SharedString::from(format!("chevron/{id}")),
-                    !*collapsed,
-                ))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let toggled = toggled.clone();
-                    let _ = view.update(cx, |this, cx| {
-                        if !this.collapsed.remove(&toggled) {
-                            this.collapsed.insert(toggled);
-                        }
-                        cx.notify();
-                    });
-                });
-            let header = motion::hovered(hover_id, header, window, cx, move |header, t| {
-                header.text_color(motion::mix(muted, text, t))
-            });
-
-            div()
-                .id(menu_id)
-                .child(header)
-                .context_menu(move |popup, _, _| match &link {
-                    Some(link) => {
-                        popup.item(menu::copy("Copy device link", IconName::Link, link.clone()))
-                    }
-                    None => popup,
-                })
-                .into_any_element()
-        }
-        Row::Note(note) => h_flex()
-            .id(key.clone())
-            .w_full()
-            .h_8()
-            .when(compact, |row| row.h_7())
-            .when(MOBILE, |row| row.h_12().gap_3().text_base())
-            .px_2()
-            .text_sm()
-            .text_color(muted)
-            .child(div().min_w_0().truncate().child(note.clone()))
-            .into_any_element(),
-        Row::Session {
-            device,
-            entry,
-            local,
-            pinned,
-            selected,
-            unread,
-            ..
-        } => {
-            let picked = entry.clone();
-            let pick = SharedString::from(format!("pick/{}/{}", entry.harness, entry.id));
-            let device = *device;
-            let local = *local;
-            let pinned = *pinned;
-            let click_view = view.clone();
-            let menu_view = view.clone();
-            let menu_entry = entry.clone();
-            let bright = *selected || *unread;
-            let lit = motion::presence(
-                SharedString::from(format!("lit/{key}")),
-                Some(bright),
-                window,
-                cx,
-            )
-            .last()
-            .map_or(1., |phase| phase.level);
-            let lit = if bright { lit } else { 1. - lit };
-            let dots = motion::presence(
-                SharedString::from(format!("dot/{key}")),
-                unread.then_some(()),
-                window,
-                cx,
-            );
-            let dot = palette.unread;
-            let row = h_flex()
-                .id(key.clone())
-                .w_full()
-                .gap_2p5()
-                .px_2()
-                .h_8()
-                .when(compact, |row| row.h_7())
-                .when(MOBILE, |row| row.h_12().gap_3().text_base())
-                .rounded_lg()
-                .text_sm()
-                .child(motion::highlight(pick, *selected, palette.selected))
-                .child(live_icon(key, entry, palette, window, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(*unread, |title| title.font_semibold())
-                        .child(SharedString::from(entry.label())),
-                )
-                .children(
-                    atrix_client::split(&entry.harness)
-                        .1
-                        .map(|profile| crate::agents::plan(profile.to_owned(), palette, cx)),
-                )
-                .when(!dots.is_empty(), |row| {
-                    row.child(
-                        motion::slot(dots, move |_| {
-                            div().size_2().rounded_full().bg(dot).into_any_element()
-                        })
-                        .flex_none(),
-                    )
-                })
-                .cursor_pointer()
-                .on_click(move |event, window, cx| {
-                    let picked = picked.clone();
-                    let pin = event.click_count() >= 2;
-                    let _ = click_view.update(cx, |this, cx| {
-                        this.select(device, picked, window, cx);
-                        if pin {
-                            this.pin_active(cx);
-                        }
-                    });
-                })
-                .when(!MOBILE, |row| {
-                    row.on_drag(
-                        DraggedSession {
-                            device,
-                            entry: entry.clone(),
-                        },
-                        |drag, _, _, cx| cx.new(|_| drag.clone()),
-                    )
-                });
-            let row = motion::hovered(hover_id, row, window, cx, move |row, t| {
-                row.bg(hover.opacity(t)).text_color(motion::mix(
-                    motion::mix(muted, text, lit),
-                    text,
-                    t,
-                ))
-            });
-
-            div()
-                .id(menu_id)
-                .child(row)
-                .context_menu(move |popup, _, _| {
-                    session_menu(popup, device, local, pinned, &menu_entry, &menu_view)
-                })
-                .into_any_element()
-        }
-    }
 }
 
 pub(super) fn key_text((device, harness, id): &(String, String, String)) -> String {

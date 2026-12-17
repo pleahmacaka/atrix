@@ -177,17 +177,19 @@ pub fn editable<T: Editable>(state: &Entity<T>) -> ContextMenu<Div> {
     })
 }
 
-pub fn copy(label: &'static str, icon: IconName, text: String) -> PopupMenuItem {
+pub fn copy(label: &'static str, icon: IconName, text: impl Into<SharedString>) -> PopupMenuItem {
+    let text = text.into();
     PopupMenuItem::new(label)
         .icon(icon)
         .on_click(move |_, _, cx: &mut App| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
         })
 }
 
 pub fn copy_message(
-    text: String,
+    text: impl Into<SharedString>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+    let text = text.into();
     move |popup, _, _| popup.item(copy("Copy message", IconName::Copy, text.clone()))
 }
 

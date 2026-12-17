@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use gpui_kit::App;
@@ -27,6 +27,12 @@ const HUB: &str = "https://huggingface.co";
 const DONE: &str = ".complete";
 
 const CONNECT: Duration = Duration::from_secs(15);
+
+const RECHECK: Duration = Duration::from_secs(2);
+
+type Probe = Option<(PathBuf, Instant, Option<usize>)>;
+
+static READY: Mutex<Probe> = Mutex::new(None);
 
 const STALL: Duration = Duration::from_secs(30);
 
@@ -113,9 +119,32 @@ pub fn installed(data: &Path, model: &Model) -> bool {
 }
 
 pub fn ready(data: &Path) -> Option<(&'static Model, PathBuf)> {
-    let model = MODELS.iter().find(|model| installed(data, model))?;
+    let model = MODELS.get(probe(data)?)?;
 
     Some((model, folder(data, model)))
+}
+
+fn probe(data: &Path) -> Option<usize> {
+    let scan = || MODELS.iter().position(|model| installed(data, model));
+    let Ok(mut cached) = READY.lock() else {
+        return scan();
+    };
+    if let Some((path, at, index)) = cached.as_ref()
+        && path == data
+        && at.elapsed() < RECHECK
+    {
+        return *index;
+    }
+    let index = scan();
+    *cached = Some((data.to_path_buf(), Instant::now(), index));
+
+    index
+}
+
+fn forget() {
+    if let Ok(mut probe) = READY.lock() {
+        *probe = None;
+    }
 }
 
 pub fn selected(cx: &App) -> Option<(&'static Model, PathBuf)> {
@@ -127,6 +156,7 @@ pub fn selected(cx: &App) -> Option<(&'static Model, PathBuf)> {
 pub fn remove(data: &Path, model: &Model) -> anyhow::Result<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     engine::unload();
+    forget();
     match fs::remove_dir_all(folder(data, model)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
@@ -243,6 +273,7 @@ fn download(model: &Model, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
         bail!("cancelled");
     }
     File::create(dir.join(DONE))?;
+    forget();
 
     Ok(())
 }

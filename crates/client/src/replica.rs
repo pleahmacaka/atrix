@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,12 @@ const POLICY: &str = ".policy.json";
 const CONFLICT: &str = "conflict\n";
 
 const REACH: Duration = Duration::from_secs(4);
+
+type Stamp = (u64, Option<SystemTime>);
+
+type Remembered = HashMap<PathBuf, (Stamp, Option<Entry>)>;
+
+static ENTRIES: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
 pub struct Shelf {
     pub name: &'static str,
@@ -112,6 +119,30 @@ pub fn set_remote_folders(root: &Path, folders: &[String]) -> anyhow::Result<()>
 }
 
 impl Shelf {
+    fn remembered(&self, root: &Path, key: String) -> Option<Entry> {
+        let path = root.join(&key);
+        let meta = std::fs::metadata(&path).ok()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        let known = ENTRIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+            .filter(|(seen, _)| *seen == stamp)
+            .map(|(_, entry)| entry.clone());
+        if let Some(entry) = known {
+            return entry;
+        }
+
+        let text = std::fs::read_to_string(&path).ok()?;
+        let entry = self.entry(key, &text);
+        ENTRIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path, (stamp, entry.clone()));
+
+        entry
+    }
+
     fn entry(&self, key: String, text: &str) -> Option<Entry> {
         let (id, updated) = (self.identity)(text)?;
 
@@ -164,10 +195,7 @@ impl Shelf {
         let items = self
             .keys(root)
             .into_iter()
-            .filter_map(|key| {
-                let text = std::fs::read_to_string(root.join(&key)).ok()?;
-                self.entry(key, &text)
-            })
+            .filter_map(|key| self.remembered(root, key))
             .collect();
 
         Manifest {

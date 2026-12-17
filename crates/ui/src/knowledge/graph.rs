@@ -30,7 +30,9 @@ const GRAVITY: f32 = 0.04;
 const FRICTION: f32 = 0.6;
 const ALPHA_DECAY: f32 = 0.0228;
 const ALPHA_MIN: f32 = 0.001;
-const TICKS_PER_FRAME: usize = 3;
+const TICKS_PER_SECOND: f32 = 180.;
+const GLIDE_PER_SECOND: f32 = 17.26;
+const LONGEST_STEP: f32 = 1. / 20.;
 const PAD: f32 = 56.;
 const MAX_FIT: f32 = 1.4;
 const LABEL: f32 = 160.;
@@ -83,6 +85,8 @@ pub(super) struct Layout {
     hovered: Option<String>,
     previous: Option<String>,
     since: Instant,
+    stepped: Option<Instant>,
+    ticks: f32,
     frame: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -103,6 +107,8 @@ impl Default for Layout {
             hovered: None,
             previous: None,
             since: Instant::now(),
+            stepped: None,
+            ticks: 0.,
             frame: Rc::new(Cell::new(Bounds::new(
                 Point::default(),
                 size(px(800.), px(600.)),
@@ -279,13 +285,20 @@ impl Layout {
     }
 
     pub(super) fn step(&mut self, reduce: bool) -> bool {
-        let gliding = self.ease_zoom(reduce);
+        let now = Instant::now();
+        let elapsed = self
+            .stepped
+            .map_or(1. / 60., |last| now.duration_since(last).as_secs_f32())
+            .min(LONGEST_STEP);
+        let gliding = self.ease_zoom(reduce, elapsed);
         let leaving = self.prune(reduce);
+        let moving = self.settle(reduce, elapsed) || gliding || leaving;
+        self.stepped = moving.then_some(now);
 
-        self.settle(reduce) || gliding || leaving
+        moving
     }
 
-    fn ease_zoom(&mut self, reduce: bool) -> bool {
+    fn ease_zoom(&mut self, reduce: bool, elapsed: f32) -> bool {
         if self.glide.abs() < 0.001 {
             self.glide = 0.;
             return false;
@@ -293,7 +306,7 @@ impl Layout {
         let part = if reduce {
             self.glide
         } else {
-            self.glide * 0.25
+            self.glide * (1. - (-GLIDE_PER_SECOND * elapsed).exp())
         };
         let frame = self.frame.get();
         let center = frame.origin + point(frame.size.width / 2., frame.size.height / 2.);
@@ -305,11 +318,19 @@ impl Layout {
         true
     }
 
-    fn settle(&mut self, reduce: bool) -> bool {
+    fn settle(&mut self, reduce: bool, elapsed: f32) -> bool {
         if self.alpha < ALPHA_MIN {
+            self.ticks = 0.;
             return false;
         }
-        let ticks = if reduce { usize::MAX } else { TICKS_PER_FRAME };
+        let ticks = if reduce {
+            usize::MAX
+        } else {
+            self.ticks += elapsed * TICKS_PER_SECOND;
+            let whole = self.ticks.floor();
+            self.ticks -= whole;
+            whole as usize
+        };
         for _ in 0..ticks {
             self.tick();
             if self.alpha < ALPHA_MIN {
@@ -441,11 +462,12 @@ impl Knowledge {
         let now = Instant::now();
         let level = motion::level(layout.since, false, now, reduce);
         let arrived = |node: &Node| node.level(now, reduce);
-        if level < 1.
-            || layout
-                .nodes
-                .iter()
-                .any(|node| node.left.is_some() || arrived(node) < 1.)
+        if window.is_window_active()
+            && (level < 1.
+                || layout
+                    .nodes
+                    .iter()
+                    .any(|node| node.left.is_some() || arrived(node) < 1.))
         {
             window.request_animation_frame();
         }

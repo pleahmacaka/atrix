@@ -110,7 +110,12 @@ impl Mic {
         }
     }
 
-    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn shown(cx: &gpui_kit::App) -> bool {
+        let ready = super::selected(cx).is_some() || super::route::remote_ready(cx);
+        !MOBILE && Settings::get(cx).voice && ready
+    }
+
+    pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.state() {
             State::Idle => self.start(window, cx),
             State::Recording => {
@@ -262,65 +267,11 @@ impl Mic {
         });
         self.written = length;
     }
-
-    fn button(&self, state: State, cx: &mut Context<Self>) -> AnyElement {
-        let toggle = cx.listener(|this, _, window, cx| this.toggle(window, cx));
-
-        match state {
-            State::Idle => Button::new("mic")
-                .ghost()
-                .small()
-                .icon(Icon::new(IconName::Mic))
-                .rounded_full()
-                .cursor_pointer()
-                .on_click(toggle)
-                .into_any_element(),
-            State::Recording | State::Finishing => {
-                let grow = if cx.reduce_motion() {
-                    3.
-                } else {
-                    2. + 5. * self.level
-                };
-                let ring = div()
-                    .absolute()
-                    .top(px(-grow))
-                    .left(px(-grow))
-                    .right(px(-grow))
-                    .bottom(px(-grow))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(cx.theme().primary.opacity(0.25 + 0.5 * self.level));
-
-                div()
-                    .relative()
-                    .when(state == State::Recording, |slot| slot.child(ring))
-                    .child(
-                        Button::new("mic-stop")
-                            .primary()
-                            .small()
-                            .icon(Icon::new(IconName::Mic))
-                            .rounded_full()
-                            .loading(state == State::Finishing)
-                            .cursor_pointer()
-                            .on_click(toggle),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
 }
 
 impl Render for Mic {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = super::selected(cx).is_some() || super::route::remote_ready(cx);
-        let shown = !MOBILE && Settings::get(cx).voice && ready;
-        let state = self.state();
-        let phases = motion::presence_by(
-            "mic",
-            shown.then_some((state == State::Idle, state)),
-            window,
-            cx,
-        );
+        let shown = Self::shown(cx);
         let id = cx.entity_id().as_u64() as usize;
         let options = motion::presence_by(
             SharedString::from(format!("mic-options/{id}")),
@@ -340,10 +291,9 @@ impl Render for Mic {
             .child(
                 div()
                     .relative()
-                    .child(motion::slot(phases, |state| self.button(*state, cx)))
+                    .child(motion::slot(options, |_| self.options(id, cx)))
                     .child(measure),
             )
-            .child(motion::slot(options, |_| self.options(id, cx)))
             .children(self.popover(id, window, cx))
     }
 }

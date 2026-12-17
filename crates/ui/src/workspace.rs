@@ -20,6 +20,7 @@ mod recognition;
 mod release;
 mod sessions;
 mod shelf;
+mod side;
 mod sidebar;
 mod skills;
 mod tabs;
@@ -32,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atrix_client::{Agent, Member, Remote};
 use gpui_kit::assets::IconName;
@@ -143,6 +144,7 @@ pub struct Workspace {
     chatting: bool,
     channels: channels::Channels,
     knowledge: Option<Entity<Knowledge>>,
+    sides: Vec<Entity<side::Side>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -303,6 +305,7 @@ impl Workspace {
             chatting: false,
             channels: channels::Channels::load(cx),
             knowledge: None,
+            sides: Vec::new(),
             _subscriptions: subscriptions,
         };
         workspace.refresh(cx);
@@ -335,32 +338,23 @@ impl Workspace {
         let target = Settings::default().sidebar;
         let reduce = cx.reduce_motion();
 
-        cx.spawn_in(window, async move |this, cx| {
-            let start = std::time::Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let t = if reduce {
-                    1.
-                } else {
-                    (start.elapsed().as_secs_f32() / motion::ENTER.as_secs_f32()).min(1.)
-                };
-                let eased = 1. - (1. - t).powi(3);
-                let done = t >= 1.;
-                let applied = this.update_in(cx, |this, window, cx| {
+        let this = cx.entity().downgrade();
+        motion::tween(
+            window,
+            Instant::now(),
+            motion::ENTER,
+            reduce,
+            move |eased, window, cx| {
+                this.update(cx, |this, cx| {
                     this.sidebar_width = from + (target - from) * eased;
-                    if done {
+                    if eased >= 1. {
                         this.change(window, cx, |settings| settings.sidebar = target);
                     }
                     cx.notify();
-                });
-                if applied.is_err() || done {
-                    break;
-                }
-            }
-        })
-        .detach();
+                })
+                .is_ok()
+            },
+        );
     }
 
     pub(super) fn load_agents(&mut self, cx: &mut Context<Self>) {
@@ -668,22 +662,79 @@ impl Workspace {
         let pages = motion::presence_by("page", current, window, cx);
         let (veil_sidebar, veil_content) = privacy::veiled(cx);
 
-        if !wide {
+        if !wide || MOBILE {
             let deeper = |page: &Page| !matches!(page, Page::Home);
 
             return motion::axis(pages, deeper, |page| {
+                let unread = match page {
+                    Page::Chat(chat) => {
+                        let selected = chat.read(cx).key();
+                        self.devices.iter().enumerate().any(|(index, device)| {
+                            self.visible(index)
+                                && match &device.listing {
+                                    devices::Listing::Ready(sessions) => {
+                                        sessions.iter().any(|entry| {
+                                            let key = (
+                                                device.remote.id.to_string(),
+                                                entry.harness.clone(),
+                                                entry.id.clone(),
+                                            );
+                                            selected != key
+                                                && self.seen.unread(
+                                                    &key_text(&key),
+                                                    entry.updated_at.as_deref(),
+                                                )
+                                        })
+                                    }
+                                    _ => false,
+                                }
+                        })
+                    }
+                    _ => false,
+                };
                 let (body, veiled) = match page {
                     Page::Home => (
-                        self.render_sidebar(true, palette.panel, window, cx),
+                        self.side(side::HOME, true, palette.panel, window, cx),
                         veil_sidebar,
                     ),
                     _ => (self.render_page(page, true, window, cx), veil_content),
                 };
-                div()
+                let dots = motion::presence(
+                    (
+                        "chat-unread",
+                        match page {
+                            Page::Chat(chat) => chat.entity_id().as_u64(),
+                            _ => 0,
+                        },
+                    ),
+                    unread.then_some(()),
+                    window,
+                    cx,
+                );
+                let dot = motion::slot(dots, |()| {
+                    div()
+                        .size_2()
+                        .rounded_full()
+                        .bg(palette.unread)
+                        .into_any_element()
+                });
+                let root = div()
                     .size_full()
+                    .relative()
                     .bg(palette.panel)
-                    .child(privacy::veil("veil-page", veiled, body, window, cx))
-                    .into_any_element()
+                    .child(privacy::veil("veil-page", veiled, body, window, cx));
+                let root = if matches!(page, Page::Chat(_)) {
+                    root.child(
+                        div()
+                            .absolute()
+                            .top(px(13.))
+                            .left(px(if MOBILE { 51. } else { 43. }))
+                            .child(dot),
+                    )
+                } else {
+                    root
+                };
+                root.into_any_element()
             })
             .into_any_element();
         }
@@ -692,7 +743,7 @@ impl Workspace {
         let peeking = !self.sidebar && self.peek;
         let peeks = motion::presence("peek", peeking.then_some(()), window, cx);
         let docked = (self.sidebar || peeks.is_empty()).then(|| {
-            let sidebar = self.render_sidebar(false, palette.window, window, cx);
+            let sidebar = self.side(side::DOCKED, false, palette.window, window, cx);
             div()
                 .size_full()
                 .child(privacy::veil(
@@ -750,7 +801,7 @@ impl Workspace {
                     cx.notify();
                 }))
                 .child({
-                    let sidebar = self.render_sidebar(false, solid, window, cx);
+                    let sidebar = self.side(side::PEEK, false, solid, window, cx);
                     privacy::veil("veil-peek", veil_sidebar, sidebar, window, cx)
                 })
         });
@@ -857,6 +908,7 @@ pub fn header(title: impl IntoElement) -> gpui_kit::Div {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_sides(cx);
         let grain = Settings::get(cx).grain().filter(|grain| *grain > 0.);
 
         self.compose(window, cx)

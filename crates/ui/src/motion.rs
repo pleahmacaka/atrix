@@ -18,9 +18,11 @@ use gpui_kit::{
 
 mod fly;
 mod sink;
+mod tween;
 
 pub use fly::fly;
 pub use sink::sink;
+pub use tween::tween;
 
 pub const ENTER: Duration = Duration::from_millis(220);
 
@@ -720,9 +722,10 @@ impl Element for Glide {
         );
         let now = Instant::now();
         let reduce = cx.reduce_motion();
-        if let Some(id) = id {
+        let moving = id.is_some_and(|id| {
             window.with_element_state(id, |state: Option<GlideState>, _| {
                 let mut state = state.unwrap_or(GlideState::new(now));
+                let changed = state.size != Some(measured);
                 match state.size {
                     None => {
                         state.from = measured.width;
@@ -735,10 +738,10 @@ impl Element for Glide {
                     }
                     Some(_) => {}
                 }
-                ((), state)
-            });
-        }
-        if bounds.size != measured {
+                (changed || state.width(now, reduce) != measured.width, state)
+            })
+        });
+        if moving {
             window.request_animation_frame();
         }
 

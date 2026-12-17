@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use atrix_client::SessionEntry;
 use gpui_kit::assets::IconName;
@@ -873,30 +873,19 @@ fn even(state: &Entity<ResizableState>, window: &mut Window, cx: &mut gpui_kit::
     let reduce = cx.reduce_motion();
     let state = state.clone();
 
-    window
-        .spawn(cx, async move |cx| {
-            let start = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let t = if reduce {
-                    1.
-                } else {
-                    (start.elapsed().as_secs_f32() / motion::ENTER.as_secs_f32()).min(1.)
-                };
-                let eased = 1. - (1. - t).powi(3);
-                let applied = cx.update(|window, cx| {
-                    state.update(cx, |state, cx| {
-                        for (ix, size) in from.iter().enumerate().take(from.len() - 1) {
-                            state.resize_panel(ix, *size + (target - *size) * eased, window, cx);
-                        }
-                    })
-                });
-                if applied.is_err() || t >= 1. {
-                    break;
+    motion::tween(
+        window,
+        Instant::now(),
+        motion::ENTER,
+        reduce,
+        move |eased, window, cx| {
+            state.update(cx, |state, cx| {
+                for (ix, size) in from.iter().enumerate().take(from.len() - 1) {
+                    state.resize_panel(ix, *size + (target - *size) * eased, window, cx);
                 }
-            }
-        })
-        .detach();
+            });
+
+            true
+        },
+    );
 }

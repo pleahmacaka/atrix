@@ -366,7 +366,10 @@ impl Render for Knowledge {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_page(window, cx);
         let palette = Palette::of(cx);
-        if self.view == View::Graph && self.graph.step(cx.reduce_motion()) {
+        if self.view == View::Graph
+            && window.is_window_active()
+            && self.graph.step(cx.reduce_motion())
+        {
             window.request_animation_frame();
         }
         let views = motion::presence("kg-views", Some(self.view), window, cx);

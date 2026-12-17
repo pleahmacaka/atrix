@@ -1,16 +1,12 @@
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, TextareaState};
-use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, Subscription, Window};
+use gpui_kit::{Context, Entity, Subscription, Window};
 
-use super::{Chat, ChatEvent};
+use super::Chat;
 use crate::menu;
 use crate::voice::mic::{Mic, MicEvent};
-use crate::workspace::MOBILE;
 
-pub(super) const PROMPT: &str = "Ask anything...";
+pub(super) const PROMPT: &str = "Ask anything";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -75,18 +71,5 @@ impl Chat {
         self._mic = Self::hear(&self.mic, window, cx);
         self.input = input;
         cx.notify();
-    }
-
-    pub(super) fn render_pop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        (self.place == Place::Pane && !MOBILE).then(|| {
-            Button::new("pop-out")
-                .ghost()
-                .small()
-                .icon(Icon::new(IconName::PictureInPicture2))
-                .tooltip("Pop out")
-                .cursor_pointer()
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::PopOut)))
-                .into_any_element()
-        })
     }
 }
