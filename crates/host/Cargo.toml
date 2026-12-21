@@ -7,8 +7,8 @@ edition.workspace = true
 acp-room = "0.4.4"
 agent-client-protocol = { version = "5.6", features = ["process", "unstable_session_set_title"] }
 anyhow = "1.0.105"
-atrix-client = { version = "0.4.9", path = "../client" }
-atrix-remote = { version = "0.4.9", path = "../remote" }
+atrix-client = { version = "0.4.10", path = "../client" }
+atrix-remote = { version = "0.4.10", path = "../remote" }
 base64 = "0.23.1"
 futures-util = "0.3.34"
 iroh = "1.6.0"

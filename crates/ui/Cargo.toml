@@ -8,7 +8,7 @@ acp-room = "0.4.4"
 agent-client-protocol = "5.6"
 anyhow = "1.0.105"
 argon2 = "0.6.0"
-atrix-client = { version = "0.4.9", path = "../client" }
+atrix-client = { version = "0.4.10", path = "../client" }
 base64 = "0.23.1"
 bytesize = "2.9.0"
 futures = "0.3.34"
