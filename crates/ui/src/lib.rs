@@ -2,6 +2,7 @@ mod agents;
 mod assets;
 mod autoscroll;
 mod chat;
+mod chrome;
 mod compose;
 mod config_tree;
 mod draft;

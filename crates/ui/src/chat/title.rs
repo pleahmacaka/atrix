@@ -13,7 +13,7 @@ use super::{Chat, ChatEvent, Place};
 use crate::menu::{self, Dropdown};
 use crate::style::Palette;
 use crate::workspace::MOBILE;
-use crate::{motion, spawn};
+use crate::{chrome, motion, spawn};
 
 pub struct Naming {
     input: Entity<InputState>,
@@ -107,7 +107,14 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        h_flex()
+        let corner = chrome::corner(cx);
+        let cornered = match self.place {
+            Place::Fixed => true,
+            Place::Pane => corner.pane == Some(cx.entity_id()),
+            Place::Window => false,
+        };
+        let inset = if cornered { corner.inset } else { px(0.) };
+        let row = h_flex()
             .flex_none()
             .h_9()
             .px_5()
@@ -115,7 +122,13 @@ impl Chat {
             .items_center()
             .when(self.shared, |row| row.pr_9())
             .child(self.render_title(palette, window, cx))
-            .child(self.render_more("chat-more", cx))
+            .child(self.render_more("chat-more", cx));
+
+        if inset > px(0.) {
+            chrome::drag(row.pr(inset))
+        } else {
+            row
+        }
     }
 
     pub(super) fn render_chrome(
@@ -267,6 +280,7 @@ impl Chat {
 
         Button::new(id)
             .ghost()
+            .occlude()
             .small()
             .rounded_full()
             .size(px(if MOBILE { 48. } else { 36. }))
@@ -336,6 +350,7 @@ impl Chat {
             .border_1()
             .border_color(border.opacity(0.))
             .font_medium()
+            .occlude()
             .when(editing.is_none(), |target| target.cursor_pointer())
             .child(name)
             .on_click(cx.listener(|this, _, window, cx| this.edit_title(window, cx)));

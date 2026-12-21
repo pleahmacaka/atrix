@@ -12,9 +12,9 @@ use gpui_kit::{
 use super::sessions::Cells;
 use super::{MOBILE, Page, Section, Workspace};
 use crate::menu::Dropdown;
-use crate::motion;
 use crate::style::Palette;
 use crate::touch::Touch;
+use crate::{chrome, motion};
 
 const PEEK_GRACE: Duration = Duration::from_millis(300);
 
@@ -22,6 +22,7 @@ impl Workspace {
     pub(super) fn render_sidebar(
         &self,
         full: bool,
+        headed: bool,
         surface: Hsla,
         cells: &Cells,
         window: &mut Window,
@@ -81,13 +82,17 @@ impl Workspace {
             cx,
             |this, window, cx| this.new_session(window, cx),
         );
-
-        let switch = motion::presence(
-            "mode-switch",
-            self.chat_enabled(cx).then_some(()),
+        let search = self.quiet_nav(
+            IconName::Search,
+            "Search",
+            matches!(self.page, Page::Search),
             window,
             cx,
+            |this, window, cx| this.open_finder(window, cx),
         );
+
+        let switching = self.chat_enabled(cx) && !headed;
+        let switch = motion::presence("mode-switch", switching.then_some(()), window, cx);
         let switch = motion::band(switch, |_| {
             self.render_quiet_switch(window, cx).into_any_element()
         });
@@ -119,6 +124,7 @@ impl Workspace {
                 .px_2()
                 .gap_0p5()
                 .child(new)
+                .child(search)
                 .child(knowledge)
                 .children(MOBILE.then(|| self.inbox_nav(window, cx)))
                 .into_any_element(),
@@ -131,7 +137,7 @@ impl Workspace {
 
         let main = v_flex()
             .size_full()
-            .pt_1()
+            .when(!headed, |main| main.pt_1())
             .child(switch)
             .child(navs)
             .child(div().flex_1().min_h_0().child(middle))
@@ -164,11 +170,12 @@ impl Workspace {
 
                 v_flex()
                     .size_full()
-                    .child(back)
+                    .when(!headed, |view| view.child(back))
                     .child(self.render_settings_nav(*section, &palette, window, cx))
                     .into_any_element()
             }
         });
+        let top = headed.then(|| self.render_sidebar_top(back_to, window, cx));
 
         v_flex()
             .h_full()
@@ -176,6 +183,7 @@ impl Workspace {
             .flex_none()
             .px_1p5()
             .pb_1p5()
+            .when(headed, |column| column.pt_1p5())
             .child(
                 v_flex()
                     .size_full()
@@ -183,10 +191,62 @@ impl Workspace {
                     .rounded_2xl()
                     .bg(content_surface)
                     .overflow_hidden()
+                    .children(top)
                     .child(div().flex_1().min_h_0().child(content))
                     .child(self.render_footer(window, cx)),
             )
             .into_any_element()
+    }
+
+    fn render_sidebar_top(
+        &self,
+        back_to: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let top = match self.page {
+            Page::Settings(_) if self.sidebar => Some(Top::Back),
+            _ if self.chat_enabled(cx) => Some(Top::Switch),
+            _ => None,
+        };
+        let tops = motion::presence("sidebar-top", top, window, cx);
+        let content = motion::blend(tops, |top| match top {
+            Top::Back => h_flex()
+                .child(
+                    Button::new("settings-back")
+                        .ghost()
+                        .small()
+                        .occlude()
+                        .icon(Icon::new(IconName::ArrowLeft))
+                        .label("Back")
+                        .cursor_pointer()
+                        .on_click(cx.listener({
+                            let target = back_to.clone();
+                            move |this, _, _, cx| {
+                                this.section_open = false;
+                                this.show(target.clone(), cx);
+                            }
+                        })),
+                )
+                .into_any_element(),
+            Top::Switch => self
+                .render_quiet_switch(window, cx)
+                .occlude()
+                .mx_0()
+                .mb_0()
+                .into_any_element(),
+        });
+
+        chrome::drag(
+            h_flex()
+                .flex_none()
+                .h(px(chrome::ROW))
+                .pl(px(34.))
+                .pr_2()
+                .items_center(),
+        )
+        .child(content.flex_1())
+        .into_any_element()
     }
 
     fn render_home(
@@ -229,6 +289,10 @@ impl Workspace {
         v_flex()
             .size_full()
             .child(self.render_home_header(window, cx))
+            .children(
+                self.render_upgrade(window, cx)
+                    .map(|banner| div().px_4().child(banner)),
+            )
             .child(switch)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
@@ -604,6 +668,12 @@ enum Mode {
     Chat,
     Search,
     Knowledge,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Top {
+    Back,
+    Switch,
 }
 
 #[derive(Clone, Copy)]

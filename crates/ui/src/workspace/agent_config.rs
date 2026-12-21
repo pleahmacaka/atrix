@@ -825,6 +825,7 @@ impl Workspace {
                             .small()
                             .touch()
                             .icon(Icon::new(IconName::ArrowLeft))
+                            .occlude()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.agent_config = None;
@@ -832,6 +833,7 @@ impl Workspace {
                             })),
                     )
                     .child(div().font_semibold().child(name)),
+                cx,
             ))
             .child(field)
             .child(h_flex().flex_1().min_h_0().items_start().child(body))

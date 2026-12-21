@@ -907,10 +907,12 @@ impl Render for Compose {
                                 .small()
                                 .touch()
                                 .icon(Icon::new(IconName::ArrowLeft))
+                                .occlude()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposeEvent::Back))),
                         )
                         .child(div().font_semibold().child("New session")),
+                    cx,
                 ))
             })
             .child(

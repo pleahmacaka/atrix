@@ -224,7 +224,15 @@ impl Workspace {
                 true,
                 None,
             ),
-            Upgrade::Installing => (SharedString::from("Installing update"), false, None),
+            Upgrade::Installing => (
+                SharedString::from(if super::MOBILE {
+                    "Downloading update"
+                } else {
+                    "Installing update"
+                }),
+                false,
+                None,
+            ),
             Upgrade::Installed(version) => (
                 SharedString::from(format!("Restart for {version}")),
                 true,
@@ -256,6 +264,7 @@ impl Workspace {
             .bg(accent.opacity(0.16))
             .text_sm()
             .text_color(accent.blend(palette.text.opacity(0.45)))
+            .when(super::MOBILE, |banner| banner.h_11().mb_2().text_base())
             .child(Icon::new(IconName::ArrowDown).size_3p5())
             .child(label)
             .when(clickable, |banner| {

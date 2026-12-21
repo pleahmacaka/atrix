@@ -138,6 +138,10 @@ impl Workspace {
         self.pane_count() > 1 || !self.closing.is_empty()
     }
 
+    pub(super) fn corner_pane(&self) -> Option<EntityId> {
+        self.panes.last()?.first().map(|pane| pane.chat.entity_id())
+    }
+
     fn find_pane(&self, id: EntityId) -> Option<(usize, usize)> {
         self.panes.iter().enumerate().find_map(|(column, panes)| {
             panes

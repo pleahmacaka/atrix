@@ -40,6 +40,14 @@ pub(super) struct RowsKey {
 
 pub(super) type Rows = (Rc<Vec<Row>>, Rc<Vec<Row>>);
 
+pub(super) struct RailSession {
+    pub key: SharedString,
+    pub device: usize,
+    pub entry: SessionEntry,
+    pub selected: bool,
+    pub unread: bool,
+}
+
 type Placed = (SharedString, Rc<Vec<Row>>, usize);
 
 pub(super) enum Row {
@@ -337,6 +345,31 @@ impl Workspace {
             .chain(rows.iter())
             .filter_map(|row| match row {
                 Row::Session { device, entry, .. } => Some((*device, entry.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn rail_sessions(&self, cx: &Context<Self>) -> Vec<RailSession> {
+        let (tops, rows) = self.rows(cx);
+
+        tops.iter()
+            .chain(rows.iter())
+            .filter_map(|row| match row {
+                Row::Session {
+                    key,
+                    device,
+                    entry,
+                    selected,
+                    unread,
+                    ..
+                } => Some(RailSession {
+                    key: key.clone(),
+                    device: *device,
+                    entry: entry.clone(),
+                    selected: *selected,
+                    unread: *unread,
+                }),
                 _ => None,
             })
             .collect()

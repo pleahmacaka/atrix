@@ -129,9 +129,11 @@ impl Workspace {
                         .small()
                         .touch()
                         .icon(Icon::new(IconName::ArrowLeft))
+                        .occlude()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
                 ),
+                cx,
             ))
             .child(v_flex().px_2().gap_0p5().children(sections.into_iter().map(
                 |(id, icon, label)| {
@@ -193,6 +195,7 @@ impl Workspace {
                 }))
                 .into_any_element()
         };
+        let merged = crate::chrome::merged(cx);
         let body = v_flex()
             .id("settings-body")
             .text_sm()
@@ -201,13 +204,15 @@ impl Workspace {
             .h_full()
             .overflow_y_scroll()
             .when(back, |body| body.px_4())
-            .when(!back, |body| body.px_6().pt_4())
+            .when(!back, |body| body.px_6().when(merged, |body| body.pt_1()))
+            .when(!back && !merged, |body| body.pt_4())
             .pb_6()
             .child(content);
         let body = smooth::region("settings-scroll", body, window, cx);
 
         v_flex()
             .size_full()
+            .when(!back && merged, |page| page.child(header(div(), cx)))
             .when(back, |page| {
                 page.child(header(
                     h_flex()
@@ -218,6 +223,7 @@ impl Workspace {
                                 .small()
                                 .touch()
                                 .icon(Icon::new(IconName::ArrowLeft))
+                                .occlude()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.section_open = false;
@@ -225,6 +231,7 @@ impl Workspace {
                                 })),
                         )
                         .child(div().font_semibold().child(title(section))),
+                    cx,
                 ))
             })
             .child(

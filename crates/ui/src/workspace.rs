@@ -47,8 +47,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, AnyElement, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Hsla,
-    Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription, Task,
+    AnimationExt, AnyElement, App, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle,
+    Hsla, Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription, Task,
     UniformListScrollHandle, Window, div, img, px, rems,
 };
 
@@ -65,7 +65,9 @@ use crate::knowledge::Knowledge;
 use crate::seen::Seen;
 use crate::settings::{MAX_SCALE, MIN_SCALE, Settings};
 use crate::style::Palette;
-use crate::{FindSessions, NewSession, Profile, SearchSessions, menu, motion, shade, spawn};
+use crate::{
+    FindSessions, NewSession, Profile, SearchSessions, chrome, menu, motion, shade, spawn,
+};
 
 pub(crate) use commands::searching;
 pub(crate) use preferences::ACCENTS;
@@ -598,11 +600,17 @@ impl Workspace {
             .text_color(palette.text);
 
         let root = self.keys(root, cx);
-        let root = if MOBILE {
-            root
-        } else {
-            root.child(self.render_title_bar(window, cx))
-                .child(release::guard(window, cx))
+        let merged = self.merges(wide, cx);
+        cx.set_global(chrome::Corner {
+            inset: px(if merged { chrome::INSET } else { 0. }),
+            pane: self.corner_pane(),
+        });
+        let root = match (MOBILE, merged) {
+            (true, _) => root,
+            (false, true) => root.child(release::guard(window, cx)),
+            (false, false) => root
+                .child(self.render_title_bar(window, cx))
+                .child(release::guard(window, cx)),
         };
 
         if let Some(state) = self.autoscroll.as_mut() {
@@ -767,7 +775,7 @@ impl Workspace {
                 .left_0()
                 .bottom_0()
                 .opacity(phase.level)
-                .child(self.render_rail(cx))
+                .child(self.render_rail(window, cx))
         });
         let width = self.sidebar_width;
         let solid = Hsla {
@@ -775,6 +783,7 @@ impl Workspace {
             ..palette.window
         }
         .blend(palette.panel);
+        let merged = chrome::merged(cx);
         let peek = peeks.last().map(|phase| {
             let shift = (1. - phase.level) * -12.;
             div()
@@ -842,6 +851,7 @@ impl Workspace {
                     .h_full()
                     .pr_1p5()
                     .pb_1p5()
+                    .when(merged, |cell| cell.pt_1p5())
                     .child(motion::fade(
                         div()
                             .relative()
@@ -871,6 +881,10 @@ impl Workspace {
                     )),
             )
             .children(peek)
+            .when(merged, |body| {
+                body.child(self.render_toggle_float(cx))
+                    .child(self.render_corner(window, cx))
+            })
             .into_any_element()
     }
 
@@ -895,22 +909,43 @@ impl Workspace {
             }
         };
 
+        let bare = matches!(page, Page::Home | Page::New(_)) && chrome::merged(cx);
+        let strip = bare.then(|| {
+            chrome::drag(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(chrome::ROW)),
+            )
+        });
+
         v_flex()
+            .relative()
             .size_full()
             .child(div().flex_1().min_h_0().child(content))
             .children(composer)
+            .children(strip)
             .into_any_element()
     }
 }
 
-pub fn header(title: impl IntoElement) -> gpui_kit::Div {
-    h_flex()
+pub fn header(title: impl IntoElement, cx: &App) -> gpui_kit::Div {
+    let inset = chrome::corner(cx).inset;
+    let row = h_flex()
         .flex_none()
         .h_9()
         .px_5()
         .gap_2()
         .items_center()
-        .child(title)
+        .child(title);
+
+    if inset > px(0.) {
+        chrome::drag(row.pr(inset))
+    } else {
+        row
+    }
 }
 
 impl Render for Workspace {

@@ -307,6 +307,7 @@ impl Workspace {
                                         .small()
                                         .touch()
                                         .icon(Icon::new(IconName::ArrowLeft))
+                                        .occlude()
                                         .cursor_pointer()
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.show(Page::Home, cx)),
@@ -316,6 +317,7 @@ impl Workspace {
                             .child(div().font_semibold().child("Search")),
                     )
                     .when(back, |row| row.child(self.facets_menu(cx))),
+                cx,
             ))
             .child(
                 v_flex()
@@ -495,6 +497,7 @@ impl Workspace {
 
         Button::new("facets")
             .ghost()
+            .occlude()
             .small()
             .icon(Icon::new(IconName::ListFilter))
             .selected(filtered)

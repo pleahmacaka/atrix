@@ -1,5 +1,4 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, TitleBar, h_flex, v_flex,
@@ -7,14 +6,18 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Window, div, px};
 
-use super::{Page, WIDE, Workspace, header, outdated, sidebar};
+use super::{MOBILE, Page, WIDE, Workspace, header, outdated, rail, sidebar, tabs};
 use crate::inbox::{self, Inbox};
 use crate::pop::{self, Pop};
 use crate::style::Palette;
 use crate::touch::Touch;
-use crate::{motion, smooth};
+use crate::{chrome, motion, smooth};
 
 impl Workspace {
+    pub(super) fn merges(&self, wide: bool, cx: &App) -> bool {
+        cfg!(windows) && !MOBILE && wide && !tabs::tabbed(cx)
+    }
+
     pub(super) fn render_title_bar(
         &self,
         window: &mut Window,
@@ -22,43 +25,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let wide = window.viewport_size().width >= px(WIDE);
         let toggle = motion::presence("sidebar-toggle", wide.then_some(()), window, cx);
-        let searching = matches!(self.page, Page::Search);
-        let toggle = motion::slot(toggle, |_| {
-            div()
-                .occlude()
-                .child(
-                    Button::new("toggle-sidebar")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::PanelLeft))
-                        .cursor_pointer()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.hover_toggle(*hovered, cx);
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                )
-                .into_any_element()
-        });
-        let search = motion::presence(
-            "title-search",
-            (wide && self.sidebar).then_some(()),
-            window,
-            cx,
-        );
-        let search = motion::slot(search, |_| {
-            div()
-                .occlude()
-                .child(
-                    Button::new("title-search")
-                        .ghost()
-                        .small()
-                        .selected(searching)
-                        .icon(Icon::new(IconName::Search))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx))),
-                )
-                .into_any_element()
-        });
+        let toggle = motion::slot(toggle, |_| self.render_toggle(cx));
 
         TitleBar::new()
             .child(
@@ -69,31 +36,71 @@ impl Workspace {
                     .pl_1()
                     .gap_1()
                     .child(toggle)
-                    .child(search)
                     .child(self.render_tabs(window, cx)),
             )
+            .child(h_flex().pr_2().child(self.render_inbox(window, cx)))
+    }
+
+    pub(super) fn render_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .occlude()
+            .child(
+                Button::new("toggle-sidebar")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::PanelLeft))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.hover_toggle(*hovered, cx);
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_toggle_float(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .absolute()
+            .top(px(chrome::LIP))
+            .left_0()
+            .w(px(rail::RAIL))
+            .h(px(chrome::ROW))
+            .items_center()
+            .justify_center()
+            .child(self.render_toggle(cx))
+            .into_any_element()
+    }
+
+    pub(super) fn render_corner(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .absolute()
+            .top(px(chrome::LIP + 1.))
+            .right(px(10.))
+            .h(px(chrome::ROW))
+            .items_center()
+            .gap_1()
             .child(self.render_inbox(window, cx))
+            .child(chrome::controls(window, cx))
+            .into_any_element()
     }
 
     fn render_inbox(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
         let dot = outdated::dot(Inbox::unread(cx), &palette, window, cx);
 
-        h_flex()
-            .pr_2()
-            .child(
-                div().occlude().child(Pop::new(
-                    "inbox",
-                    Button::new("inbox-trigger")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Inbox))
-                        .cursor_pointer()
-                        .child(dot),
-                    pop::below,
-                    move |_, window, cx| render_list(window, cx),
-                )),
-            )
+        div()
+            .occlude()
+            .child(Pop::new(
+                "inbox",
+                Button::new("inbox-trigger")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Inbox))
+                    .cursor_pointer()
+                    .child(dot),
+                pop::below,
+                move |_, window, cx| render_list(window, cx),
+            ))
             .into_any_element()
     }
 
@@ -176,11 +183,13 @@ impl Workspace {
                                 .small()
                                 .touch()
                                 .icon(Icon::new(IconName::ArrowLeft))
+                                .occlude()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
                         )
                     })
                     .child(div().font_semibold().child("Inbox")),
+                cx,
             ))
             .child(smooth::region("inbox-page-scroll", body, window, cx))
             .into_any_element()

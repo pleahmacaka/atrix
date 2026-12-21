@@ -389,6 +389,7 @@ impl Render for Knowledge {
                         .small()
                         .touch()
                         .icon(Icon::new(IconName::ArrowLeft))
+                        .occlude()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             if !this.step_back(cx) {
@@ -408,6 +409,7 @@ impl Render for Knowledge {
                     .child(title)
                     .child(
                         h_flex()
+                            .occlude()
                             .gap_1()
                             .child(self.render_switch(&palette, window, cx))
                             .child(
@@ -430,6 +432,7 @@ impl Render for Knowledge {
                                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                             ),
                     ),
+                cx,
             )
             .border_b_1()
             .border_color(palette.border);

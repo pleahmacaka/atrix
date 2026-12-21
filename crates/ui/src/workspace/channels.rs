@@ -532,6 +532,7 @@ impl Workspace {
                     .small()
                     .touch()
                     .icon(Icon::new(IconName::ArrowLeft))
+                    .occlude()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx)));
 
@@ -543,6 +544,7 @@ impl Workspace {
                             .min_w_0()
                             .child(leave)
                             .child(div().truncate().font_semibold().child(name)),
+                        cx,
                     ))
                     .child(div().flex_1().min_h_0().child(state))
                     .into_any_element()

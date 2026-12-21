@@ -89,16 +89,23 @@ fn main() -> anyhow::Result<()> {
             })
             .detach();
 
+            let restarted = Arc::new(AtomicBool::new(false));
+            cx.on_app_restart({
+                let (stopping, restarted) = (stopping.clone(), restarted.clone());
+                let (host, quitting) = (host.clone(), quitting.clone());
+                move |_| {
+                    stopping.store(true, Ordering::Relaxed);
+                    restarted.store(true, Ordering::Relaxed);
+                    stop_host(&quitting, &host);
+                }
+            })
+            .detach();
+
             cx.on_app_quit(move |cx| {
                 stopping.store(true, Ordering::Relaxed);
-                if !atrix_ui::Settings::get(cx).background && !marker.exists() {
-                    let host = host.clone();
-                    let ended = quitting.block_on(async move {
-                        tokio::time::timeout(Duration::from_secs(3), host.quit()).await
-                    });
-                    if !matches!(ended, Ok(Ok(()))) {
-                        log::warn!("the host did not stop");
-                    }
+                let stays = atrix_ui::Settings::get(cx).background || marker.exists();
+                if !stays && !restarted.load(Ordering::Relaxed) {
+                    stop_host(&quitting, &host);
                 }
                 async {}
             })
@@ -205,7 +212,9 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
             return Ok(host);
         }
 
-        host.quit().await?;
+        if let Err(error) = host.quit().await {
+            log::info!("the old host refused to stop: {error:#}");
+        }
         wait(|| async { atrix_client::local(port(), token).await.is_err() }).await?;
     }
 
@@ -213,6 +222,15 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
     wait(|| async { atrix_client::local(port(), token).await.is_ok() }).await?;
 
     Ok(atrix_client::local(port(), token).await?.0)
+}
+
+fn stop_host(runtime: &tokio::runtime::Handle, host: &Remote) {
+    let host = host.clone();
+    let ended = runtime
+        .block_on(async move { tokio::time::timeout(Duration::from_secs(3), host.quit()).await });
+    if !matches!(ended, Ok(Ok(()))) {
+        log::warn!("the host did not stop");
+    }
 }
 
 fn build() -> String {

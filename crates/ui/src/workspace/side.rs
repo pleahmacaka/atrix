@@ -13,6 +13,7 @@ pub(super) const HOME: usize = 2;
 #[derive(Clone, PartialEq)]
 struct Inputs {
     full: bool,
+    headed: bool,
     surface: Hsla,
     selected: Option<String>,
     split: Vec<String>,
@@ -38,14 +39,20 @@ impl Side {
 
 impl Render for Side {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(Inputs { full, surface, .. }) = self.inputs.clone() else {
+        let Some(Inputs {
+            full,
+            headed,
+            surface,
+            ..
+        }) = self.inputs.clone()
+        else {
             return div().into_any_element();
         };
 
         let cells = self.cells.clone();
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.render_sidebar(full, surface, &cells, window, cx)
+                workspace.render_sidebar(full, headed, surface, &cells, window, cx)
             })
             .unwrap_or_else(|_| div().into_any_element())
     }
@@ -71,8 +78,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let headed = crate::chrome::merged(cx);
         let Some(side) = self.sides.get(slot).cloned() else {
-            return self.render_sidebar(full, surface, &Cells::default(), window, cx);
+            return self.render_sidebar(full, headed, surface, &Cells::default(), window, cx);
         };
         let selected = match &self.page {
             Page::Chat(chat) => Some(key_text(&chat.read(cx).key())),
@@ -80,6 +88,7 @@ impl Workspace {
         };
         let inputs = Inputs {
             full,
+            headed,
             surface,
             selected,
             split: self.split_keys(cx),
