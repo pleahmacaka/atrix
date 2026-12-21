@@ -41,14 +41,14 @@ pub enum Section {
 
 pub(super) const SECTIONS: [(Section, IconName, &str); 10] = [
     (Section::General, IconName::Settings, "General"),
-    (Section::Devices, IconName::Monitor, "Devices"),
+    (Section::Appearance, IconName::Palette, "Appearance"),
     (Section::Agents, IconName::Bot, "Agents"),
     (Section::Instructions, IconName::ScrollText, "Instructions"),
-    (Section::Mcp, IconName::Plug, "MCP"),
     (Section::Skills, IconName::Sparkles, "Skills"),
-    (Section::Appearance, IconName::Palette, "Appearance"),
-    (Section::Privacy, IconName::Shield, "Privacy"),
+    (Section::Mcp, IconName::Plug, "MCP"),
     (Section::Voice, IconName::Mic, "Voice"),
+    (Section::Devices, IconName::Monitor, "Devices"),
+    (Section::Privacy, IconName::Shield, "Privacy"),
     (
         Section::Experimental,
         IconName::FlaskConical,
@@ -123,18 +123,15 @@ impl Workspace {
         v_flex()
             .size_full()
             .child(header(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .small()
-                            .touch()
-                            .icon(Icon::new(IconName::ArrowLeft))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
-                    )
-                    .child(div().font_semibold().child("Settings")),
+                h_flex().gap_2().child(
+                    Button::new("back")
+                        .ghost()
+                        .small()
+                        .touch()
+                        .icon(Icon::new(IconName::ArrowLeft))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
+                ),
             ))
             .child(v_flex().px_2().gap_0p5().children(sections.into_iter().map(
                 |(id, icon, label)| {
@@ -178,7 +175,7 @@ impl Workspace {
     ) -> AnyElement {
         let palette = Palette::of(cx);
         let content = if back {
-            self.render_section(section, back, &palette, window, cx)
+            self.render_section(section, &palette, window, cx)
         } else {
             let shown = motion::presence("settings-section", Some(section), window, cx);
 
@@ -192,7 +189,7 @@ impl Workspace {
                         )))
                         .w_full()
                         .opacity(SETTLE + (1. - SETTLE) * phase.level)
-                        .child(self.render_section(phase.value, back, &palette, window, cx))
+                        .child(self.render_section(phase.value, &palette, window, cx))
                 }))
                 .into_any_element()
         };
@@ -204,18 +201,18 @@ impl Workspace {
             .h_full()
             .overflow_y_scroll()
             .when(back, |body| body.px_4())
-            .when(!back, |body| body.px_6())
+            .when(!back, |body| body.px_6().pt_4())
             .pb_6()
             .child(content);
         let body = smooth::region("settings-scroll", body, window, cx);
 
         v_flex()
             .size_full()
-            .child(header(
-                h_flex()
-                    .gap_2()
-                    .when(back, |row| {
-                        row.child(
+            .when(back, |page| {
+                page.child(header(
+                    h_flex()
+                        .gap_2()
+                        .child(
                             Button::new("back")
                                 .ghost()
                                 .small()
@@ -227,13 +224,9 @@ impl Workspace {
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(div().font_semibold().child(if back {
-                        title(section)
-                    } else {
-                        "Settings"
-                    })),
-            ))
+                        .child(div().font_semibold().child(title(section))),
+                ))
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -256,7 +249,6 @@ impl Workspace {
     fn render_section(
         &self,
         section: Section,
-        back: bool,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -282,9 +274,6 @@ impl Workspace {
         v_flex()
             .w_full()
             .max_w(rems(40.))
-            .when(!back, |column| {
-                column.child(div().pt_2().pb_1().font_semibold().child(title(section)))
-            })
             .child(body)
             .into_any_element()
     }

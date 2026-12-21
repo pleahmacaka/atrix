@@ -17,6 +17,8 @@ use crate::{Caller, Host, lock, reject};
 
 const EVERY: Duration = Duration::from_secs(5);
 
+const SYNC_LIMIT: Duration = Duration::from_secs(120);
+
 pub(crate) struct Request {
     shelf: &'static Shelf,
     action: Action,
@@ -135,8 +137,16 @@ impl Host {
                         if !lock(&host.roster).trusted(peer.id) {
                             continue;
                         }
-                        if let Err(error) = shelf.sync(&root, &peer).await {
-                            log::debug!("cannot sync {} with {}: {error:#}", shelf.name, peer.name);
+                        match tokio::time::timeout(SYNC_LIMIT, shelf.sync(&root, &peer)).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => log::debug!(
+                                "cannot sync {} with {}: {error:#}",
+                                shelf.name,
+                                peer.name
+                            ),
+                            Err(_) => {
+                                log::warn!("{} did not sync {} in time", peer.name, shelf.name)
+                            }
                         }
                     }
                     if shelf.name == CHANNELS.name {

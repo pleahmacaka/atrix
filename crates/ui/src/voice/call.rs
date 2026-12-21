@@ -3,9 +3,7 @@ mod barge;
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Icon, Sizable, h_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, Task, WeakEntity, Window, div};
 
@@ -93,7 +91,7 @@ impl Call {
     pub fn shown(cx: &gpui_kit::App) -> bool {
         let ready = super::selected(cx).is_some() || route::remote_ready(cx);
 
-        !MOBILE && speak::AVAILABLE && Settings::get(cx).voice && ready
+        !MOBILE && speak::AVAILABLE && Settings::get(cx).voice && ready && super::mic::present(cx)
     }
 
     pub fn active(&self) -> bool {
@@ -416,9 +414,9 @@ impl Render for Call {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = Self::shown(cx);
         let id = cx.entity_id().as_u64() as usize;
-        let phases = motion::presence_by(
+        let phases = motion::presence(
             SharedString::from(format!("call/{id}")),
-            shown.then_some((self.active(), self.active())),
+            self.active().then_some(()),
             window,
             cx,
         );
@@ -444,56 +442,12 @@ impl Render for Call {
                     .child(text.clone())
                     .into_any_element()
             }))
-            .child(motion::slot(phases, |active| {
-                if *active {
-                    self.render_bar(cx)
-                } else {
-                    self.render_button(cx)
-                }
-            }))
+            .child(motion::slot(phases, |_| self.render_bar(cx)))
     }
 }
 
 impl Call {
-    fn render_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        button("call")
-            .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
-            .into_any_element()
-    }
-
     fn render_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         Bar::new(cx.entity(), self.epoch).into_any_element()
     }
-}
-
-fn button(id: &'static str) -> Button {
-    Button::new(id)
-        .primary()
-        .small()
-        .icon(Icon::new(IconName::AudioLines))
-        .rounded_full()
-        .cursor_pointer()
-}
-
-pub fn launcher<T: 'static>(
-    id: &'static str,
-    window: &mut Window,
-    cx: &mut Context<T>,
-    start: fn(&mut T, &mut Context<T>),
-) -> gpui_kit::Div {
-    let shown = Call::shown(cx);
-    let mut start = Some(cx.listener(move |this, _, _, cx| start(this, cx)));
-
-    motion::slot(
-        motion::presence(id, shown.then_some(()), window, cx),
-        |_| {
-            let button = button(id);
-
-            match start.take() {
-                Some(start) => button.on_click(start),
-                None => button,
-            }
-            .into_any_element()
-        },
-    )
 }

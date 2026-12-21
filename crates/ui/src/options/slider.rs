@@ -11,11 +11,11 @@ use gpui_kit::{
 use crate::motion;
 use crate::style::Palette;
 
-const WIDTH: f32 = 240.;
-const THUMB: f32 = 12.;
-const BAR: f32 = 4.;
-const HIT: f32 = 20.;
-const DOT: f32 = 3.;
+pub const WIDTH: f32 = 256.;
+const THUMB: f32 = 16.;
+const BAR: f32 = 6.;
+const HIT: f32 = 24.;
+const DOT: f32 = 4.;
 const INSET: f32 = THUMB / 2.;
 const TRAVEL: f32 = WIDTH - THUMB;
 
@@ -39,6 +39,7 @@ pub struct EffortSlider {
     id: SharedString,
     stops: Vec<Stop>,
     current: usize,
+    committed: usize,
     pick: Pick,
     dragging: Rc<Cell<bool>>,
     default: Rc<Cell<bool>>,
@@ -52,13 +53,14 @@ impl EffortSlider {
             id: effort.id,
             stops: effort.stops,
             current,
+            committed: current,
             pick: effort.pick,
             dragging: Rc::new(Cell::new(false)),
             default: Rc::new(Cell::new(false)),
         }
     }
 
-    fn pick_at(&mut self, x: f32, default: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn slide_to(&mut self, x: f32, cx: &mut Context<Self>) {
         let Some(last) = self.stops.len().checked_sub(1) else {
             return;
         };
@@ -72,10 +74,17 @@ impl EffortSlider {
             return;
         }
         self.current = index;
-        if let Some(stop) = self.stops.get(index) {
+        cx.notify();
+    }
+
+    fn release(&mut self, default: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current == self.committed && !default {
+            return;
+        }
+        self.committed = self.current;
+        if let Some(stop) = self.stops.get(self.current) {
             (self.pick)(stop.value.clone(), default, window, cx);
         }
-        cx.notify();
     }
 }
 
@@ -89,7 +98,7 @@ fn listeners(
     let down_weak = weak.clone();
     let down_dragging = dragging.clone();
     let down_default = default.clone();
-    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
             || !bounds.contains(&event.position)
@@ -100,25 +109,23 @@ fn listeners(
         down_dragging.set(true);
         down_default.set(event.modifiers.control);
         let x = f32::from(event.position.x - bounds.left());
-        let flag = down_default.get();
-        let _ = down_weak.update(cx, |slider, cx| slider.pick_at(x, flag, window, cx));
+        let _ = down_weak.update(cx, |slider, cx| slider.slide_to(x, cx));
     });
 
     let move_weak = weak.clone();
     let move_dragging = dragging.clone();
-    let move_default = default.clone();
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
         if phase != DispatchPhase::Bubble || !move_dragging.get() {
             return;
         }
         cx.stop_propagation();
         let x = f32::from(event.position.x - bounds.left());
-        let flag = move_default.get();
-        let _ = move_weak.update(cx, |slider, cx| slider.pick_at(x, flag, window, cx));
+        let _ = move_weak.update(cx, |slider, cx| slider.slide_to(x, cx));
     });
 
     let up_dragging = dragging.clone();
-    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+    let up_default = default.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
             || !up_dragging.replace(false)
@@ -126,16 +133,17 @@ fn listeners(
             return;
         }
         cx.stop_propagation();
+        let flag = up_default.replace(false);
+        let _ = weak.update(cx, |slider, cx| slider.release(flag, window, cx));
     });
 }
 
 impl Render for EffortSlider {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         let accent = cx.theme().primary.blend(palette.text.opacity(0.35));
         let muted = palette.muted;
         let selected = palette.selected;
-        let text = palette.text;
         let count = self.stops.len();
         let last = count.saturating_sub(1);
         let progress = if last == 0 {
@@ -143,25 +151,6 @@ impl Render for EffortSlider {
         } else {
             self.current as f32 / last as f32
         };
-        let label = self
-            .stops
-            .get(self.current)
-            .map_or("", |stop| stop.label.as_str());
-        let label_id = SharedString::from(format!("{}/label", self.id));
-        let label = motion::presence(label_id, Some(label.to_owned()), window, cx);
-        let label = motion::slot(label, move |label| {
-            div()
-                .text_sm()
-                .text_color(text)
-                .child(SharedString::from(label.clone()))
-                .into_any_element()
-        });
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(div().text_xs().text_color(muted).child("Effort"))
-            .child(label);
 
         let marks = (0..count).map(move |index| {
             let t = if last == 0 {
@@ -231,7 +220,10 @@ impl Render for EffortSlider {
                     .top(px((HIT - THUMB) / 2.))
                     .size(px(THUMB))
                     .rounded_full()
-                    .bg(accent)
+                    .bg(palette.text)
+                    .border_2()
+                    .border_color(accent)
+                    .shadow_md()
                     .with_spring(
                         SharedString::from(format!("{}/thumb", self.id)),
                         motion::spring(progress),
@@ -240,12 +232,27 @@ impl Render for EffortSlider {
             )
             .child(surface);
 
+        let current = self.current;
+        let labels = h_flex().w(px(WIDTH)).justify_between().text_xs().children(
+            self.stops.iter().enumerate().map(|(index, stop)| {
+                div()
+                    .child(SharedString::from(stop.label.clone()))
+                    .with_spring(
+                        SharedString::from(format!("{}/stop/{index}", self.id)),
+                        motion::spring(index == current),
+                        move |label, phase| {
+                            label.text_color(motion::mix(muted, accent, phase.0.clamp(0., 1.)))
+                        },
+                    )
+            }),
+        );
+
         v_flex()
             .flex_none()
             .w(px(WIDTH))
             .gap_1()
             .py_1()
-            .child(header)
             .child(track)
+            .child(labels)
     }
 }

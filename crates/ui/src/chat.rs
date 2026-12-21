@@ -5,6 +5,7 @@ mod call;
 mod composer;
 mod draft;
 mod find;
+mod latest;
 mod memo;
 mod mention;
 mod outbox;
@@ -120,6 +121,7 @@ pub struct Chat {
     work: Entity<work::WorkState>,
     marker_scroll: gpui_kit::ScrollHandle,
     wheeled: Rc<Cell<bool>>,
+    drift: latest::Drift,
     slash: Suggest,
     queued: Option<(String, Vec<Attachment>)>,
     mentions: mention::Mentions,
@@ -251,6 +253,7 @@ impl Chat {
             work: cx.new(|_| work::WorkState::default()),
             marker_scroll: gpui_kit::ScrollHandle::new(),
             wheeled,
+            drift: latest::Drift::default(),
             slash: Suggest::default(),
             queued: None,
             mentions: mention::Mentions::default(),
@@ -750,6 +753,7 @@ impl Render for Chat {
         let outbox = self.render_outbox(&palette, window, cx);
         let tree = self.render_tree(&palette, window, cx);
         let finder = self.render_find(&palette, window, cx);
+        let latest = self.render_latest(&palette, window, cx);
         let autoscroll = autoscroll::overlay(
             "autoscroll",
             self.autoscroll.as_ref(),
@@ -806,6 +810,7 @@ impl Render for Chat {
                     )
                     .child(transcript)
                     .children(rail)
+                    .child(latest)
                     .child(finder),
             )
             .child(motion::fly(

@@ -46,7 +46,12 @@ fn main() -> anyhow::Result<()> {
 
     match std::env::args().nth(1).as_deref() {
         Some(HOST_FLAG) => return runtime.block_on(serve(dir, token, me)),
-        Some(MCP_FLAG) => return runtime.block_on(mcp::serve(port(), token, dir)),
+        Some(MCP_FLAG) => {
+            return runtime.block_on(async {
+                wake(&dir, &token).await;
+                mcp::serve(port(), token, dir).await
+            });
+        }
         Some(atrix_host::REMOTE_MCP_FLAG) => {
             return runtime.block_on(mcp::remote::serve(port(), token));
         }
@@ -145,6 +150,9 @@ async fn serve(dir: PathBuf, token: String, owner: String) -> anyhow::Result<()>
             dir.clone(),
         )
     });
+    if let Some(exe) = outside() {
+        atrix_host::keep_global_mcp(dir.clone(), exe);
+    }
     let host = atrix_host::start(atrix_host::Config {
         port: port(),
         token,
@@ -302,6 +310,31 @@ fn port() -> u16 {
         .ok()
         .and_then(|port| port.parse().ok())
         .unwrap_or(PORT)
+}
+
+fn outside() -> Option<PathBuf> {
+    let custom = ["ATRIX_HOME", "ATRIX_PORT", "ATRIX_PROBE"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+
+    (!custom && !cfg!(debug_assertions))
+        .then(std::env::current_exe)
+        .and_then(Result::ok)
+}
+
+async fn wake(dir: &Path, token: &str) {
+    let up = || async { atrix_client::local(port(), token).await.is_ok() };
+    if up().await {
+        return;
+    }
+
+    if let Err(error) = launch(dir) {
+        log::warn!("cannot start the local host: {error:#}");
+        return;
+    }
+    if let Err(error) = wait(up).await {
+        log::warn!("{error:#}");
+    }
 }
 
 fn probe() -> bool {

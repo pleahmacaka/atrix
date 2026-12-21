@@ -9,6 +9,7 @@ mod harness;
 mod live;
 mod mirror;
 mod notes;
+mod outside;
 mod pairing;
 mod profiles;
 mod proxy;
@@ -69,6 +70,7 @@ pub struct Config {
     pub speech: Option<Arc<dyn Recognizer>>,
 }
 
+pub use outside::keep as keep_global_mcp;
 pub use remote::FLAG as REMOTE_MCP_FLAG;
 pub use speech::Recognizer;
 

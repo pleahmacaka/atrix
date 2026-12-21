@@ -42,13 +42,13 @@ pub(super) fn prose(id: &ElementId, text: &str) -> Rc<Prose> {
         let mut shown = kept.to_owned();
         let settled = match boundary(text, from) {
             Some(at) => {
-                shown.push_str(&super::tilde::literal(&text[from..at]));
+                shown.push_str(&broken(&super::tilde::literal(&text[from..at])));
                 let settled = (at, shown.len());
-                shown.push_str(&super::tilde::literal(&text[at..]));
+                shown.push_str(&broken(&super::tilde::literal(&text[at..])));
                 settled
             }
             None => {
-                shown.push_str(&super::tilde::literal(&text[from..]));
+                shown.push_str(&broken(&super::tilde::literal(&text[from..])));
                 (from, kept.len())
             }
         };
@@ -79,6 +79,34 @@ fn boundary(text: &str, from: usize) -> Option<usize> {
     }
 
     found
+}
+
+fn broken(text: &str) -> String {
+    let mut fenced = false;
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for line in text.split_inclusive('\n') {
+        let opener = line.trim_start();
+        let fence = opener.starts_with("```") || opener.starts_with("~~~");
+        if fence {
+            fenced = !fenced;
+        }
+        let Some(body) = line.strip_suffix('\n') else {
+            out.push_str(line);
+            continue;
+        };
+        let (core, ending) = match body.strip_suffix('\r') {
+            Some(core) => (core, "\r\n"),
+            None => (body, "\n"),
+        };
+        out.push_str(core);
+        let held = core.ends_with("  ") || core.ends_with('\\');
+        if !fence && !fenced && !held && !core.trim().is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(ending);
+    }
+
+    out
 }
 
 pub(super) fn said(index: usize, text: &str) -> Rc<Said> {

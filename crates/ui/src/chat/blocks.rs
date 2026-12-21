@@ -403,22 +403,19 @@ impl Chat {
                         .size_full()
                         .relative()
                         .text_size(size)
-                        .child(
-                            smooth::scroll(
-                                "transcript-scroll",
+                        .child(smooth::scroll(
+                            "transcript-scroll",
+                            self.list.clone(),
+                            list(
                                 self.list.clone(),
-                                list(
-                                    self.list.clone(),
-                                    cx.processor(|this, ix: usize, window, cx| {
-                                        this.render_row(ix, window, cx)
-                                    }),
-                                )
-                                .size_full(),
-                                window,
-                                cx,
+                                cx.processor(|this, ix: usize, window, cx| {
+                                    this.render_row(ix, window, cx)
+                                }),
                             )
-                            .surface(gpui_kit::black().opacity(0.)),
-                        )
+                            .size_full(),
+                            window,
+                            cx,
+                        ))
                         .into_any_element()
                 }
             },

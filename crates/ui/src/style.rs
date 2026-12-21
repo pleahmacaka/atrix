@@ -84,6 +84,9 @@ pub fn apply_theme(settings: &Settings, cx: &mut App) {
     theme.muted_foreground = palette.muted;
     theme.border = palette.border;
     theme.input = palette.border;
+    theme.popover = palette.raised;
+    theme.popover_foreground = palette.text;
+    theme.tokens.popover = palette.raised.into();
     theme.tokens.background = hsla(0., 0., 0., 0.).into();
     theme.title_bar = hsla(0., 0., 0., 0.);
     theme.title_bar_border = hsla(0., 0., 0., 0.);

@@ -34,6 +34,8 @@ const SCHEME: &str = "atrix://";
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 const CHUNK: usize = 1 << 20;
 
 pub const TRUST_AFTER: u64 = 12 * 60 * 60;
@@ -94,6 +96,12 @@ async fn post(url: String, body: Option<String>) -> anyhow::Result<String> {
     }
 
     anyhow::bail!("the device closed without an answer")
+}
+
+pub(crate) async fn soon<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::time::timeout(ANSWER_TIMEOUT, work)
+        .await
+        .context("the device did not answer in time")?
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -421,9 +429,13 @@ impl Remote {
         fetch(self.url(path, params).await?).await
     }
 
+    pub(crate) async fn poll(&self, path: &str, params: &[(&str, &str)]) -> anyhow::Result<String> {
+        soon(self.ask(path, params)).await
+    }
+
     pub async fn search(&self, query: &str) -> anyhow::Result<Vec<Hit>> {
         Ok(serde_json::from_str(
-            &self.ask("search", &[("q", query)]).await?,
+            &self.poll("search", &[("q", query)]).await?,
         )?)
     }
 
@@ -432,7 +444,7 @@ impl Remote {
     }
 
     pub async fn sessions(&self) -> anyhow::Result<Vec<SessionEntry>> {
-        Ok(serde_json::from_str(&self.ask("sessions", &[]).await?)?)
+        Ok(serde_json::from_str(&self.poll("sessions", &[]).await?)?)
     }
 
     pub async fn room(&self, room: &str) -> anyhow::Result<Option<(String, String)>> {
@@ -442,7 +454,7 @@ impl Remote {
     }
 
     pub async fn devices(&self) -> anyhow::Result<Vec<Member>> {
-        Ok(serde_json::from_str(&self.ask("devices", &[]).await?)?)
+        Ok(serde_json::from_str(&self.poll("devices", &[]).await?)?)
     }
 
     pub async fn pair(&self, device: &Remote) -> anyhow::Result<()> {
@@ -486,7 +498,7 @@ impl Remote {
     }
 
     pub async fn version(&self) -> anyhow::Result<Option<String>> {
-        match self.ask("version", &[]).await {
+        match self.poll("version", &[]).await {
             Ok(version) => Ok(Some(version)),
             Err(error) if missing(&error) => Ok(None),
             Err(error) => Err(error),
@@ -494,11 +506,11 @@ impl Remote {
     }
 
     pub async fn harnesses(&self) -> anyhow::Result<Vec<String>> {
-        Ok(serde_json::from_str(&self.ask("harnesses", &[]).await?)?)
+        Ok(serde_json::from_str(&self.poll("harnesses", &[]).await?)?)
     }
 
     pub async fn agents(&self) -> anyhow::Result<Vec<Agent>> {
-        Ok(serde_json::from_str(&self.ask("agents", &[]).await?)?)
+        Ok(serde_json::from_str(&self.poll("agents", &[]).await?)?)
     }
 
     pub async fn upgrade(&self, harness: &str) -> anyhow::Result<()> {
@@ -555,7 +567,7 @@ impl Remote {
     }
 
     pub async fn speech(&self) -> anyhow::Result<speech::Load> {
-        Ok(serde_json::from_str(&self.ask("speech", &[]).await?)?)
+        Ok(serde_json::from_str(&self.poll("speech", &[]).await?)?)
     }
 
     pub async fn transcribe(

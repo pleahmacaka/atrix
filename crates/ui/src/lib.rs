@@ -18,6 +18,7 @@ mod pop;
 mod privacy;
 mod seen;
 mod settings;
+mod shade;
 mod smooth;
 mod style;
 mod touch;

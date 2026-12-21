@@ -49,7 +49,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Hsla,
     Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription, Task,
-    UniformListScrollHandle, Window, div, img, px,
+    UniformListScrollHandle, Window, div, img, px, rems,
 };
 
 use self::commands::Commands;
@@ -65,7 +65,7 @@ use crate::knowledge::Knowledge;
 use crate::seen::Seen;
 use crate::settings::{MAX_SCALE, MIN_SCALE, Settings};
 use crate::style::Palette;
-use crate::{FindSessions, NewSession, Profile, SearchSessions, menu, motion, spawn};
+use crate::{FindSessions, NewSession, Profile, SearchSessions, menu, motion, shade, spawn};
 
 pub(crate) use commands::searching;
 pub(crate) use preferences::ACCENTS;
@@ -94,7 +94,6 @@ enum Page {
 pub struct Workspace {
     remote: Option<Remote>,
     devices: Vec<Device>,
-    generation: usize,
     page: Page,
     panes: Vec<Vec<Pane>>,
     tabs: Vec<Entity<Chat>>,
@@ -255,7 +254,6 @@ impl Workspace {
         let mut workspace = Self {
             remote,
             devices: Vec::new(),
-            generation: 0,
             page: Page::Home,
             panes: Vec::new(),
             tabs: Vec::new(),
@@ -846,20 +844,29 @@ impl Workspace {
                     .pb_1p5()
                     .child(motion::fade(
                         div()
+                            .relative()
                             .size_full()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.panel)
-                            .shadow_lg()
-                            .overflow_hidden()
-                            .child(privacy::veil(
-                                "veil-content",
-                                veil_content,
-                                page,
-                                window,
-                                cx,
-                            )),
+                            .child(
+                                shade::fringe(StyleRefinement::default().shadow_lg(), rems(0.75))
+                                    .absolute()
+                                    .inset_0(),
+                            )
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.panel)
+                                    .overflow_hidden()
+                                    .child(privacy::veil(
+                                        "veil-content",
+                                        veil_content,
+                                        page,
+                                        window,
+                                        cx,
+                                    )),
+                            ),
                         "panel",
                     )),
             )
@@ -899,7 +906,7 @@ impl Workspace {
 pub fn header(title: impl IntoElement) -> gpui_kit::Div {
     h_flex()
         .flex_none()
-        .h_12()
+        .h_9()
         .px_5()
         .gap_2()
         .items_center()

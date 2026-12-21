@@ -2,10 +2,11 @@ use atrix_client::Remote;
 use atrix_client::remote::{Answers, Prompt, Trust, Workspace};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, rems};
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, WeakEntity, Window, div, px, rems};
 
 use super::Compose;
 use crate::style::Palette;
@@ -26,6 +27,7 @@ pub(super) struct Ssh {
     pub(super) chosen: Option<String>,
     pub(super) busy: bool,
     panel: Option<Panel>,
+    dialog: bool,
     armed: bool,
     host: Entity<InputState>,
     user: Entity<InputState>,
@@ -42,6 +44,7 @@ impl Ssh {
             chosen: None,
             busy: false,
             panel: None,
+            dialog: false,
             armed: false,
             host: cx.new(|cx| menu::field("Host", window, cx)),
             user: cx.new(|cx| menu::field("User", window, cx)),
@@ -50,6 +53,10 @@ impl Ssh {
             jump: cx.new(|cx| menu::field("Jump host", window, cx)),
             passphrase: cx.new(|cx| menu::field("Passphrase", window, cx).masked(true)),
         }
+    }
+
+    pub(super) fn open(&self) -> bool {
+        self.panel.is_some()
     }
 
     pub(super) fn current(&self) -> Option<&Workspace> {
@@ -177,7 +184,6 @@ impl Compose {
         self.ssh.panel = Some(Panel::Form(editing.map(|workspace| workspace.id)));
         self.ssh.armed = false;
         self.note = None;
-        self.ssh.host.update(cx, |host, cx| host.focus(window, cx));
         cx.notify();
     }
 
@@ -432,16 +438,69 @@ impl Compose {
         self.connect_workspace(answers, cx);
     }
 
-    pub(super) fn render_ssh(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let shown = motion::presence("compose-ssh", self.ssh.panel.clone(), window, cx);
-        let busy = self.ssh.busy;
+    pub(super) fn sync_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.ssh.panel.is_some();
+        if open == self.ssh.dialog {
+            return;
+        }
 
-        motion::band(shown, |panel| match panel {
-            Panel::Form(editing) => self.render_form(editing.is_some(), busy, window, cx),
-            Panel::HostKey(fingerprint) => self.render_host_key(fingerprint, busy, cx),
-            Panel::Passphrase(key) => self.render_passphrase(key, busy, window, cx),
-        })
-        .into_any_element()
+        self.ssh.dialog = open;
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            if open {
+                open_dialog(view, window, cx);
+            } else {
+                window.close_dialog(cx);
+            }
+        });
+    }
+
+    fn dismissed(&mut self, cx: &mut Context<Self>) {
+        self.ssh.dialog = false;
+        self.ssh.panel = None;
+        cx.notify();
+    }
+
+    fn render_dialog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (SharedString, AnyElement) {
+        let busy = self.ssh.busy;
+        let (title, body) = match &self.ssh.panel {
+            Some(Panel::Form(editing)) => (
+                if editing.is_some() {
+                    "Edit SSH workspace"
+                } else {
+                    "Add SSH workspace"
+                },
+                self.render_form(editing.is_some(), busy, window, cx),
+            ),
+            Some(Panel::HostKey(fingerprint)) => (
+                "Unknown host key",
+                self.render_host_key(fingerprint, busy, cx),
+            ),
+            Some(Panel::Passphrase(key)) => {
+                ("Unlock key", self.render_passphrase(key, busy, window, cx))
+            }
+            None => ("", div().into_any_element()),
+        };
+        let palette = Palette::of(cx);
+        let note = motion::slot(
+            motion::presence("ssh-note", self.note.clone(), window, cx),
+            |note| {
+                div()
+                    .text_sm()
+                    .text_color(palette.danger)
+                    .child(note.clone())
+                    .into_any_element()
+            },
+        );
+
+        (
+            title.into(),
+            v_flex().gap_3().child(body).child(note).into_any_element(),
+        )
     }
 
     fn render_form(
@@ -451,40 +510,34 @@ impl Compose {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let field = |input: &Entity<InputState>, width: f32, window: &mut Window| {
-            div()
-                .w(rems(width))
-                .child(menu::input(input, window, cx, |input| input.xsmall()))
-        };
-        let root =
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(menu::input(&self.ssh.root, window, cx, |input| {
-                    input.xsmall()
-                }));
         let save = Button::new("ssh-add")
             .primary()
-            .xsmall()
             .label(if editing { "Save" } else { "Add" })
             .loading(busy)
             .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.save_workspace(cx)));
+        let actions = actions(save, cx);
+        let field = |input: &Entity<InputState>, window: &Window| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(menu::input(input, window, cx, |input| input))
+        };
 
-        h_flex()
-            .gap_1()
-            .px_1()
-            .pt_1()
-            .items_center()
-            .child(Icon::new(IconName::Server).size_3p5())
-            .child(field(&self.ssh.host, 8., window))
-            .child(field(&self.ssh.user, 6., window))
-            .child(field(&self.ssh.port, 3.5, window))
-            .child(field(&self.ssh.jump, 7., window))
-            .child(root)
-            .child(save)
-            .child(close_button("ssh-form-close", cx))
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex().gap_2().child(field(&self.ssh.host, window)).child(
+                    div()
+                        .w(rems(5.))
+                        .child(menu::input(&self.ssh.port, window, cx, |input| input)),
+                ),
+            )
+            .child(field(&self.ssh.user, window))
+            .child(field(&self.ssh.jump, window))
+            .child(field(&self.ssh.root, window))
+            .child(actions)
             .into_any_element()
     }
 
@@ -492,14 +545,8 @@ impl Compose {
         let palette = Palette::of(cx);
         let always = fingerprint.to_owned();
         let once = fingerprint.to_owned();
-        let shown = div()
-            .min_w_0()
-            .truncate()
-            .text_color(palette.muted)
-            .child(SharedString::from(fingerprint.to_owned()));
         let trust = Button::new("ssh-trust")
             .primary()
-            .xsmall()
             .label("Trust")
             .loading(busy)
             .disabled(busy)
@@ -507,24 +554,34 @@ impl Compose {
             .on_click(cx.listener(move |this, _, _, cx| this.trust(always.clone(), true, cx)));
         let trust_once = Button::new("ssh-trust-once")
             .ghost()
-            .xsmall()
             .label("Trust once")
             .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.trust(once.clone(), false, cx)));
 
-        h_flex()
-            .gap_2()
-            .px_1()
-            .pt_1()
-            .items_center()
-            .text_sm()
-            .child(Icon::new(IconName::ShieldCheck).size_3p5())
-            .child(div().flex_none().child("Unknown host key"))
-            .child(shown)
-            .child(trust)
-            .child(trust_once)
-            .child(close_button("ssh-key-close", cx))
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(Icon::new(IconName::ShieldCheck).size_4())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(fingerprint.to_owned())),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(trust_once)
+                    .child(trust),
+            )
             .into_any_element()
     }
 
@@ -537,45 +594,77 @@ impl Compose {
     ) -> AnyElement {
         let palette = Palette::of(cx);
         let name = key.rsplit(['/', '\\']).next().unwrap_or(key).to_owned();
-        let label = div()
-            .flex_none()
-            .text_color(palette.muted)
-            .child(SharedString::from(name));
-        let field =
-            div()
-                .w(rems(14.))
-                .child(menu::input(&self.ssh.passphrase, window, cx, |input| {
-                    input.xsmall()
-                }));
         let unlock = Button::new("ssh-unlock")
             .primary()
-            .xsmall()
             .label("Unlock")
             .loading(busy)
             .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx)));
 
-        h_flex()
+        v_flex()
             .gap_2()
-            .px_1()
-            .pt_1()
-            .items_center()
-            .text_sm()
-            .child(Icon::new(IconName::KeyRound).size_3p5())
-            .child(label)
-            .child(field)
-            .child(unlock)
-            .child(close_button("ssh-pass-close", cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(Icon::new(IconName::KeyRound).size_4())
+                    .child(SharedString::from(name)),
+            )
+            .child(menu::input(&self.ssh.passphrase, window, cx, |input| input))
+            .child(actions(unlock, cx))
             .into_any_element()
     }
 }
 
-fn close_button(id: &'static str, cx: &mut Context<Compose>) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(Icon::new(IconName::X))
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx)))
+fn actions(confirm: Button, cx: &mut Context<Compose>) -> AnyElement {
+    h_flex()
+        .justify_end()
+        .gap_2()
+        .pt_1()
+        .child(
+            Button::new("ssh-cancel")
+                .ghost()
+                .label("Cancel")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))),
+        )
+        .child(confirm)
+        .into_any_element()
+}
+
+fn open_dialog(view: WeakEntity<Compose>, window: &mut Window, cx: &mut App) {
+    let build = view.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let Some(compose) = build.upgrade() else {
+            return dialog;
+        };
+        let (title, body) = compose.update(cx, |this, cx| this.render_dialog(window, cx));
+        let closed = build.clone();
+
+        dialog
+            .bg(Palette::of(cx).panel)
+            .title(title)
+            .entrance(DialogEntrance::FadeSlide)
+            .w(px(420.))
+            .on_close(move |_, _, cx| {
+                let _ = closed.update(cx, |this, cx| this.dismissed(cx));
+            })
+            .child(body)
+    });
+
+    let Some(compose) = view.upgrade() else {
+        return;
+    };
+    let ssh = &compose.read(cx).ssh;
+    let target = match ssh.panel {
+        Some(Panel::Form(_)) => Some(ssh.host.clone()),
+        Some(Panel::Passphrase(_)) => Some(ssh.passphrase.clone()),
+        _ => None,
+    };
+    if let Some(input) = target {
+        input.update(cx, |input, cx| input.focus(window, cx));
+    }
 }

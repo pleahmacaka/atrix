@@ -3,7 +3,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, Hsla, StyleRefinement, Subscription, WeakEntity, Window, div,
 };
 
-use super::sessions::key_text;
+use super::sessions::{Cells, key_text};
 use super::{Page, Workspace};
 
 pub(super) const DOCKED: usize = 0;
@@ -21,6 +21,7 @@ struct Inputs {
 pub(super) struct Side {
     workspace: WeakEntity<Workspace>,
     inputs: Option<Inputs>,
+    cells: Cells,
     _observe: Subscription,
 }
 
@@ -29,6 +30,7 @@ impl Side {
         Self {
             workspace: workspace.downgrade(),
             inputs: None,
+            cells: Cells::default(),
             _observe: cx.observe(workspace, |_, _, cx| cx.notify()),
         }
     }
@@ -40,9 +42,10 @@ impl Render for Side {
             return div().into_any_element();
         };
 
+        let cells = self.cells.clone();
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.render_sidebar(full, surface, window, cx)
+                workspace.render_sidebar(full, surface, &cells, window, cx)
             })
             .unwrap_or_else(|_| div().into_any_element())
     }
@@ -69,7 +72,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(side) = self.sides.get(slot).cloned() else {
-            return self.render_sidebar(full, surface, window, cx);
+            return self.render_sidebar(full, surface, &Cells::default(), window, cx);
         };
         let selected = match &self.page {
             Page::Chat(chat) => Some(key_text(&chat.read(cx).key())),
@@ -81,14 +84,14 @@ impl Workspace {
             selected,
             split: self.split_keys(cx),
         };
-        let changed = side.update(cx, |side, _| {
+        let (changed, stirred) = side.update(cx, |side, _| {
             let changed = side.inputs.as_ref() != Some(&inputs);
             side.inputs = Some(inputs);
-            changed
+            (changed, side.cells.stirred())
         });
 
-        // a cached view only redraws when notified, and these inputs change without a workspace notify
-        if changed || self.autoscroll.is_some() {
+        // a cached view ignores these inputs and redraws every nested row once dirty, so both go uncached
+        if changed || stirred || self.autoscroll.is_some() {
             side.into_any_element()
         } else {
             side.cached(StyleRefinement::default().size_full())

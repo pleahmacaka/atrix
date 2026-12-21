@@ -1,10 +1,15 @@
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::{StyledExt, v_flex};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{Sizable, Size, StyledExt, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnimationExt, App, Corners, Div, SharedString, SpringAnimationElement, div, px};
+use gpui_kit::{
+    AnimationExt, App, Corners, Div, Entity, SharedString, SpringAnimationElement, Window, div, px,
+};
 
 use crate::motion;
 use crate::style::Palette;
+
+const ROWS: usize = 8;
 
 fn radius(level: f32) -> f32 {
     let t = level.clamp(0., 1.);
@@ -28,7 +33,7 @@ pub fn pill(
         .w_full()
         .gap_1p5()
         .px_2()
-        .py_1p5()
+        .py_1()
         .border_1()
         .border_color(border)
         .bg(palette.raised)
@@ -66,4 +71,61 @@ pub fn round_button(id: &'static str, palette: &Palette, cx: &App) -> Button {
                 .active(palette.text.opacity(0.75)),
         )
         .rounded_full()
+}
+
+pub fn grown(
+    id: &'static str,
+    input: &Entity<TextareaState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let (len, newline, rows) = {
+        let state = input.read(cx);
+        let text = state.value();
+        (
+            text.len(),
+            text.contains('\n'),
+            state.display_map().wrap_row_count(),
+        )
+    };
+    let held = window.use_keyed_state(SharedString::from(format!("{id}-grown")), cx, |_, _| {
+        None::<usize>
+    });
+    let next = match *held.read(cx) {
+        _ if len == 0 => None,
+        None if newline || rows > 1 => Some(len),
+        Some(at) if !newline && rows <= 1 && len < at => None,
+        kept => kept,
+    };
+    held.update(cx, |held, _| *held = next);
+
+    next.is_some()
+}
+
+pub fn grow(
+    id: &'static str,
+    input: &Entity<TextareaState>,
+    textarea: Textarea,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let state = input.read(cx);
+    let line = state
+        .line_height()
+        .filter(|line| *line > px(0.))
+        .unwrap_or(window.rem_size() * 1.25);
+    let rows = state.display_map().wrap_row_count().clamp(1, ROWS);
+    let height = line * rows as f32 + Size::Small.input_py() * 2.;
+
+    let clip = div()
+        .w_full()
+        .overflow_hidden()
+        .child(textarea.small().h(height))
+        .with_spring(
+            SharedString::from(format!("{id}-grow")),
+            motion::spring(height),
+            |clip, height| clip.h(height),
+        );
+
+    div().w_full().child(clip)
 }

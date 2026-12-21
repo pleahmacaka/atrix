@@ -9,12 +9,13 @@ use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{self, Input, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
+use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, Animation, AnimationExt, App, Bounds, ClipboardItem, Context, DismissEvent, Div,
-    ElementId, Entity, Focusable, Pixels, Rems, SharedString, SpringAnimationElement, Stateful,
-    Window, anchored, canvas, deferred, div, ease_out_quint, px, rems,
+    Anchor, Animation, AnimationExt, AnyView, App, Bounds, ClipboardItem, Context, DismissEvent,
+    Div, ElementId, Entity, EventEmitter, Focusable, Pixels, Rems, Render, SharedString,
+    SpringAnimationElement, Stateful, Window, anchored, canvas, deferred, div, ease_out_quint, px,
+    rems,
 };
 
 use crate::motion;
@@ -193,25 +194,49 @@ pub fn copy_message(
     move |popup, _, _| popup.item(copy("Copy message", IconName::Copy, text.clone()))
 }
 
-type Build = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+type Open = Rc<dyn Fn(&mut Window, &mut Context<PopoverState>) -> AnyView>;
 
 pub trait Dropdown: Selectable + InteractiveElement + IntoElement + 'static {
     fn dropdown(
-        mut self,
+        self,
         anchor: Anchor,
         build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Menu<Self> {
+        let build = Rc::new(build);
+
+        self.panel(anchor, move |window, cx| {
+            let build = build.clone();
+            PopupMenu::build(window, cx, move |menu, window, cx| build(menu, window, cx))
+        })
+    }
+
+    fn panel<V: Render + Focusable + EventEmitter<DismissEvent>>(
+        mut self,
+        anchor: Anchor,
+        open: impl Fn(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Menu<Self> {
         let id = self
             .interactivity()
             .element_id
             .clone()
             .unwrap_or_else(|| 0.into());
+        let open: Open = Rc::new(move |window, cx| {
+            let view = open(window, cx);
+            view.focus_handle(cx).focus(window, cx);
+            let popover = cx.entity().downgrade();
+            window
+                .subscribe(&view, cx, move |_, _: &DismissEvent, window, cx| {
+                    let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
+                })
+                .detach();
+            view.into()
+        });
 
         Menu {
             id,
             anchor,
             trigger: self,
-            build: Rc::new(build),
+            open,
         }
     }
 }
@@ -223,14 +248,14 @@ pub struct Menu<T: Selectable + IntoElement + 'static> {
     id: ElementId,
     anchor: Anchor,
     trigger: T,
-    build: Build,
+    open: Open,
 }
 
-type Ghost = (Entity<PopupMenu>, Bounds<Pixels>, Instant);
+type Ghost = (AnyView, Bounds<Pixels>, Instant);
 
 #[derive(Default)]
 struct Opened {
-    menu: Option<Entity<PopupMenu>>,
+    menu: Option<AnyView>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ghost: Option<Ghost>,
 }
@@ -255,7 +280,7 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Menu<T> {
             }
             opened.ghost.clone()
         });
-        let build = self.build.clone();
+        let open = self.open.clone();
         let closed = opened.downgrade();
 
         let popover = Popover::new(key)
@@ -279,17 +304,7 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Menu<T> {
                 let menu = match opened.read(cx).menu.clone() {
                     Some(menu) => menu,
                     None => {
-                        let build = build.clone();
-                        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
-                            build(menu, window, cx)
-                        });
-                        menu.focus_handle(cx).focus(window, cx);
-                        let popover = cx.entity().downgrade();
-                        window
-                            .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
-                                let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
-                            })
-                            .detach();
+                        let menu = open(window, cx);
                         opened.update(cx, |opened, _| opened.menu = Some(menu.clone()));
                         menu
                     }

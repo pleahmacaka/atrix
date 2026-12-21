@@ -56,69 +56,75 @@ impl Workspace {
         );
         let reset = row("Reset settings").child(self.render_reset(palette, window, cx));
 
-        v_flex()
-            .child(about)
-            .when(!super::MOBILE, |column| {
-                let settings = Settings::get(cx);
-                let (auto_update, background) = (settings.auto_update, settings.background);
-                let update = row("Update automatically").child(
-                    Switch::new("auto-update")
-                        .checked(auto_update)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.change(window, cx, |settings| settings.auto_update = *checked);
-                        })),
-                );
-                let keep_running = row("Keep running in background").child(
-                    Switch::new("background")
-                        .checked(background)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                            this.change(window, cx, |settings| settings.background = *checked);
-                        })),
-                );
-                let setup = row("Setup").child(
-                    Button::new("setup")
-                        .small()
-                        .label("Run again")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let remote = this.remote.clone();
-                            if let Err(error) = crate::onboarding::open(cx, remote, true, None) {
-                                log::warn!("cannot open setup: {error:#}");
-                            }
-                        })),
-                );
-                let lifecycle = v_flex()
-                    .child(self.keep(filter, "Update automatically", update, window, cx))
-                    .child(self.keep(
-                        filter,
-                        "Keep running in background",
-                        keep_running,
-                        window,
-                        cx,
-                    ));
-                let lifecycle_open =
-                    filter.any(&["Update automatically", "Keep running in background"]);
+        let (setup, lifecycle) = if !super::MOBILE {
+            let settings = Settings::get(cx);
+            let (auto_update, background) = (settings.auto_update, settings.background);
+            let update = row("Update automatically").child(
+                Switch::new("auto-update")
+                    .checked(auto_update)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.change(window, cx, |settings| settings.auto_update = *checked);
+                    })),
+            );
+            let keep_running = row("Keep running in background").child(
+                Switch::new("background")
+                    .checked(background)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.change(window, cx, |settings| settings.background = *checked);
+                    })),
+            );
+            let setup = row("Setup").child(
+                Button::new("setup")
+                    .small()
+                    .label("Run again")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let remote = this.remote.clone();
+                        if let Err(error) = crate::onboarding::open(cx, remote, true, None) {
+                            log::warn!("cannot open setup: {error:#}");
+                        }
+                    })),
+            );
+            let lifecycle = v_flex()
+                .child(self.keep(filter, "Update automatically", update, window, cx))
+                .child(self.keep(
+                    filter,
+                    "Keep running in background",
+                    keep_running,
+                    window,
+                    cx,
+                ));
+            let lifecycle_open =
+                filter.any(&["Update automatically", "Keep running in background"]);
 
-                column
-                    .child(group(
-                        "general-setup",
-                        filter.admits("Setup"),
-                        palette,
-                        setup,
-                        window,
-                        cx,
-                    ))
-                    .child(group(
-                        "general-lifecycle",
-                        lifecycle_open,
-                        palette,
-                        lifecycle,
-                        window,
-                        cx,
-                    ))
-            })
+            (
+                Some(group(
+                    "general-setup",
+                    filter.admits("Setup"),
+                    palette,
+                    setup,
+                    window,
+                    cx,
+                )),
+                Some(group(
+                    "general-lifecycle",
+                    lifecycle_open,
+                    palette,
+                    lifecycle,
+                    window,
+                    cx,
+                )),
+            )
+        } else {
+            (None, None)
+        };
+
+        v_flex()
+            .children(lifecycle)
+            .child(about)
+            .children(setup)
             .child(group(
                 "general-reset",
                 filter.admits("Reset settings"),

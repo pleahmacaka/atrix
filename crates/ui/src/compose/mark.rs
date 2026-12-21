@@ -1,110 +1,94 @@
-use gpui_kit::component::StyledExt;
+use gpui_kit::component::{StyledExt, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Div, Rgba, Window, div, px, rgb};
+use gpui_kit::{AnyElement, App, Div, Window, div, px, rgb, svg};
 
-use crate::motion;
+use crate::style::Palette;
+use crate::{assets, motion};
 
-const LOGO: [&str; 22] = [
-    "                    -",
-    "                   +@.",
-    "                  +@@+",
-    "                 =@@@%",
-    "                -@@@@@:",
-    "               :@@@@@@=",
-    "              :%@@@@@@+  -:",
-    "             .%@@@@@@@#  :%.",
-    "            .%@@@@@@@@#  .@%.",
-    "            #@@@@@@@@@#  .@@#",
-    "           *@@@@@@@@@@#  .@@@*",
-    "          *@@@@@@@@@@@*  :@@@@*",
-    "         +@@@@@@@@@@@@+  -@@@@@+",
-    "        =@@@@@@@@@@@@@-  +@@@@@@=",
-    "       -@@@@@@@@@@@@@@.  #@@@@@@@-",
-    "      -@@@@@@@@@@@@@@#  .@@@@@@@@@-",
-    "     :%@@@@@@@@@@@@@@=  =@@@@@@@@@%:",
-    "    .%@@@@@@@@@@@@@@%   %@@@@@@@@@@%.",
-    "   .%@@@@@@@@@@@@@@@=  -@@@@@@@@@@@@%.",
-    "  .#@@@@@@@@@@@@@@@%   %@@@@@@@@@@@@@#.",
-    "  #@@@@@@@@@@@@@@@@-  =@@@@@@@@@@@@@@@#",
-    " -****************+   *****************-",
-];
+const WIDE: f32 = 38. / 40.;
 
-const TONES: [u32; 2] = [0x9e6add, 0xbaa3db];
+const BASELINE: f32 = 0.816;
 
-#[derive(IntoElement)]
-pub struct Logo {
-    cell: f32,
+const WORD: &str = "ATRIX";
+
+const TRACKING: f32 = 0.12;
+
+const TONES: [(&str, u32); 2] = [(assets::LEFT, 0x9e6add), (assets::RIGHT, 0xbaa3db)];
+
+fn shape(size: f32) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(px(size * WIDE))
+        .h(px(size))
+        .children(TONES.map(|(path, tone)| {
+            svg()
+                .path(path)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .text_color(rgb(tone))
+        }))
 }
 
-impl Logo {
-    pub fn new(cell: f32) -> Self {
-        Self { cell }
+fn arrive(element: Div, cx: &App) -> AnyElement {
+    if cx.reduce_motion() {
+        element.into_any_element()
+    } else {
+        motion::rise(element, "compose-mark").into_any_element()
     }
 }
 
-struct Glyph {
-    text: &'static str,
-    column: usize,
-    row: usize,
-    tone: Rgba,
+#[derive(IntoElement)]
+pub struct Logo {
+    size: f32,
 }
 
-fn glyphs() -> impl Iterator<Item = Glyph> {
-    LOGO.iter().enumerate().flat_map(|(row, line)| {
-        let mut runs = 0;
-        let mut previous = ' ';
-
-        line.char_indices().filter_map(move |(column, glyph)| {
-            if glyph != ' ' && previous == ' ' {
-                runs += 1;
-            }
-            previous = glyph;
-
-            (glyph != ' ').then(|| Glyph {
-                text: &line[column..column + 1],
-                column,
-                row,
-                tone: rgb(TONES[(runs - 1).min(TONES.len() - 1)]),
-            })
-        })
-    })
-}
-
-fn cell(glyph: Glyph, width: f32, height: f32) -> Div {
-    div()
-        .absolute()
-        .left(px(glyph.column as f32 * width))
-        .top(px(glyph.row as f32 * height))
-        .w(px(width))
-        .h(px(height))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(glyph.tone)
-        .child(glyph.text)
+impl Logo {
+    pub fn new(size: f32) -> Self {
+        Self { size }
+    }
 }
 
 impl RenderOnce for Logo {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let scale = window.scale_factor();
-        let width = (self.cell * scale).round() / scale;
-        let height = width * 1.9;
-        let columns = LOGO.iter().map(|line| line.len()).max().unwrap_or_default();
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        arrive(shape(self.size), cx)
+    }
+}
 
-        let mark = div()
-            .relative()
-            .flex_none()
-            .w(px(width * columns as f32))
-            .h(px(height * LOGO.len() as f32))
-            .text_size(px(height * 0.78))
-            .line_height(px(height))
+#[derive(IntoElement)]
+pub struct Lockup {
+    size: f32,
+}
+
+impl Lockup {
+    pub fn new(size: f32) -> Self {
+        Self { size }
+    }
+}
+
+impl RenderOnce for Lockup {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let size = self.size;
+        let font = size * 0.9;
+        let word = h_flex()
+            .gap(px(font * TRACKING))
+            .text_size(px(font))
+            .line_height(px(size))
             .font_semibold()
-            .children(glyphs().map(|glyph| cell(glyph, width, height)));
+            .text_color(Palette::of(cx).text)
+            .children(
+                WORD.char_indices()
+                    .map(|(ix, _)| div().child(&WORD[ix..ix + 1])),
+            );
+        let lockup = h_flex()
+            .flex_none()
+            .items_end()
+            .gap(px(size * 0.28))
+            .child(shape(size * 0.84).mb(px(size * (1. - BASELINE))))
+            .child(word);
 
-        if cx.reduce_motion() {
-            mark.into_any_element()
-        } else {
-            motion::rise(mark, "compose-mark").into_any_element()
-        }
+        arrive(lockup, cx)
     }
 }

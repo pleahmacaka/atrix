@@ -1,9 +1,10 @@
+mod agent;
 pub(crate) mod mark;
 mod pill;
 mod ssh;
 pub mod suggest;
 
-pub use pill::{pill, round_button};
+pub use pill::{grow, grown, pill, round_button};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -33,7 +34,7 @@ use crate::touch::Touch;
 use crate::voice::call;
 use crate::voice::mic::{Bar, Mic, MicEvent};
 use crate::workspace::{MOBILE, header};
-use crate::{agents, draft, menu, motion, options, spawn};
+use crate::{draft, menu, motion, options, spawn};
 
 const DRAFT: &str = "home";
 
@@ -486,58 +487,6 @@ impl Compose {
         });
     }
 
-    fn agent_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let list = match &self.harnesses {
-            Harnesses::Ready(list) => self.allowed(list),
-            _ => Vec::new(),
-        };
-        let label = match (&self.harnesses, &self.harness) {
-            (Harnesses::Loading, _) => "Loading agents".to_owned(),
-            (Harnesses::Failed, _) => "No connection".to_owned(),
-            (_, Some(harness)) => agents::name(harness),
-            (_, None) => "No agent installed".to_owned(),
-        };
-        let logo = matches!(self.harnesses, Harnesses::Ready(_))
-            .then(|| self.harness.as_deref().and_then(crate::assets::logo))
-            .flatten();
-        let shown = motion::presence("agent-label", Some((logo, label)), window, cx);
-        let view = cx.entity().downgrade();
-        let current = self.harness.clone();
-
-        Button::new("agent")
-            .ghost()
-            .xsmall()
-            .child(motion::slot(shown, |(logo, label)| {
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .children(logo.map(|path| Icon::empty().path(path).size_3p5()))
-                    .child(label.clone())
-                    .into_any_element()
-            }))
-            .disabled(list.is_empty())
-            .cursor_pointer()
-            .dropdown(Anchor::BottomLeft, move |mut menu, _, _| {
-                menu = menu.min_w(px(200.));
-                for harness in &list {
-                    let view = view.clone();
-                    let picked = harness.clone();
-                    let item = PopupMenuItem::new(agents::name(harness))
-                        .checked(current.as_ref() == Some(harness))
-                        .on_click(move |_, _, cx| {
-                            let picked = picked.clone();
-                            let _ = view.update(cx, |this, cx| this.pick_harness(Some(picked), cx));
-                        });
-                    let item = match crate::assets::logo(harness) {
-                        Some(path) => item.icon(Icon::empty().path(path)),
-                        None => item,
-                    };
-                    menu = menu.item(item);
-                }
-                menu
-            })
-    }
-
     fn place_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let names: Vec<String> = self
             .places
@@ -773,7 +722,6 @@ impl Compose {
             .items_center()
             .gap_1()
             .min_w_0()
-            .child(self.agent_picker(window, cx))
             .child(motion::slot(choices, |(harness, options)| {
                 options::render(
                     format!("compose-option/{harness}"),
@@ -787,7 +735,6 @@ impl Compose {
                 .into_any_element()
             }))
             .child(self.mic.clone())
-            .child(call::launcher("compose-call", window, cx, Self::call))
             .into_any_element()
     }
 
@@ -800,12 +747,11 @@ impl Compose {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if voice {
-            round_button("compose-voice", palette, cx)
-                .icon(Icon::new(IconName::Mic))
+            round_button("compose-call", palette, cx)
+                .icon(Icon::new(IconName::AudioLines))
+                .loading(busy)
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.mic.update(cx, |mic, cx| mic.toggle(window, cx));
-                }))
+                .on_click(cx.listener(|this, _, _, cx| this.call(cx)))
                 .into_any_element()
         } else {
             let enabled = ready && !busy;
@@ -822,6 +768,7 @@ impl Compose {
 
 impl Render for Compose {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_ssh(window, cx);
         let palette = Palette::of(cx);
         let focused = self.input.focus_handle(cx).is_focused(window);
         let typed = !self.input.read(cx).value().trim().is_empty();
@@ -830,9 +777,9 @@ impl Render for Compose {
         let dictating = self.mic.read(cx).active();
         let bar = motion::presence("compose-bar", dictating.then_some(()), window, cx);
         let bar_shown = !bar.is_empty();
-        let multiline = self.input.read(cx).display_map().wrap_row_count() > 1;
+        let multiline = grown("compose", &self.input, window, cx);
         let expanded = multiline || bar_shown || MOBILE;
-        let voice = !typed && Mic::shown(cx);
+        let voice = !typed && call::Call::shown(cx);
         let action = motion::presence_by(
             "compose-action",
             (!dictating).then_some(((voice, self.busy), (voice, self.busy))),
@@ -851,14 +798,22 @@ impl Render for Compose {
             Vec::new()
         };
         let picker = mention::render(&self.suggest, hits, 0., window, cx, Self::mention);
-        let input = menu::editable(&self.input)
-            .flex_1()
-            .min_w_0()
-            .child(Textarea::new(&self.input).appearance(false).px_0().w_full());
+        let input = menu::editable(&self.input).flex_1().min_w_0().child(grow(
+            "compose",
+            &self.input,
+            Textarea::new(&self.input).appearance(false).px_0().w_full(),
+            window,
+            cx,
+        ));
         let mentions = self.render_mentions(window, cx);
         let text = div().flex_1().min_w_0().children(mentions).child(input);
         let inline = !dictating && !expanded;
-        let row = h_flex().w_full().items_center().gap_1().child(text);
+        let row = h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .child(self.agent_picker(window, cx))
+            .child(text);
         let mut composer = pill("compose-focus", focused, expanded, &palette);
         composer = if inline {
             composer.child(row.child(chips).child(action))
@@ -897,7 +852,7 @@ impl Render for Compose {
             )
             .child(folder);
 
-        let message = (self.note.clone())
+        let message = (self.note.clone().filter(|_| !self.ssh.open()))
             .or_else(|| self.mic.read(cx).error())
             .map(|note| (true, note))
             .or_else(|| {
@@ -933,7 +888,6 @@ impl Render for Compose {
                 "compose",
             ))
             .child(h_flex().px_1().child(place))
-            .child(self.render_ssh(window, cx))
             .child(notes);
         let (center, bottom) = if MOBILE {
             (None, Some(body))
@@ -967,7 +921,7 @@ impl Render for Compose {
                     .justify_center()
                     .gap_10()
                     .px_4()
-                    .child(mark::Logo::new(if MOBILE { 2.5 } else { 3. }))
+                    .child(mark::Lockup::new(if MOBILE { 32. } else { 38. }))
                     .children(center),
             )
             .children(bottom.map(|body| div().w_full().px_3().pb_2().child(body)))

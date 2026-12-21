@@ -60,12 +60,30 @@ logos!(
     "vtcode",
 );
 
+pub const LEFT: &str = "mark/left.svg";
+
+pub const RIGHT: &str = "mark/right.svg";
+
+const SHAPES: [(&str, &[u8]); 2] = [
+    (LEFT, include_bytes!("../assets/mark/left.svg")),
+    (RIGHT, include_bytes!("../assets/mark/right.svg")),
+];
+
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        match LOGOS.iter().find(|(_, served, _)| *served == path) {
-            Some((_, _, bytes)) => Ok(Some(Cow::Borrowed(bytes))),
+        let shape = SHAPES
+            .iter()
+            .find(|(served, _)| *served == path)
+            .map(|(_, bytes)| *bytes);
+        let logo = LOGOS
+            .iter()
+            .find(|(_, served, _)| *served == path)
+            .map(|(_, _, bytes)| *bytes);
+
+        match shape.or(logo) {
+            Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
             None => AllAssets.load(path),
         }
     }

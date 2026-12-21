@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{FAILED, Remote, post};
+use crate::{FAILED, Remote, post, soon};
 
 pub const TRASH: &str = ".trash";
 
@@ -665,14 +665,14 @@ impl Remote {
     }
 
     async fn manifest(&self, shelf: &Shelf) -> anyhow::Result<Manifest> {
-        let answer = self.ask("replica", &[("shelf", shelf.name)]).await?;
+        let answer = self.poll("replica", &[("shelf", shelf.name)]).await?;
 
         Ok(serde_json::from_str(self.answered(&answer)?)?)
     }
 
     async fn fetch(&self, shelf: &Shelf, key: &str) -> anyhow::Result<String> {
         let answer = self
-            .ask("replica_read", &[("shelf", shelf.name), ("key", key)])
+            .poll("replica_read", &[("shelf", shelf.name), ("key", key)])
             .await?;
 
         Ok(self.answered(&answer)?.to_owned())
@@ -690,7 +690,7 @@ impl Remote {
             params.push(("from", from));
         }
         let url = self.url("replica_write", &params).await?;
-        let answer = post(url, Some(text.to_owned())).await?;
+        let answer = soon(post(url, Some(text.to_owned()))).await?;
 
         Ok(self.answered(&answer)?.to_owned())
     }
@@ -708,7 +708,7 @@ impl Remote {
             params.push(("from", from));
         }
         let url = self.url("replica_save", &params).await?;
-        let answer = post(url, Some(text.to_owned())).await?;
+        let answer = soon(post(url, Some(text.to_owned()))).await?;
         if let Some(error) = answer.strip_prefix(FAILED) {
             bail!("{error}");
         }
@@ -722,7 +722,7 @@ impl Remote {
     async fn bury(&self, shelf: &Shelf, key: &str, id: &str, at: i64) -> anyhow::Result<()> {
         let at = at.to_string();
         let params = [("shelf", shelf.name), ("key", key), ("id", id), ("at", &at)];
-        let answer = self.ask("replica_bury", &params).await?;
+        let answer = self.poll("replica_bury", &params).await?;
         self.answered(&answer)?;
 
         Ok(())
@@ -731,7 +731,7 @@ impl Remote {
     async fn mourn(&self, shelf: &Shelf, id: &str, at: i64) -> anyhow::Result<()> {
         let at = at.to_string();
         let params = [("shelf", shelf.name), ("id", id), ("at", &at)];
-        let answer = self.ask("replica_mourn", &params).await?;
+        let answer = self.poll("replica_mourn", &params).await?;
         self.answered(&answer)?;
 
         Ok(())

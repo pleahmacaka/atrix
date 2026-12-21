@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnimationExt, AnyElement, Context, Div, Hsla, MouseButton, SharedString, Stateful,
-    WeakEntity, Window, div, px, relative, uniform_list,
+    WeakEntity, Window, div, relative, uniform_list,
 };
 
 use super::devices::{Device, Listing};
@@ -25,7 +25,7 @@ use crate::{motion, smooth, spawn};
 
 mod content;
 
-use content::row_content;
+pub(super) use content::Cells;
 
 #[derive(PartialEq)]
 pub(super) struct RowsKey {
@@ -410,6 +410,7 @@ impl Workspace {
     pub(super) fn render_pinned(
         &self,
         surface: Hsla,
+        cells: &Cells,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -418,11 +419,14 @@ impl Workspace {
         let view = cx.entity().downgrade();
         let pinned = motion::presence_list("pinned-rows", placed(&tops), window, cx);
         let section = motion::presence("pinned", (!tops.is_empty()).then_some(()), window, cx);
+        cells
+            .pinned
+            .prune(pinned.iter().map(|phase| &phase.value.0));
         let rows: Vec<AnyElement> = pinned
             .iter()
             .map(|phase| {
                 let (key, rows, index) = &phase.value;
-                let row = render_row(key, &rows[*index], &palette, &view, window, cx);
+                let row = cells.pinned.cell(key, rows, *index, &view, window, cx);
                 motion::edge(div().child(motion::row(phase, row))).into_any_element()
             })
             .collect();
@@ -460,6 +464,7 @@ impl Workspace {
         &self,
         full: bool,
         surface: Hsla,
+        cells: &Cells,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -470,15 +475,16 @@ impl Workspace {
             window,
             cx,
         ));
-        let palette = Palette::of(cx);
         let view = cx.entity().downgrade();
+        let shelf = cells.list.clone();
+        shelf.prune(phases.iter().map(|phase| &phase.value.0));
 
         let list = uniform_list("sessions", phases.len(), move |range, window, cx| {
             range
                 .map(|n| {
                     let phase = &phases[n];
                     let (key, rows, index) = &phase.value;
-                    let row = render_row(key, &rows[*index], &palette, &view, window, cx);
+                    let row = shelf.cell(key, rows, *index, &view, window, cx);
                     motion::edge(motion::show(phase, row).w_full()).into_any_element()
                 })
                 .collect()
@@ -621,51 +627,6 @@ fn placed(rows: &Rc<Vec<Row>>) -> Vec<(SharedString, Placed)> {
             (key.clone(), (key, rows.clone(), index))
         })
         .collect()
-}
-
-fn render_row(
-    key: &SharedString,
-    row: &Row,
-    palette: &Palette,
-    view: &WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) -> Div {
-    let compact = Settings::get(cx).compact && !MOBILE;
-    let gap = if compact { px(1.) } else { px(2.) };
-
-    let bundle = match row {
-        Row::Session { bundle, .. } => *bundle,
-        _ => None,
-    };
-    let level = motion::presence(
-        SharedString::from(format!("bundle/{key}")),
-        bundle,
-        window,
-        cx,
-    )
-    .first()
-    .map_or(0., |phase| phase.level);
-    let edge = palette.border.opacity(level);
-    let ends = bundle.unwrap_or(Bundle {
-        first: true,
-        last: true,
-    });
-
-    let frame = div()
-        .absolute()
-        .inset_0()
-        .border_x_1()
-        .border_color(edge)
-        .when(ends.first, |frame| frame.border_t_1().rounded_t_xl())
-        .when(ends.last, |frame| frame.border_b_1().rounded_b_xl());
-
-    div()
-        .w_full()
-        .relative()
-        .py(gap)
-        .child(frame)
-        .child(row_content(key, row, compact, palette, view, window, cx))
 }
 
 fn bundle(rows: &mut Vec<Row>, split: &[String]) {

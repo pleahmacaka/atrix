@@ -5,18 +5,17 @@ use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionConfigValueId,
 };
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::{Icon, Sizable, h_flex};
+use gpui_kit::component::{Sizable, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, AnyElement, App, Hsla, SharedString, Window, div, px};
+use gpui_kit::{Anchor, AnyElement, App, SharedString, Window};
 
 use crate::menu::Dropdown;
 use crate::motion;
 use crate::picker::{self, Choice};
 use crate::style::Palette;
 
+mod models;
 mod slider;
 
 const SHOWN: [SessionConfigOptionCategory; 2] = [
@@ -27,8 +26,6 @@ const SHOWN: [SessionConfigOptionCategory; 2] = [
 const AGENT_DEFAULT: &str = "default";
 
 const HINT: &str = "Ctrl + Click to set as default";
-
-const MENU_WIDTH: f32 = 264.;
 
 pub type Pick = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
 
@@ -145,71 +142,6 @@ pub fn chosen(options: &[SessionConfigOption]) -> Vec<(String, String)> {
         .collect()
 }
 
-#[derive(Clone)]
-struct Models {
-    id: String,
-    current: String,
-    default: Option<String>,
-    pick: Pick,
-    muted: Hsla,
-}
-
-impl Models {
-    fn item(&self, option: &SessionConfigSelectOption) -> PopupMenuItem {
-        let value = option.value.0.to_string();
-        let label = SharedString::from(option.name.clone());
-        let current = value == self.current;
-        let default = self.default.as_deref() == Some(value.as_str());
-        let muted = self.muted;
-        let id = self.id.clone();
-        let pick = self.pick.clone();
-
-        PopupMenuItem::element(move |_, _| {
-            h_flex()
-                .flex_1()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .size_3p5()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(current, |slot| {
-                                    slot.child(Icon::new(IconName::Check).xsmall())
-                                }),
-                        )
-                        .child(div().truncate().child(label.clone())),
-                )
-                .when(default, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("default"),
-                    )
-                })
-        })
-        .on_click(move |event, window, cx| {
-            pick(
-                id.clone(),
-                value.clone(),
-                event.modifiers().control,
-                window,
-                cx,
-            );
-        })
-    }
-}
-
 struct View<'a> {
     key: SharedString,
     defaults: &'a BTreeMap<String, String>,
@@ -285,15 +217,12 @@ impl View<'_> {
             }))
             .cursor_pointer();
 
-        let models = Models {
-            default: self.defaults.get(&model.id).cloned(),
-            id: model.id,
-            current: model.current,
-            pick: self.pick.clone(),
-            muted: self.palette.muted,
-        };
         let (latest, older) = split_latest(model.choices);
-        let older = Rc::new(older);
+        let entry = |option: SessionConfigSelectOption| models::Entry {
+            value: option.value.0.to_string(),
+            name: option.name.into(),
+            detail: option.description.map(SharedString::from),
+        };
         let effort = effort.and_then(|effort| {
             let current = effort.current;
             let option = effort.id;
@@ -326,32 +255,21 @@ impl View<'_> {
                 pick,
             })
         });
+        let spec = Rc::new(models::Spec {
+            key: self.key.clone(),
+            default: self.defaults.get(&model.id).cloned(),
+            option: model.id,
+            current: model.current,
+            latest: latest.into_iter().map(entry).collect(),
+            older: older.into_iter().map(entry).collect(),
+            pick: self.pick.clone(),
+            effort,
+        });
 
         trigger
-            .dropdown(Anchor::BottomLeft, move |menu, window, cx| {
-                let mut menu = menu.min_w(px(MENU_WIDTH));
-                for option in latest.iter() {
-                    menu = menu.item(models.item(option));
-                }
-
-                if !older.is_empty() {
-                    let models = models.clone();
-                    let older = older.clone();
-                    menu = menu.submenu("More models", window, cx, move |sub, _, _| {
-                        older.iter().fold(sub.min_w(px(MENU_WIDTH)), |sub, option| {
-                            sub.item(models.item(option))
-                        })
-                    });
-                }
-
-                if let Some(effort) = effort.clone() {
-                    let slider = cx.new(|_| slider::EffortSlider::new(effort));
-                    menu = menu.separator();
-                    menu = menu
-                        .item(PopupMenuItem::element(move |_, _| slider.clone()).disabled(true));
-                }
-
-                menu
+            .panel(Anchor::BottomLeft, move |window, cx| {
+                let spec = spec.clone();
+                cx.new(|cx| models::ModelMenu::new(spec, window, cx))
             })
             .into_any_element()
     }

@@ -9,6 +9,7 @@ use gpui_kit::{
     SpringAnimationElement, Stateful, Window, div, px,
 };
 
+use super::sessions::Cells;
 use super::{MOBILE, Page, Section, Workspace};
 use crate::menu::Dropdown;
 use crate::motion;
@@ -22,6 +23,7 @@ impl Workspace {
         &self,
         full: bool,
         surface: Hsla,
+        cells: &Cells,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -32,7 +34,7 @@ impl Workspace {
         }
 
         if full {
-            return self.render_home(surface, &palette, window, cx);
+            return self.render_home(surface, &palette, cells, window, cx);
         }
 
         let content_surface = palette.panel;
@@ -52,12 +54,12 @@ impl Workspace {
             .iter()
             .any(|phase| matches!(phase.value, Mode::Sessions));
         let mut sessions = listed.then(|| {
-            let pinned = self.render_pinned(content_surface, window, cx);
+            let pinned = self.render_pinned(content_surface, cells, window, cx);
             v_flex()
                 .size_full()
                 .children(pinned.map(|pinned| pinned.pt_2()))
                 .child(self.sessions_header(&palette, window, cx))
-                .child(self.render_list(false, content_surface, window, cx))
+                .child(self.render_list(false, content_surface, cells, window, cx))
                 .into_any_element()
         });
         let middle = motion::stage(modes, |mode| match mode {
@@ -71,33 +73,6 @@ impl Workspace {
             Mode::Chat => self.render_channels(window, cx).into_any_element(),
             Mode::Sessions => sessions.take().unwrap_or_else(|| div().into_any_element()),
         });
-        let toggle = round_button(
-            "sidebar-toggle",
-            IconName::PanelLeft,
-            false,
-            false,
-            window,
-            cx,
-            |this, _, cx| this.toggle_sidebar(cx),
-        );
-        let search = round_button(
-            "sidebar-search",
-            IconName::Search,
-            matches!(self.page, Page::Search),
-            false,
-            window,
-            cx,
-            |this, window, cx| this.open_finder(window, cx),
-        );
-        let header = h_flex()
-            .flex_none()
-            .px_2()
-            .pt_2()
-            .pb_1()
-            .items_center()
-            .justify_between()
-            .child(toggle)
-            .child(search);
         let new = self.quiet_nav(
             IconName::Plus,
             "New session",
@@ -156,7 +131,7 @@ impl Workspace {
 
         let main = v_flex()
             .size_full()
-            .child(header)
+            .pt_1()
             .child(switch)
             .child(navs)
             .child(div().flex_1().min_h_0().child(middle))
@@ -218,6 +193,7 @@ impl Workspace {
         &self,
         surface: Hsla,
         palette: &Palette,
+        cells: &Cells,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -238,14 +214,14 @@ impl Workspace {
             if *chatting {
                 return self.render_channels(window, cx).px_2().into_any_element();
             }
-            let pinned = self.render_pinned(surface, window, cx);
+            let pinned = self.render_pinned(surface, cells, window, cx);
 
             v_flex()
                 .size_full()
                 .relative()
                 .children(pinned.map(|pinned| pinned.pt_2()))
                 .child(self.render_home_search(palette, cx))
-                .child(self.render_list(true, surface, window, cx))
+                .child(self.render_list(true, surface, cells, window, cx))
                 .child(self.render_home_new(cx))
                 .into_any_element()
         });

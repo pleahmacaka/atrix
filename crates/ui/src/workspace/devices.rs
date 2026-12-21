@@ -50,6 +50,7 @@ pub(super) struct Device {
     pub(super) remote: Remote,
     pub(super) listing: Listing,
     pub(super) version: Option<Option<String>>,
+    fetching: bool,
 }
 
 impl Device {
@@ -58,6 +59,7 @@ impl Device {
             remote,
             listing: Listing::Loading,
             version: None,
+            fetching: false,
         }
     }
 }
@@ -229,13 +231,14 @@ impl Workspace {
             return;
         };
 
-        self.generation += 1;
         if self.devices.is_empty() {
             self.devices.push(Device::new(remote.clone()));
             crate::voice::route::track(vec![remote], cx);
         }
         for index in 0..self.devices.len() {
-            self.load(index, cx);
+            if !self.devices[index].fetching {
+                self.load(index, cx);
+            }
         }
         self.mark_open(cx);
         cx.notify();
@@ -247,8 +250,9 @@ impl Workspace {
 
     fn attempt(&mut self, index: usize, tries: u32, cx: &mut Context<Self>) {
         let remote = self.devices[index].remote.clone();
+        let id = remote.id;
         let ask = self.devices[index].version.is_none();
-        let generation = self.generation;
+        self.devices[index].fetching = true;
         let loaded = spawn(cx, async move {
             let version = async {
                 if ask {
@@ -265,9 +269,14 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                let Some(index) = this
+                    .devices
+                    .iter()
+                    .position(|device| device.remote.id == id)
+                else {
                     return;
-                }
+                };
+                this.devices[index].fetching = false;
 
                 if sessions.is_err() {
                     this.devices[index].version = None;
@@ -287,13 +296,18 @@ impl Workspace {
                         Listing::Ready(Rc::new(sessions))
                     }
                     Err(_)
-                        if tries < RETRIES
+                        if tries < if index == 0 { RETRIES } else { 1 }
                             && matches!(this.devices[index].listing, Listing::Loading) =>
                     {
+                        this.devices[index].fetching = true;
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(RETRY).await;
                             let _ = this.update(cx, |this, cx| {
-                                if this.generation == generation {
+                                if let Some(index) = this
+                                    .devices
+                                    .iter()
+                                    .position(|device| device.remote.id == id)
+                                {
                                     this.attempt(index, tries + 1, cx);
                                 }
                             });
@@ -557,7 +571,7 @@ impl Workspace {
             .max_w(rems(22.))
             .items_center()
             .gap_10()
-            .child(Logo::new(if MOBILE { 3.5 } else { 4.5 }))
+            .child(Logo::new(if MOBILE { 60. } else { 72. }))
             .child(body)
             .child(motion::band(notes, |note| match note {
                 SetupNote::Connecting => h_flex()

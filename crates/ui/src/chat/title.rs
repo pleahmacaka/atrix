@@ -109,7 +109,7 @@ impl Chat {
     ) -> Div {
         h_flex()
             .flex_none()
-            .h_12()
+            .h_9()
             .px_5()
             .gap_2()
             .items_center()

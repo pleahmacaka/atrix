@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, TitleBar, h_flex, v_flex,
@@ -20,12 +21,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let wide = window.viewport_size().width >= px(WIDE);
-        let toggle = motion::presence(
-            "sidebar-toggle",
-            (wide && !self.sidebar).then_some(()),
-            window,
-            cx,
-        );
+        let toggle = motion::presence("sidebar-toggle", wide.then_some(()), window, cx);
+        let searching = matches!(self.page, Page::Search);
         let toggle = motion::slot(toggle, |_| {
             div()
                 .occlude()
@@ -42,6 +39,26 @@ impl Workspace {
                 )
                 .into_any_element()
         });
+        let search = motion::presence(
+            "title-search",
+            (wide && self.sidebar).then_some(()),
+            window,
+            cx,
+        );
+        let search = motion::slot(search, |_| {
+            div()
+                .occlude()
+                .child(
+                    Button::new("title-search")
+                        .ghost()
+                        .small()
+                        .selected(searching)
+                        .icon(Icon::new(IconName::Search))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx))),
+                )
+                .into_any_element()
+        });
 
         TitleBar::new()
             .child(
@@ -52,6 +69,7 @@ impl Workspace {
                     .pl_1()
                     .gap_1()
                     .child(toggle)
+                    .child(search)
                     .child(self.render_tabs(window, cx)),
             )
             .child(self.render_inbox(window, cx))

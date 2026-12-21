@@ -12,8 +12,8 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, Entity, EventEmitter, MouseDownEvent, Pixels, Point,
-    SharedString, Subscription, Task, Window, anchored, canvas, deferred, div, px, rems,
+    Anchor, AnyElement, App, Bounds, Context, Entity, EventEmitter, Global, MouseDownEvent, Pixels,
+    Point, SharedString, Subscription, Task, Window, anchored, canvas, deferred, div, px, rems,
 };
 
 use super::listen::{Dictation, Failure, has_input, inputs};
@@ -30,6 +30,40 @@ const POLL: Duration = Duration::from_millis(50);
 const LOUD: f32 = 0.12;
 
 const HISTORY: usize = 96;
+
+const PROBE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Present(Option<bool>);
+
+impl Global for Present {}
+
+fn watch(cx: &mut App) {
+    if MOBILE || cx.has_global::<Present>() {
+        return;
+    }
+
+    cx.set_global(Present::default());
+    cx.spawn(async move |cx| {
+        loop {
+            let found = cx.background_executor().spawn(async { has_input() }).await;
+            cx.update(|cx| {
+                if cx.global::<Present>().0 != Some(found) {
+                    cx.set_global(Present(Some(found)));
+                    cx.refresh_windows();
+                }
+            });
+            cx.background_executor().timer(PROBE).await;
+        }
+    })
+    .detach();
+}
+
+pub fn present(cx: &App) -> bool {
+    cx.try_global::<Present>()
+        .and_then(|present| present.0)
+        .unwrap_or(false)
+}
 
 pub enum MicEvent {
     Send,
@@ -72,6 +106,7 @@ impl Mic {
                 cx.stop_propagation();
             }
         });
+        watch(cx);
 
         Self {
             input,
@@ -110,9 +145,9 @@ impl Mic {
         }
     }
 
-    pub fn shown(cx: &gpui_kit::App) -> bool {
+    pub fn shown(cx: &App) -> bool {
         let ready = super::selected(cx).is_some() || super::route::remote_ready(cx);
-        !MOBILE && Settings::get(cx).voice && ready
+        !MOBILE && Settings::get(cx).voice && ready && present(cx)
     }
 
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -291,7 +326,13 @@ impl Render for Mic {
             .child(
                 div()
                     .relative()
-                    .child(motion::slot(options, |_| self.options(id, cx)))
+                    .child(motion::slot(options, |_| {
+                        h_flex()
+                            .items_center()
+                            .child(self.button(id, cx))
+                            .child(self.options(id, cx))
+                            .into_any_element()
+                    }))
                     .child(measure),
             )
             .children(self.popover(id, window, cx))
@@ -299,6 +340,21 @@ impl Render for Mic {
 }
 
 impl Mic {
+    fn button(&self, id: usize, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.active();
+
+        Button::new(("mic", id))
+            .when(active, |button| button.primary())
+            .when(!active, |button| button.ghost())
+            .small()
+            .icon(Icon::new(IconName::Mic))
+            .rounded_full()
+            .loading(self.state() == State::Finishing)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
+            .into_any_element()
+    }
+
     fn options(&self, id: usize, cx: &mut Context<Self>) -> AnyElement {
         let settings = Settings::get(cx);
         let (microphone, wanted) = (settings.microphone.clone(), settings.speech_device.clone());

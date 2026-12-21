@@ -11,7 +11,8 @@ use super::Chat;
 use crate::menu::Dropdown;
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::voice::mic::{Bar, Mic};
+use crate::voice::call::Call;
+use crate::voice::mic::Bar;
 use crate::workspace::MOBILE;
 use crate::{compose, menu, motion, options};
 
@@ -34,14 +35,14 @@ impl Chat {
         let dictating = self.mic.read(cx).active();
         let bar = motion::presence("composer-bar", dictating.then_some(()), window, cx);
         let bar_shown = !bar.is_empty();
-        let multiline = self.input.read(cx).display_map().wrap_row_count() > 1;
+        let multiline = compose::grown("composer", &self.input, window, cx);
         let attachments = self.render_chips(palette, window, cx);
         let attached = attachments.is_some();
         let expanded = multiline || bar_shown || attached || MOBILE;
         let running = self.transcript.running;
         let ready = self.room.is_some();
         let typed = !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
-        let voice = !typed && Mic::shown(cx);
+        let voice = !typed && Call::shown(cx) && !self.call.read(cx).active();
         let kind = if running {
             Action::Stop
         } else if voice {
@@ -63,16 +64,18 @@ impl Chat {
         let chips = self.render_controls(palette, window, cx);
 
         let chat = cx.entity().downgrade();
-        let input = menu::editable(&self.input).flex_1().min_w_0().child(
-            Textarea::new(&self.input)
-                .appearance(false)
-                .px_0()
-                .w_full()
-                .on_paste(move |clipboard, window, cx| {
-                    chat.update(cx, |this, cx| this.paste(clipboard, window, cx))
-                        .unwrap_or(false)
-                }),
-        );
+        let textarea = Textarea::new(&self.input)
+            .appearance(false)
+            .px_0()
+            .w_full()
+            .on_paste(move |clipboard, window, cx| {
+                chat.update(cx, |this, cx| this.paste(clipboard, window, cx))
+                    .unwrap_or(false)
+            });
+        let input = menu::editable(&self.input)
+            .flex_1()
+            .min_w_0()
+            .child(compose::grow("composer", &self.input, textarea, window, cx));
         let row = h_flex()
             .w_full()
             .items_center()
@@ -173,11 +176,11 @@ impl Chat {
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
                 .into_any_element(),
-            Action::Voice => compose::round_button("voice", palette, cx)
-                .icon(Icon::new(IconName::Mic))
+            Action::Voice => compose::round_button("call", palette, cx)
+                .icon(Icon::new(IconName::AudioLines))
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.mic.update(cx, |mic, cx| mic.toggle(window, cx));
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.call.update(cx, |call, cx| call.start(cx));
                 }))
                 .into_any_element(),
             Action::Send => compose::round_button("send", palette, cx)
