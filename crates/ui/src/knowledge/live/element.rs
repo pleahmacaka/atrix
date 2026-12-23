@@ -244,6 +244,14 @@ impl Element for LiveText {
             line_height: prepared.line_height,
         };
 
+        self.live.update(cx, |live, _| {
+            if let Some(at) = live.aim.take() {
+                let at = shaped.display.to_source(shaped.index_for(at));
+                live.buffer.move_to(at);
+                window.request_animation_frame();
+            }
+        });
+
         let live = self.live.read(cx);
         let theme = cx.theme();
         let (selection_color, caret_color) = (theme.selection, window.text_style().color);

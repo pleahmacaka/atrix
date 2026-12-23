@@ -1,8 +1,10 @@
+use std::time::Duration;
+
+use gpui_kit::component::diff::{DiffFile, DiffState};
 use gpui_kit::component::{Colorize, Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Div, Hsla, SharedString, div, hsla, px, rgb, rgba, svg};
+use gpui_kit::{App, Div, Hsla, div, hsla, px, rgb, rgba};
 
-use crate::assets::logo;
 use crate::settings::Settings;
 
 pub const FONT: &str = "Pretendard";
@@ -17,7 +19,16 @@ const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold.ttf"),
 ];
 
-const BADGES: [u32; 6] = [0xc0306f, 0xb3343a, 0x1f7f8f, 0x7a3fc0, 0x2f63c9, 0xb7791f];
+const WARM: Duration = Duration::from_millis(300);
+
+const WARMED: Duration = Duration::from_secs(10);
+
+const SAMPLES: [(&str, &str); 4] = [
+    ("a.rs", "fn a() -> u8 { 1 } // a\n"),
+    ("a.sh", "ls -l \"$a\" | grep a # a\n"),
+    ("a.json", "{\"a\": [1, true]}\n"),
+    ("a.ts", "const a = (b: string) => `${b}` // a\n"),
+];
 
 pub struct Palette {
     pub window: Hsla,
@@ -66,6 +77,26 @@ pub fn load_fonts(cx: &App) {
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         log::warn!("failed to load bundled fonts: {error:#}");
     }
+    warm_syntax(cx);
+}
+
+fn warm_syntax(cx: &App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(WARM).await;
+        let files = SAMPLES.map(|(path, code)| DiffFile::unchanged(path, code));
+        let held = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut state = DiffState::new(files, cx);
+                // syntect loads its syntaxes on first use, and only a diff highlights off the UI thread
+                state.clear_syntax_highlighter(cx);
+
+                state
+            })
+        });
+        cx.background_executor().timer(WARMED).await;
+        drop(held);
+    })
+    .detach();
 }
 
 pub fn apply_theme(settings: &Settings, cx: &mut App) {
@@ -120,30 +151,11 @@ pub fn apply_theme(settings: &Settings, cx: &mut App) {
     }
 }
 
-pub fn badge(folder: &str, harness: &str) -> Div {
-    let hash = folder.bytes().fold(0u32, |hash, byte| {
-        hash.wrapping_mul(31).wrapping_add(byte.into())
-    });
-    let color = BADGES[hash as usize % BADGES.len()];
-    let cell = div()
-        .flex_none()
-        .size_5()
-        .rounded_md()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .text_color(rgb(0xffffff))
-        .bg(rgb(color));
-
-    match logo(harness) {
-        Some(path) => cell.child(svg().path(path).size_3().text_color(rgb(0xffffff))),
-        None => cell.child(SharedString::from(
-            folder
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .map_or('?', |c| c.to_ascii_uppercase())
-                .to_string(),
-        )),
-    }
+pub fn card(palette: &Palette) -> Div {
+    div()
+        .px_3p5()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.selected)
+        .bg(palette.hover)
 }

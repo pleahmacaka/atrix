@@ -97,7 +97,7 @@ fn enabled(dir: &Path) -> bool {
 fn scan() -> Vec<tackroom::Detected> {
     let mut seen = HashSet::new();
 
-    tackroom::scan(tackroom::HARNESSES.iter())
+    crate::agents::installed()
         .into_iter()
         .filter(|detected| detected.install.scope == tackroom::Scope::Global)
         .filter(|detected| removed(detected.install.harness.id).is_some())

@@ -23,7 +23,15 @@ pub const INSTRUCTION: &str = "You are in a spoken voice call. \
 Answer in short, natural spoken sentences in the language the user speaks. \
 Do not use markdown, lists, tables, links or code unless asked.";
 
-const POLL: Duration = Duration::from_millis(50);
+const POLL: Duration = Duration::from_millis(33);
+
+const SETTLE: Duration = Duration::from_millis(200);
+
+const EASE: f32 = 0.37;
+
+const STILL: f32 = 0.02;
+
+const VOICELESS: &str = "No speech voice is installed. Add one in Windows speech settings.";
 
 const SPEECH: f32 = 0.02;
 
@@ -66,6 +74,7 @@ struct Live {
     check: Option<Task<()>>,
     doubted: bool,
     level: f32,
+    drawn: f32,
     _poll: Task<()>,
 }
 
@@ -103,13 +112,6 @@ impl Call {
             return;
         }
         self.failed = None;
-        let Some(speaker) = Speaker::start() else {
-            self.fail(
-                "No speech voice is installed. Add one in Windows speech settings.",
-                cx,
-            );
-            return;
-        };
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
@@ -124,7 +126,7 @@ impl Call {
             stage: Stage::Listening,
             muted: false,
             ear: None,
-            speaker,
+            speaker: Speaker::start(),
             seen: 0,
             heard: String::new(),
             changed: Instant::now(),
@@ -135,6 +137,7 @@ impl Call {
             check: None,
             doubted: false,
             level: 0.,
+            drawn: 0.,
             _poll: poll,
         });
         cx.notify();
@@ -207,12 +210,17 @@ impl Call {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let before = self.mood();
         let Some(live) = self.live.as_mut() else {
             return false;
         };
+        if live.speaker.voiceless() {
+            self.fail(VOICELESS, cx);
+            return false;
+        }
         let raw = live.ear.as_ref().map_or(0., Dictation::level);
         let target = (raw / 0.12).clamp(0., 1.).sqrt();
-        live.level += (target - live.level) * 0.5;
+        live.level += (target - live.level) * EASE;
 
         let outcome = match std::mem::replace(&mut live.stage, Stage::Listening) {
             Stage::Listening => listen(live, false, cx),
@@ -234,7 +242,18 @@ impl Call {
             self.fail(message(failure), cx);
             return false;
         }
-        cx.notify();
+
+        let mood = self.mood();
+        let lively = !cx.reduce_motion() && cx.active_window().is_some();
+        let Some(live) = self.live.as_mut() else {
+            return false;
+        };
+        let waving = matches!(mood, Some(Mood::Thinking | Mood::Speaking));
+        let moving = waving || (live.level - live.drawn).abs() > STILL;
+        if mood != before || (lively && moving) {
+            live.drawn = live.level;
+            cx.notify();
+        }
 
         true
     }
@@ -329,8 +348,7 @@ fn think(
     chat: &WeakEntity<Chat>,
     cx: &mut Context<Call>,
 ) {
-    let Ok((running, reply)) = chat.read_with(cx, |chat, _| (chat.running(), chat.spoken_reply()))
-    else {
+    let Ok(running) = chat.read_with(cx, |chat, _| chat.running()) else {
         return;
     };
     if running || (!seen && since.elapsed() < STARTING) {
@@ -341,7 +359,9 @@ fn think(
         return;
     }
 
-    let spoken = speak::spoken(&reply);
+    let spoken = chat
+        .read_with(cx, |chat, _| speak::spoken(&chat.spoken_reply()))
+        .unwrap_or_default();
     if spoken.is_empty() {
         live.stage = Stage::Listening;
         return;
@@ -355,7 +375,7 @@ fn think(
 }
 
 fn speaking(live: &mut Live, since: Instant, mut barge: Barge, cx: &mut Context<Call>) {
-    if live.speaker.speaking() || since.elapsed() <= POLL * 4 {
+    if live.speaker.speaking() || since.elapsed() <= SETTLE {
         live.hushed = None;
     } else if live.hushed.get_or_insert_with(Instant::now).elapsed() > TAIL {
         live.hushed = None;
@@ -426,9 +446,6 @@ impl Render for Call {
             window,
             cx,
         );
-        if self.active() && !cx.reduce_motion() && window.is_window_active() {
-            window.request_animation_frame();
-        }
         let palette = Palette::of(cx);
         let danger = palette.danger;
 

@@ -1,26 +1,30 @@
+mod asks;
 mod tasks;
 mod threads;
 mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use acp_room::event::{Down, Event, Participant, text_of};
 use agent_client_protocol::v1::schema::{
-    ContentBlock, CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema,
-    EmbeddedResourceResource, EnumOption, MessageId, MultiSelectItems, PermissionOption,
-    RequestPermissionRequest, SessionConfigOption, SessionUpdate, ToolCallStatus, ToolKind,
+    ContentBlock, CreateElicitationRequest, ElicitationAction, EmbeddedResourceResource, MessageId,
+    PermissionOption, RequestPermissionRequest, SessionConfigOption, SessionUpdate, ToolCallStatus,
+    ToolKind,
 };
 use atrix_client::history::SessionUri;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::{Image, ImageFormat, SharedString};
 
+pub use self::asks::{Field, Reply};
 pub use self::tasks::{Task, Tasks};
 pub use self::threads::{Thread, Threads};
 pub use self::tools::{Detail, Hunk, Line, Mark, Output};
 use acp_room::attach::{STEERS_KEY, TASK_KEY};
+
+const BRIEF: usize = 160;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -35,7 +39,7 @@ pub enum Item {
         title: String,
         status: ToolCallStatus,
         kind: ToolKind,
-        detail: Box<Detail>,
+        detail: Arc<Detail>,
     },
     Permission {
         id: String,
@@ -48,29 +52,14 @@ pub enum Item {
         message: String,
         fields: Vec<Field>,
         answered: bool,
+        replies: Vec<Reply>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Field {
-    pub key: String,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub choices: Vec<Choice>,
-    pub multi: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Choice {
-    pub value: String,
-    pub title: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct SlashCommand {
-    pub name: String,
-    pub description: String,
+    pub name: SharedString,
+    pub description: SharedString,
 }
 
 #[derive(Debug, Default)]
@@ -78,12 +67,14 @@ pub struct Transcript {
     pub items: Vec<Item>,
     pub commands: Vec<SlashCommand>,
     pub agents: Vec<String>,
-    pub options: Vec<SessionConfigOption>,
+    pub options: Arc<Vec<SessionConfigOption>>,
     pub me: Option<String>,
     pub running: bool,
     pub steers: bool,
+    pub stopping: bool,
     pub mirrored: bool,
     pub released: bool,
+    pub title: Option<String>,
     pub tasks: Tasks,
     pub threads: Threads,
     pub images: HashMap<usize, Vec<Arc<Image>>>,
@@ -91,12 +82,34 @@ pub struct Transcript {
     tools: HashMap<String, usize>,
     asks: Vec<usize>,
     asked: Option<Instant>,
+    callers: HashSet<String>,
+    echoes: Vec<usize>,
+    turn: usize,
+    pub since: Option<Instant>,
+    sent: i64,
     dirty: Option<usize>,
 }
 
 impl Transcript {
     pub const fn holds(&self) -> bool {
-        (self.running && !self.steers) || self.mirrored
+        (self.running && (self.stopping || !self.steers)) || self.mirrored
+    }
+
+    pub fn of(updates: Vec<SessionUpdate>) -> Self {
+        let mut transcript = Self::default();
+        for update in updates {
+            transcript.update(update, false);
+        }
+
+        transcript
+    }
+
+    pub fn unread(&self) -> usize {
+        self.items
+            .iter()
+            .rev()
+            .take_while(|item| matches!(item, Item::User(_)))
+            .count()
     }
 
     pub fn apply(&mut self, down: Down) {
@@ -111,7 +124,10 @@ impl Transcript {
                     .collect();
             }
             Down::Joined { you } => self.me = Some(you.name().to_owned()),
-            Down::Envelope(envelope) => self.event(envelope.event),
+            Down::Envelope(envelope) => {
+                self.sent = envelope.at;
+                self.event(envelope.event);
+            }
         }
     }
 
@@ -134,48 +150,47 @@ impl Transcript {
                 }
             }
             Event::Message {
-                from: Participant::Human(_),
+                from: Participant::Human(name),
                 content,
             } => {
-                self.running = true;
-                let mut text = without_mentions(&unspoken(&text_of(&content)));
-                let names = attached(&content);
-                if !names.is_empty() {
-                    text.push_str(&format!("\n\nAttached: {}", names.join(", ")));
+                self.since = Some(moment(self.sent));
+                let own = self.me.as_ref() == Some(&name);
+                let echoed = self.echoes.first().copied().filter(|_| own);
+                if !std::mem::replace(&mut self.running, true) {
+                    self.turn = echoed.unwrap_or(self.items.len());
                 }
-                for (name, uri) in linked(&content) {
-                    text.push_str(&format!("\n[@{name}]({uri})"));
+                match echoed {
+                    Some(ix) => {
+                        self.echoes.remove(0);
+                        self.touch(ix);
+                    }
+                    None => self.say(&content),
                 }
-                let pictures: Vec<_> = content.iter().filter_map(picture).collect();
-                if !pictures.is_empty() {
-                    self.images.insert(self.items.len(), pictures);
-                }
-                self.push(Item::User(text));
             }
             Event::Message {
                 from: Participant::Agent(_),
                 content,
             } => {
                 let text = text_of(&content);
-                let start = self
-                    .items
-                    .iter()
-                    .rposition(|item| matches!(item, Item::User(_)))
-                    .map_or(0, |ix| ix + 1);
-                let mut streamed = String::new();
-                self.touch(start);
-                for item in &mut self.items[start..] {
-                    if let Item::Agent {
-                        text: part,
-                        live: live @ true,
-                    } = item
-                    {
-                        streamed.push_str(part);
-                        *live = false;
+                let mut rest = text.as_str();
+                self.touch(self.turn);
+                for item in self.items.iter_mut().skip(self.turn) {
+                    let Item::Agent { text: part, live } = item else {
+                        continue;
+                    };
+                    *live = false;
+                    let known = part.trim();
+                    let Some(at) = rest.find(known) else {
+                        continue;
+                    };
+                    let (missed, end) = (&rest[..at], at + known.len());
+                    if !missed.trim().is_empty() {
+                        *part = format!("{missed}{part}");
                     }
+                    rest = &rest[end..];
                 }
 
-                let rest = text.strip_prefix(streamed.as_str()).unwrap_or(&text).trim();
+                let rest = rest.trim();
                 if !rest.is_empty() {
                     self.push(Item::Agent {
                         text: rest.to_owned(),
@@ -192,26 +207,57 @@ impl Transcript {
             Event::TurnEnd { .. } => self.end_turn(),
             Event::PermissionAsk { id, req, .. } => self.ask(id, req),
             Event::QuestionAsk { id, req, .. } => self.question(id, req),
-            Event::PermissionAnswer {
-                id: answered_id, ..
-            }
-            | Event::QuestionAnswer {
-                id: answered_id, ..
-            } => {
-                let asked = self.asks.iter().position(|&ix| {
-                    matches!(
-                        &self.items[ix],
-                        Item::Permission { id, .. } | Item::Question { id, .. } if *id == answered_id
-                    )
-                });
-                if let Some(at) = asked {
-                    let ix = self.asks.remove(at);
-                    self.answer(ix);
-                }
-                self.resume();
+            Event::PermissionAnswer { id, .. } => self.answered(&id, None),
+            Event::QuestionAnswer { id, response, .. } => {
+                self.answered(&id, Some(&response.action));
             }
             _ => {}
         }
+    }
+
+    fn say(&mut self, content: &[ContentBlock]) {
+        let mut text = without_mentions(&unspoken(&text_of(content)));
+        let names = attached(content);
+        if !names.is_empty() {
+            text.push_str(&format!("\n\nAttached: {}", names.join(", ")));
+        }
+        for (name, uri) in linked(content) {
+            text.push_str(&format!("\n[@{name}]({uri})"));
+        }
+        let pictures: Vec<_> = content.iter().filter_map(picture).collect();
+        if !pictures.is_empty() {
+            self.images.insert(self.items.len(), pictures);
+        }
+        self.push(Item::User(text));
+    }
+
+    pub fn expect(&mut self, content: &[ContentBlock]) {
+        self.echoes.push(self.items.len());
+        self.say(content);
+    }
+
+    pub fn offering(options: Arc<Vec<SessionConfigOption>>) -> Self {
+        Self {
+            options,
+            ..Self::default()
+        }
+    }
+
+    pub const fn waiting(&self) -> bool {
+        !self.echoes.is_empty()
+    }
+
+    pub fn inherit(&mut self, shown: &mut Self) {
+        let base = self.items.len();
+        self.items.append(&mut shown.items);
+        self.images
+            .extend(shown.images.drain().map(|(ix, images)| (ix + base, images)));
+        self.echoes
+            .extend(shown.echoes.drain(..).map(|ix| ix + base));
+    }
+
+    pub fn expected(&self, ix: usize) -> bool {
+        self.echoes.contains(&ix)
     }
 
     pub fn take_dirty(&mut self) -> Option<usize> {
@@ -229,7 +275,7 @@ impl Transcript {
                 self.tools.insert(id.clone(), ix);
             }
             Item::Permission { .. } | Item::Question { .. } => {
-                self.asked.get_or_insert_with(Instant::now);
+                self.asked.get_or_insert(moment(self.sent));
                 self.asks.push(ix);
             }
             _ => {}
@@ -247,6 +293,7 @@ impl Transcript {
 
     fn end_turn(&mut self) {
         self.running = false;
+        self.stopping = false;
         for ix in std::mem::take(&mut self.asks) {
             self.answer(ix);
         }
@@ -260,18 +307,53 @@ impl Transcript {
         let Some(asked) = self.asked.take() else {
             return;
         };
-        let waited = asked.elapsed();
+        let waited = moment(self.sent).saturating_duration_since(asked);
         for item in &mut self.items {
             if let Item::Tool {
                 status: ToolCallStatus::Pending | ToolCallStatus::InProgress,
                 detail,
                 ..
             } = item
-                && let Some(since) = detail.since.as_mut().filter(|since| **since <= asked)
+                && let Some(since) = detail.since.filter(|since| *since <= asked)
             {
-                *since += waited;
+                Arc::make_mut(detail).since = Some(since + waited);
             }
         }
+    }
+
+    pub fn pending(&self) -> Option<usize> {
+        self.asks.last().copied()
+    }
+
+    pub fn redundant(&self, item: &Item) -> bool {
+        matches!(item, Item::Tool { id, detail, .. } if detail.asks && self.callers.contains(id))
+    }
+
+    pub fn unanswered(&self) -> impl Iterator<Item = &Item> {
+        self.asks.iter().filter_map(|&ix| self.items.get(ix))
+    }
+
+    fn answered(&mut self, wanted: &str, action: Option<&ElicitationAction>) {
+        let asked = self.asks.iter().position(|&ix| {
+            matches!(
+                &self.items[ix],
+                Item::Permission { id, .. } | Item::Question { id, .. } if id == wanted
+            )
+        });
+        if let Some(at) = asked {
+            let ix = self.asks.remove(at);
+            self.answer(ix);
+            if let (
+                Some(Item::Question {
+                    fields, replies, ..
+                }),
+                Some(action),
+            ) = (self.items.get_mut(ix), action)
+            {
+                *replies = asks::replies(fields, action);
+            }
+        }
+        self.resume();
     }
 
     fn answer(&mut self, ix: usize) {
@@ -304,25 +386,20 @@ impl Transcript {
     }
 
     fn question(&mut self, id: String, req: CreateElicitationRequest) {
-        let fields = match &req.mode {
-            ElicitationMode::Form(form) => form
-                .requested_schema
-                .properties
-                .iter()
-                .filter_map(|(key, schema)| field(key, schema))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let fields = asks::fields(&req);
+        self.callers.extend(asks::caller(&req));
         self.push(Item::Question {
             id,
-            message: req.message,
+            message: asks::heading(req.message, &fields),
             fields,
             answered: false,
+            replies: Vec::new(),
         });
     }
 
     fn update(&mut self, update: SessionUpdate, live: bool) {
-        if self.threads.take(&update, live) {
+        let at = live.then(|| moment(self.sent));
+        if self.threads.take(&update, at) {
             return;
         }
         match update {
@@ -373,14 +450,16 @@ impl Transcript {
                 let id = call.tool_call_id.0.to_string();
                 let mut detail = match self.tool(&id) {
                     Some(Item::Tool { detail, .. }) => std::mem::take(detail),
-                    _ => Box::default(),
+                    _ => Arc::default(),
                 };
-                detail.absorb(
+                let known = Arc::make_mut(&mut detail);
+                known.absorb(
                     call.raw_input.as_ref(),
                     Some(&call.content),
+                    Some(&call.locations),
                     call.raw_output.as_ref(),
                 );
-                detail.time(call.status, live);
+                known.time(call.status, at);
                 let tool = Item::Tool {
                     id: id.clone(),
                     title: call.title,
@@ -412,12 +491,14 @@ impl Transcript {
                     if let Some(next_kind) = next.fields.kind {
                         *kind = next_kind;
                     }
+                    let detail = Arc::make_mut(detail);
                     detail.absorb(
                         next.fields.raw_input.as_ref(),
                         next.fields.content.as_deref(),
+                        next.fields.locations.as_deref(),
                         next.fields.raw_output.as_ref(),
                     );
-                    detail.time(*status, live);
+                    detail.time(*status, at);
                 }
             }
             SessionUpdate::AvailableCommandsUpdate(update) => {
@@ -425,13 +506,18 @@ impl Transcript {
                     .available_commands
                     .into_iter()
                     .map(|command| SlashCommand {
-                        name: command.name,
-                        description: command.description,
+                        name: command.name.into(),
+                        description: brief(&command.description),
                     })
                     .collect();
             }
-            SessionUpdate::ConfigOptionUpdate(update) => self.options = update.config_options,
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                self.options = Arc::new(update.config_options);
+            }
             SessionUpdate::SessionInfoUpdate(info) => {
+                if let Some(title) = info.title.value().filter(|title| !title.trim().is_empty()) {
+                    self.title = Some(title.clone());
+                }
                 let steers = info.meta.as_ref().and_then(|meta| meta.get(STEERS_KEY));
                 if let Some(steers) = steers.and_then(serde_json::Value::as_bool) {
                     self.steers = steers;
@@ -444,11 +530,15 @@ impl Transcript {
                     self.mirrored = mirrored;
                 }
                 if let Some(task) = info.meta.as_ref().and_then(|meta| meta.get(TASK_KEY)) {
-                    self.tasks.apply(task);
+                    self.tasks.apply(task, moment(self.sent));
                 }
             }
             _ => {}
         }
+    }
+
+    pub fn tool_of(&self, id: &str) -> Option<&Item> {
+        self.items.get(*self.tools.get(id)?)
     }
 
     fn tool(&mut self, wanted: &str) -> Option<&mut Item> {
@@ -456,6 +546,24 @@ impl Transcript {
         self.touch(ix);
 
         self.items.get_mut(ix)
+    }
+}
+
+fn moment(sent: i64) -> Instant {
+    let now = Instant::now();
+    let sent = UNIX_EPOCH + Duration::from_millis(u64::try_from(sent).unwrap_or(0));
+    let age = SystemTime::now().duration_since(sent).unwrap_or_default();
+
+    now.checked_sub(age).unwrap_or(now)
+}
+
+fn brief(text: &str) -> SharedString {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+
+    match line.char_indices().nth(BRIEF) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()).into(),
+        None => line.to_owned().into(),
     }
 }
 
@@ -507,54 +615,6 @@ fn without_mentions(text: &str) -> String {
     }
 
     rest.to_owned()
-}
-
-fn field(key: &str, schema: &ElicitationPropertySchema) -> Option<Field> {
-    let (title, description, choices, multi) = match schema {
-        ElicitationPropertySchema::String(text) => {
-            let choices = match (&text.one_of, &text.enum_values) {
-                (Some(options), _) => options.iter().map(choice).collect(),
-                (None, Some(values)) => values.iter().map(|value| plain(value)).collect(),
-                (None, None) => Vec::new(),
-            };
-            (text.title.clone(), text.description.clone(), choices, false)
-        }
-        ElicitationPropertySchema::Array(list) => {
-            let choices = match &list.items {
-                MultiSelectItems::Titled(items) => items.options.iter().map(choice).collect(),
-                MultiSelectItems::String(items) => {
-                    items.values.iter().map(|value| plain(value)).collect()
-                }
-                _ => return None,
-            };
-            (list.title.clone(), list.description.clone(), choices, true)
-        }
-        _ => return None,
-    };
-
-    Some(Field {
-        key: key.to_owned(),
-        title,
-        description,
-        choices,
-        multi,
-    })
-}
-
-fn choice(option: &EnumOption) -> Choice {
-    Choice {
-        value: option.value.clone(),
-        title: option.title.clone(),
-        description: option.description.clone(),
-    }
-}
-
-fn plain(value: &str) -> Choice {
-    Choice {
-        value: value.to_owned(),
-        title: value.to_owned(),
-        description: None,
-    }
 }
 
 fn attached(content: &[ContentBlock]) -> Vec<String> {

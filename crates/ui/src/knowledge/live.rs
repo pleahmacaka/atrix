@@ -2,8 +2,10 @@ mod buffer;
 mod element;
 mod marks;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use gpui_kit::component::input::{
@@ -22,7 +24,7 @@ use gpui_kit::{
 
 use buffer::Buffer;
 use element::{LiveText, Shaped};
-use marks::Display;
+use marks::{Display, Span};
 
 pub struct Live {
     buffer: Buffer,
@@ -30,6 +32,8 @@ pub struct Live {
     shaped: Option<Shaped>,
     labels: BTreeMap<String, String>,
     selecting: bool,
+    aim: Option<Point<Pixels>>,
+    parsed: RefCell<(String, Rc<Vec<Span>>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,6 +64,8 @@ impl Live {
             shaped: None,
             labels: BTreeMap::new(),
             selecting: false,
+            aim: None,
+            parsed: RefCell::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -83,6 +89,7 @@ impl Live {
         cx: &mut Context<Self>,
     ) {
         self.buffer.reset(text.into().to_string());
+        self.aim = None;
         window.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -90,6 +97,10 @@ impl Live {
     pub fn set_selected_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.buffer.select(range);
         cx.notify();
+    }
+
+    pub fn aim(&mut self, at: Point<Pixels>) {
+        self.aim = Some(at);
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -100,18 +111,28 @@ impl Live {
         self.labels = labels;
     }
 
+    fn spans(&self) -> Rc<Vec<Span>> {
+        let mut parsed = self.parsed.borrow_mut();
+        if parsed.0 != self.buffer.text {
+            let spans = marks::spans(&self.buffer.text);
+            *parsed = (self.buffer.text.clone(), Rc::new(spans));
+        }
+
+        parsed.1.clone()
+    }
+
     pub fn wiki_targets(&self) -> Vec<String> {
-        marks::spans(&self.buffer.text)
-            .into_iter()
-            .filter_map(|span| match span.style {
-                marks::Style::Wiki { target, .. } => Some(target),
+        self.spans()
+            .iter()
+            .filter_map(|span| match &span.style {
+                marks::Style::Wiki { target, .. } => Some(target.clone()),
                 _ => None,
             })
             .collect()
     }
 
     fn display(&self) -> Display {
-        let spans = marks::spans(&self.buffer.text);
+        let spans = self.spans();
         let labels = &self.labels;
 
         marks::display(

@@ -6,6 +6,11 @@ use gpui_kit::component::Colorize;
 use gpui_kit::{App, Global, Hsla, Window, WindowBackgroundAppearance};
 use serde::{Deserialize, Serialize};
 
+use crate::disk;
+use crate::touch::MOBILE;
+
+const FILE: &str = "settings.json";
+
 pub const MIN_SCALE: f32 = 0.75;
 pub const MAX_SCALE: f32 = 1.5;
 
@@ -93,24 +98,8 @@ impl Global for Settings {}
 
 impl Settings {
     pub fn load(dir: Option<&PathBuf>) -> Self {
-        dir.and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
+        dir.and_then(|dir| disk::read(&dir.join(FILE)))
             .unwrap_or_default()
-    }
-
-    pub fn save(&self, dir: Option<&PathBuf>) {
-        let Some(dir) = dir else {
-            return;
-        };
-        let written = std::fs::create_dir_all(dir).and_then(|()| {
-            std::fs::write(
-                dir.join("settings.json"),
-                serde_json::to_string_pretty(self).unwrap_or_default(),
-            )
-        });
-        if let Err(error) = written {
-            log::warn!("cannot save settings: {error}");
-        }
     }
 
     pub fn reset(&mut self) {
@@ -148,7 +137,7 @@ impl Settings {
     }
 
     pub fn grain(&self) -> Option<f32> {
-        self.noise.then_some(self.grain.clamp(0., 1.))
+        (self.noise && !MOBILE).then_some(self.grain.clamp(0., 1.))
     }
 
     pub fn ui_scale(&self) -> f32 {
@@ -167,7 +156,9 @@ impl Settings {
         let settings = cx.global_mut::<Self>();
         edit(settings);
         let settings = settings.clone();
-        settings.save(cx.global::<crate::Profile>().data_dir.as_ref());
+        if let Some(dir) = &cx.global::<crate::Profile>().data_dir {
+            disk::later(dir.join(FILE), &settings, cx);
+        }
 
         settings
     }
@@ -177,16 +168,19 @@ impl Settings {
     }
 
     pub fn change(window: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Self)) {
+        let before = Self::get(cx).background();
         let settings = Self::persist(cx, edit);
         crate::style::apply_theme(&settings, cx);
         cx.set_reduce_motion(!settings.motion);
 
         let background = settings.background();
-        window.set_background_appearance(background);
-        for handle in cx.windows() {
-            let _ = handle.update(cx, |_, window, _| {
-                window.set_background_appearance(background);
-            });
+        if background != before {
+            window.set_background_appearance(background);
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.set_background_appearance(background);
+                });
+            }
         }
         cx.refresh_windows();
     }

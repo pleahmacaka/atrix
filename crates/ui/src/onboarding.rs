@@ -347,20 +347,18 @@ impl Render for Onboarding {
                         })))
                         .child(
                             h_flex()
-                                .gap_2()
-                                .when(!back.is_empty(), |row| {
-                                    row.child(motion::slot(back, |_| {
-                                        Button::new("onboarding-back")
-                                            .ghost()
-                                            .label("Back")
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.step = this.step.saturating_sub(1);
-                                                cx.notify();
-                                            }))
-                                            .into_any_element()
-                                    }))
-                                })
+                                .child(motion::inline(back, |_| {
+                                    let back = Button::new("onboarding-back")
+                                        .ghost()
+                                        .label("Back")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step = this.step.saturating_sub(1);
+                                            cx.notify();
+                                        }));
+
+                                    div().pr_2().child(back).into_any_element()
+                                }))
                                 .child(
                                     Button::new("onboarding-next")
                                         .primary()

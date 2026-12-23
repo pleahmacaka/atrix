@@ -259,6 +259,7 @@ fn download(model: &Model, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
         .total
         .store(files.iter().map(|file| file.size).sum(), Ordering::Relaxed);
 
+    sweep(dir);
     for file in &files {
         let target = dir.join(&file.path);
         let present = fs::metadata(&target).is_ok_and(|meta| meta.len() == file.size);
@@ -278,6 +279,15 @@ fn download(model: &Model, dir: &Path, fetch: &Fetch) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn sweep(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|kind| kind == "part") {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn fetch_file(
     agent: &ureq::Agent,
     repo: &str,
@@ -294,17 +304,21 @@ fn fetch_file(
     let mut response = agent
         .get(&format!("{}/{repo}/resolve/main/{}", hub(), file.path))
         .call()?;
-    let mut reader = response.body_mut().as_reader();
-    if fetch.cancelled.load(Ordering::Relaxed) {
-        bail!("cancelled");
+    let copied = copy(response.body_mut().as_reader(), &partial, fetch)
+        .and_then(|()| Ok(fs::rename(&partial, target)?));
+    if copied.is_err() {
+        let _ = fs::remove_file(&partial);
     }
-    let mut out = File::create(&partial)?;
+
+    copied
+}
+
+fn copy(mut reader: impl Read, partial: &Path, fetch: &Fetch) -> anyhow::Result<()> {
+    let mut out = File::create(partial)?;
     let mut buffer = vec![0; 1 << 20];
 
     loop {
         if fetch.cancelled.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = fs::remove_file(&partial);
             bail!("cancelled");
         }
         let read = reader.read(&mut buffer)?;
@@ -315,8 +329,6 @@ fn fetch_file(
         fetch.done.fetch_add(read as u64, Ordering::Relaxed);
     }
     out.flush()?;
-    drop(out);
-    fs::rename(&partial, target)?;
 
     Ok(())
 }

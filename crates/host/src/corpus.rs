@@ -1,57 +1,55 @@
+use std::cmp::Ordering as Growth;
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use atrix_client::find_all;
 use serde_json::Value;
 
+use crate::mirror::weigh;
+use crate::tail::Tail;
+
 const GAP: char = '\0';
+
+const RECENT: u64 = 32 << 20;
+
+const IDLE: Duration = Duration::from_secs(4 * 60 * 60);
 
 #[derive(Default)]
 struct Doc {
-    read: u64,
-    partial: Vec<u8>,
+    tail: Tail,
     body: String,
 }
 
 impl Doc {
     fn catch_up(&mut self, path: &Path) {
-        let Ok(len) = std::fs::metadata(path).map(|meta| meta.len()) else {
-            *self = Self::default();
-            return;
-        };
-        if len < self.read {
-            *self = Self::default();
-        }
-        if len == self.read {
-            return;
+        match self.tail.growth(path) {
+            Ok(Growth::Equal) => return,
+            Ok(Growth::Greater) => {}
+            Ok(Growth::Less) => *self = Self::default(),
+            Err(_) => {
+                *self = Self::default();
+                return;
+            }
         }
 
-        let mut fresh = Vec::new();
-        let opened = std::fs::File::open(path).and_then(|mut file| {
-            file.seek(SeekFrom::Start(self.read))?;
-            file.read_to_end(&mut fresh)
-        });
-        if opened.is_err() {
-            return;
-        }
-        self.read += fresh.len() as u64;
-
-        let mut bytes = std::mem::take(&mut self.partial);
-        bytes.extend_from_slice(&fresh);
-        let complete = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |last| last + 1);
-        self.partial = bytes.split_off(complete);
-
-        for line in bytes.split(|byte| *byte == b'\n') {
+        let mut tail = std::mem::take(&mut self.tail);
+        let read = tail.read(path, RECENT, |line| {
+            if weigh(line) == 0 {
+                return;
+            }
             if let Ok(value) = serde_json::from_slice::<Value>(line)
                 && spoken(&value)
             {
                 self.gather(&value);
             }
+        });
+        self.tail = tail;
+
+        if let Err(error) = read {
+            log::debug!("cannot search {}: {error}", path.display());
         }
         self.body.shrink_to_fit();
     }
@@ -159,15 +157,13 @@ pub(crate) fn find(
     quote(doc.first(query)?)
 }
 
-pub(crate) fn warm(paths: Vec<PathBuf>, threads: usize) {
-    let chunk = paths.len().div_ceil(threads.max(1)).max(1);
-    std::thread::scope(|scope| {
-        for part in paths.chunks(chunk) {
-            scope.spawn(move || {
-                for path in part {
-                    crate::lock(&doc(path)).catch_up(path);
-                }
-            });
-        }
-    });
+static SEARCHES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) async fn drop_when_idle() {
+    let latest = SEARCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    tokio::time::sleep(IDLE).await;
+
+    if SEARCHES.load(Ordering::Relaxed) == latest {
+        *crate::lock(&DOCS) = HashMap::new();
+    }
 }

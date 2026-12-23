@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use atrix_client::Remote;
 use atrix_client::replica::{Lent, NOTES, Saved, hash, remote_folders, set_remote_folders, top};
@@ -7,14 +8,23 @@ use gpui_kit::{Context, Window};
 
 use super::Knowledge;
 use super::store::{self, Doc, Edit};
+use super::sync::Theirs;
+
+const SENDING: &str = "The note is still being saved. Try again in a moment.";
+
+const UNREADABLE: &str = "The saved note cannot be read. Reload it and try again.";
 
 pub(super) type Holders = BTreeMap<String, Option<Remote>>;
 
-pub(super) async fn borrow(
-    remote: Remote,
-    names: Vec<String>,
-    known: BTreeMap<String, String>,
-) -> Lent {
+pub(super) type Texts = Arc<BTreeMap<String, String>>;
+
+fn online(holders: &Holders) -> Vec<(&String, bool)> {
+    (holders.iter())
+        .map(|(name, holder)| (name, holder.is_some()))
+        .collect()
+}
+
+pub(super) async fn borrow(remote: Remote, names: Vec<String>, known: Texts) -> Lent {
     let peers = remote.peers().await;
 
     NOTES.borrow(&peers, names, &known).await
@@ -34,14 +44,13 @@ pub(super) async fn release(
         Some(holder) => Some(holder),
         None => {
             let peers = host.peers().await;
-            NOTES.holder(&peers, &name).await.map(|(holder, _)| holder)
+            NOTES.holder(&peers, &name).await
         }
     };
     let Some(holder) = found else {
         return Ok(false);
     };
-    NOTES.sync(&root, &holder).await?;
-    NOTES.evict(&root, &name)?;
+    NOTES.release(&root, &holder, &name).await?;
     let mut folders = remote_folders(&root);
     if !folders.contains(&name) {
         folders.push(name);
@@ -67,19 +76,59 @@ impl Knowledge {
         self.vault.remote.iter().any(|name| name == top(key))
     }
 
-    pub(super) fn adopt_lent(&mut self, lent: Lent) {
+    pub(super) fn adopt_lent(&mut self, lent: Lent, serial: u64, cx: &mut Context<Self>) {
+        if online(&self.holders) != online(&lent.holders) {
+            cx.notify();
+        }
         self.holders = lent.holders;
-        self.lent = lent.texts;
+        let mut texts = lent.texts;
+        for (key, text) in self.lent.iter() {
+            if self.holders.get(top(key)).is_some_and(Option::is_none) {
+                texts.insert(key.clone(), text.clone());
+            }
+        }
+        if serial == self.serial && self.sending.is_empty() && *self.lent != texts {
+            self.lent = Arc::new(texts);
+            self.pulse = 0;
+        }
+        self.retry_lent(cx);
     }
 
-    pub(super) fn lent_docs(&self) -> Vec<Doc> {
-        (self.lent.iter())
-            .filter_map(|(key, text)| store::borrowed(key, text.clone()))
-            .collect()
+    fn retry_lent(&mut self, cx: &mut Context<Self>) {
+        let open = self.current().map(|doc| doc.id.clone());
+        let waiting: Vec<_> = (self.unsent.iter())
+            .filter(|(id, _)| !self.sending.contains(*id))
+            .filter(|(_, (base, _))| {
+                self.holders
+                    .get(top(&base.key))
+                    .is_some_and(Option::is_some)
+            })
+            .filter(|(id, (base, _))| self.doc(id).is_none_or(|doc| doc.raw() == base.raw()))
+            .map(|(id, (base, edit))| (id.clone(), base.clone(), edit.clone()))
+            .collect();
+
+        for (id, base, edit) in waiting {
+            if open.as_ref() == Some(&id) && self.page.is_some() {
+                self.flush(cx);
+            } else {
+                self.send_lent(base, edit, None, cx);
+            }
+        }
+    }
+
+    pub(super) fn relend(&mut self, old: &str, doc: &Doc) {
+        if self.lent(&doc.key) {
+            let texts = Arc::make_mut(&mut self.lent);
+            texts.remove(old);
+            texts.insert(doc.key.clone(), doc.raw().to_owned());
+        }
     }
 
     pub(super) fn lend_into(&self, vault: &mut store::Vault) {
-        for key in self.lent.keys() {
+        let texts: Vec<_> = (self.lent.iter())
+            .filter(|(key, _)| vault.remote.iter().any(|name| name == top(key)))
+            .collect();
+        for (key, _) in &texts {
             let mut folder = key.as_str();
             while let Some((parent, _)) = folder.rsplit_once('/') {
                 if !vault.folders.iter().any(|known| known == parent) {
@@ -89,18 +138,26 @@ impl Knowledge {
             }
         }
         vault.folders.sort();
-        vault.docs.extend(self.lent_docs());
+        vault.docs.extend(
+            (texts.into_iter()).filter_map(|(key, text)| store::borrowed(key, text.clone())),
+        );
     }
 
-    pub(super) fn save_lent(&mut self, doc: Doc, edit: Edit, cx: &mut Context<Self>) {
-        self.send_lent(doc, edit, None, cx);
+    fn latest(&mut self, doc: &Doc, cx: &mut Context<Self>) -> Edit {
+        if let Some(page) = self.page.as_mut().filter(|page| page.key == doc.key) {
+            return page.collect(doc, cx);
+        }
+
+        (self.unsent.get(&doc.id))
+            .filter(|(base, _)| base.raw() == doc.raw())
+            .map_or_else(|| doc.edit(), |(_, edit)| edit.clone())
     }
 
     pub(super) fn rename_lent(&mut self, doc: Doc, title: &str, cx: &mut Context<Self>) {
         let key = store::named(doc.folder(), title);
         let edit = Edit {
             title: title.trim().to_owned(),
-            ..doc.edit()
+            ..self.latest(&doc, cx)
         };
         self.send_lent(doc, edit, Some(key), cx);
     }
@@ -116,31 +173,65 @@ impl Knowledge {
         }
         let file = doc.key.rsplit('/').next().unwrap_or(&doc.key);
         let key = format!("{folder}/{file}");
-        let edit = doc.edit();
+        let edit = self.latest(&doc, cx);
         self.send_lent(doc, edit, Some(key), cx);
     }
 
-    fn send_lent(&mut self, doc: Doc, edit: Edit, target: Option<String>, cx: &mut Context<Self>) {
-        let name = top(&doc.key).to_owned();
-        let Some(holder) = self.holders.get(&name).cloned().flatten() else {
-            self.note = Some(offline(&name).into());
-            cx.notify();
+    fn unsaved(&mut self, doc: &Doc, message: String, cx: &mut Context<Self>) {
+        if self.current().is_some_and(|open| open.id == doc.id) {
+            self.note = Some(message.into());
+        } else {
+            self.failure = Some(format!("{} is not saved. {message}", doc.title).into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn send_lent(
+        &mut self,
+        doc: Doc,
+        edit: Edit,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let moving = target.is_some();
+        if self.sending.contains(&doc.id) {
+            if moving {
+                self.failure = Some(SENDING.into());
+                cx.notify();
+            } else {
+                self.unsent.insert(doc.id.clone(), (doc, edit));
+            }
             return;
+        }
+        let known = if moving {
+            self.latest(&doc, cx)
+        } else {
+            edit.clone()
         };
         let text = match store::compose(&doc, edit, &self.actor()) {
             Ok(Some(text)) => text,
-            Ok(None) if target.is_none() => return,
+            Ok(None) if !moving => {
+                self.unsent.remove(&doc.id);
+                return;
+            }
             Ok(None) => doc.raw().to_owned(),
             Err(error) => {
-                self.note = Some(format!("{error:#}").into());
-                cx.notify();
+                self.unsaved(&doc, format!("{error:#}"), cx);
                 return;
             }
         };
+        if known != doc.edit() {
+            (self.unsent).insert(doc.id.clone(), (doc.clone(), known.clone()));
+        }
+        let name = top(&doc.key).to_owned();
+        let Some(holder) = self.holders.get(&name).cloned().flatten() else {
+            self.unsaved(&doc, offline(&name), cx);
+            return;
+        };
+        self.sending.insert(doc.id.clone());
         let base = hash(doc.raw());
-        let old = doc.key.clone();
-        let key = target.unwrap_or_else(|| old.clone());
-        let from = (key != old).then(|| old.clone());
+        let key = target.unwrap_or_else(|| doc.key.clone());
+        let from = (key != doc.key).then(|| doc.key.clone());
         let runtime = cx.global::<crate::Runtime>().0.clone();
         let sent = text.clone();
         let sending = runtime.spawn(async move {
@@ -152,27 +243,74 @@ impl Knowledge {
         cx.spawn(async move |this, cx| {
             let saved = sending.await;
             let _ = this.update(cx, |this, cx| {
+                this.sending.remove(&doc.id);
                 match saved {
-                    Ok(Ok(Saved::Done(key))) => {
-                        this.lent.remove(&old);
-                        this.lent.insert(key.clone(), text.clone());
-                        if let Some(saved) = store::borrowed(&key, text) {
-                            this.rekey(&old, saved, cx);
-                        }
-                    }
-                    Ok(Ok(Saved::Conflict(theirs))) => {
-                        this.conflict = store::borrowed(&doc.key, theirs);
-                    }
-                    Ok(Err(error)) => this.note = Some(format!("{error:#}").into()),
-                    Err(_) => this.note = Some(offline(&name).into()),
+                    Ok(Ok(Saved::Done(key))) => match store::borrowed(&key, text) {
+                        Some(saved) => this.landed(&doc, saved, &known, moving, cx),
+                        None => this.unsaved(&doc, UNREADABLE.into(), cx),
+                    },
+                    Ok(Ok(Saved::Conflict(theirs))) => this.disputed(&doc, theirs, moving, cx),
+                    Ok(Err(error)) => this.unsaved(&doc, format!("{error:#}"), cx),
+                    Err(_) => this.unsaved(&doc, offline(&name), cx),
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
+    fn landed(
+        &mut self,
+        doc: &Doc,
+        saved: Doc,
+        known: &Edit,
+        moving: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut late = self.unsent.remove(&doc.id).map(|(_, late)| late);
+        let open = self.open.as_deref() == Some(doc.key.as_str());
+        if open {
+            self.note = None;
+            if moving && let Some(mut page) = self.page.take() {
+                late = Some(page.collect(doc, cx));
+            } else {
+                self.mark_saved(cx);
+            }
+        }
+        self.relend(&doc.key, &saved);
+        self.rekey(&doc.key, saved.clone(), cx);
+
+        if let Some(late) = late.filter(|late| late != known) {
+            let late = late.onto(known, &saved);
+            self.send_lent(saved, late, None, cx);
+        }
+    }
+
+    fn disputed(&mut self, doc: &Doc, theirs: String, moving: bool, cx: &mut Context<Self>) {
+        self.asked = None;
+        let theirs = store::borrowed(&doc.key, theirs);
+        match theirs {
+            Some(theirs) if self.open.as_deref() == Some(doc.key.as_str()) && !moving => {
+                self.conflict = Some(Theirs::Changed(Box::new(theirs)));
+            }
+            _ => {
+                let next = if moving {
+                    "Try again in a moment."
+                } else {
+                    "Open it and choose a version."
+                };
+                self.failure =
+                    Some(format!("{} changed on another device. {next}", doc.title).into());
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn discard_lent(&mut self, doc: &Doc, cx: &mut Context<Self>) {
+        if self.sending.contains(&doc.id) {
+            self.failure = Some(SENDING.into());
+            cx.notify();
+            return;
+        }
         let name = top(&doc.key).to_owned();
         let Some(holder) = self.holders.get(&name).cloned().flatten() else {
             self.failure = Some(offline(&name).into());
@@ -186,10 +324,9 @@ impl Knowledge {
                 log::debug!("cannot delete {key}: {error:#}");
             }
         });
-        self.lent.remove(&doc.key);
-        self.serial += 1;
-        self.vault.docs.retain(|known| known.key != doc.key);
-        cx.notify();
+        Arc::make_mut(&mut self.lent).remove(&doc.key);
+        self.unsent.remove(&doc.id);
+        self.forget(std::slice::from_ref(&doc.key), cx);
     }
 
     pub(super) fn set_storage(&mut self, name: &str, remote: bool, cx: &mut Context<Self>) {
@@ -225,7 +362,8 @@ impl Knowledge {
         }
 
         let done = keep(&root, name);
-        self.lent.retain(|key, _| top(key) != name);
+        Arc::make_mut(&mut self.lent).retain(|key, _| top(key) != name);
+        self.holders.remove(name);
         self.failure = done.err().map(|error| format!("{error:#}").into());
         self.reload(cx);
     }
@@ -261,8 +399,8 @@ impl Knowledge {
             let placed = placing.await;
             let _ = this.update_in(cx, |this, window, cx| match placed {
                 Ok(Ok(key)) => {
-                    this.lent.insert(key.clone(), text.clone());
                     if let Some(doc) = store::borrowed(&key, text) {
+                        this.relend(&key, &doc);
                         this.created(doc, window, cx);
                     }
                 }

@@ -57,6 +57,9 @@ impl Thread {
 
     fn launch(&mut self, input: Option<&Value>, meta: Option<&Meta>, content: Option<String>) {
         let input = input.unwrap_or(&Value::Null);
+        if let Some(agent) = content.as_deref().and_then(launched) {
+            self.agent = Some(agent.to_owned());
+        }
         if let Some(prompt) = input["prompt"].as_str() {
             self.prompt = prompt.to_owned();
         } else if let Some(content) = content.filter(|_| self.prompt.is_empty()) {
@@ -83,17 +86,17 @@ impl Thread {
         self.background |= response["status"].as_str() == Some("async_launched");
     }
 
-    fn settle(&mut self, status: ToolCallStatus, live: bool) {
+    fn settle(&mut self, status: ToolCallStatus, at: Option<Instant>) {
         let was = self.running();
         self.status = status;
-        if !live {
+        let Some(at) = at else {
             return;
-        }
+        };
         if self.running() && self.since.is_none() {
-            self.since = Some(Instant::now());
+            self.since = Some(at);
         }
         if was && !self.running() && !self.background {
-            self.took = self.since.map(|since| since.elapsed());
+            self.took = (self.since).map(|since| at.saturating_duration_since(since));
         }
     }
 
@@ -127,16 +130,17 @@ impl Threads {
         self.list.get(*self.index.get(id)?)
     }
 
-    pub fn finish(&mut self) {
+    pub fn finish(&mut self, now: Instant) {
         for thread in &mut self.list {
             thread.live = false;
             if thread.running() {
-                thread.settle(ToolCallStatus::Completed, true);
+                thread.settle(ToolCallStatus::Completed, Some(now));
             }
         }
     }
 
-    pub fn take(&mut self, update: &SessionUpdate, live: bool) -> bool {
+    pub fn take(&mut self, update: &SessionUpdate, now: Option<Instant>) -> bool {
+        let live = now.is_some();
         match update {
             SessionUpdate::ToolCall(call) => {
                 let id = call.tool_call_id.0.to_string();
@@ -148,7 +152,7 @@ impl Threads {
                         title: call.title.clone(),
                         status: call.status,
                         kind: call.kind,
-                        detail: Box::default(),
+                        detail: std::sync::Arc::default(),
                     };
                     let thread = &mut self.list[at];
                     thread.live |= live;
@@ -169,7 +173,7 @@ impl Threads {
                         thread.title.clone_from(&call.title);
                     }
                     thread.launch(call.raw_input.as_ref(), meta, text(&call.content));
-                    thread.settle(call.status, live);
+                    thread.settle(call.status, now);
                 }
                 false
             }
@@ -203,7 +207,7 @@ impl Threads {
                     let content = next.fields.content.as_deref().and_then(text);
                     thread.launch(next.fields.raw_input.as_ref(), meta, content);
                     if let Some(status) = next.fields.status {
-                        thread.settle(status, live);
+                        thread.settle(status, now);
                     }
                 }
                 false
@@ -260,6 +264,12 @@ fn text(content: &[ToolCallContent]) -> Option<String> {
         },
         _ => None,
     })
+}
+
+fn launched(result: &str) -> Option<&str> {
+    let agent = (result.lines()).find_map(|line| line.strip_prefix("agentId: "))?;
+
+    agent.split_whitespace().next()
 }
 
 fn short(text: &str) -> String {

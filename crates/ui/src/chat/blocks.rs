@@ -8,53 +8,45 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::menu::ContextMenuExt;
-use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{TextView, TextViewStyle};
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Icon, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, ElementId, ObjectFit, SharedString, StyleRefinement, Window,
-    div, img, list, px, relative, rems,
+    AnimationExt, AnyElement, App, Context, Div, ElementId, SharedString, StyleRefinement, Window,
+    div, list, px, relative, rems,
 };
 
+use super::Chat;
 use super::tool::work;
-use super::{Chat, rail};
 use crate::style::Palette;
 use crate::transcript::Item;
 use crate::{mention, menu, motion, smooth};
 
 const HISTORY: Duration = Duration::from_millis(800);
 
-impl Chat {
-    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.open.remove(&index) {
-            self.open.insert(index);
+pub(super) fn starts(items: &[Item]) -> Vec<usize> {
+    let mut blocks = Vec::new();
+    let mut start = 0;
+
+    while start < items.len() {
+        let mut end = start;
+        if work(&items[start]) {
+            while end + 1 < items.len() && work(&items[end + 1]) {
+                end += 1;
+            }
         }
-        self.relist();
-        let block = self.blocks.partition_point(|&start| start <= index);
-        if block > 0 {
-            self.list.remeasure_items(block - 1..block);
-        }
-        cx.notify();
+        blocks.push(start);
+        start = end + 1;
     }
 
+    blocks
+}
+
+impl Chat {
     pub(super) fn relist(&mut self) {
         let dirty = self.transcript.take_dirty();
         let items = &self.transcript.items;
-        let mut blocks = Vec::new();
-        let mut start = 0;
-
-        while start < items.len() {
-            let mut end = start;
-            if work(&items[start]) {
-                while end + 1 < items.len() && work(&items[end + 1]) {
-                    end += 1;
-                }
-            }
-            blocks.push(start);
-            start = end + 1;
-        }
+        let blocks = starts(items);
 
         let old = self.blocks.len();
         let kept = old.min(blocks.len());
@@ -63,6 +55,7 @@ impl Chat {
         if !tail {
             self.list.splice(blocks.len()..blocks.len(), 1);
         }
+        let mut fresh = kept;
         for ix in 0..kept {
             let end = blocks.get(ix + 1).copied().unwrap_or(items.len());
             let was = self.blocks.get(ix + 1).copied().unwrap_or(self.extent);
@@ -71,6 +64,7 @@ impl Chat {
                 || dirty.is_some_and(|dirty| dirty < end)
                 || (ix + 1 == kept && blocks.len() != old);
             if changed {
+                fresh = fresh.min(ix);
                 self.list.remeasure_items(ix..ix + 1);
             }
         }
@@ -84,35 +78,10 @@ impl Chat {
             .iter()
             .rposition(|item| matches!(item, Item::Agent { .. }));
         if blocks != self.blocks {
-            self.markers = rail::markers(&blocks, items);
+            self.blocks = blocks;
+            self.mark();
         }
-        self.blocks = blocks;
-        self.refind();
-    }
-
-    pub(super) fn disclosure(
-        &self,
-        index: usize,
-        icon: Option<IconName>,
-        label: String,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let open = self.open.contains(&index);
-        let (muted, text) = (palette.muted, palette.text);
-        let row = h_flex()
-            .id(("disclosure", index))
-            .gap_2()
-            .children(icon.map(|icon| Icon::new(icon).size_4()))
-            .child(label)
-            .child(motion::chevron(("chevron", index), open))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)));
-
-        motion::hovered(("disclosure", index), row, window, cx, move |row, t| {
-            row.text_color(motion::mix(muted, text, t))
-        })
+        self.refind(fresh);
     }
 
     fn render_relay(
@@ -158,7 +127,7 @@ impl Chat {
 
         match item {
             Item::User(text) => {
-                let said = super::memo::said(index, text);
+                let said = self.memo.said(index, text);
                 let relay = said.relay.as_deref().map(|order| {
                     let (thread, name) = self.relay_target(order);
                     self.render_relay(index, thread, name, palette, cx)
@@ -214,7 +183,7 @@ impl Chat {
                                 .border_color(palette.border)
                                 .bg(palette.raised)
                                 .cursor_pointer()
-                                .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+                                .child(self.thumb(&image, window, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.view(id, image.clone(), cx);
                                 }))
@@ -222,6 +191,7 @@ impl Chat {
                     )
                 });
 
+                let sending = self.transcript.expected(index);
                 h_flex()
                     .justify_end()
                     .child(
@@ -246,6 +216,9 @@ impl Chat {
                                 )))
                             }),
                     )
+                    .with_spring(("sending", index), motion::spring(sending), |row, phase| {
+                        row.opacity(1. - 0.4 * phase.0.clamp(0., 1.))
+                    })
                     .into_any_element()
             }
             Item::Agent { text, live } => {
@@ -258,16 +231,9 @@ impl Chat {
 
                 motion::band(phases, |waiting| {
                     if *waiting {
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(palette.muted)
-                            .child(Icon::new(IconName::CircleQuestionMark).size_4())
-                            .child("Waiting for your answer")
-                            .into_any_element()
+                        div().into_any_element()
                     } else {
-                        self.render_ask(index, item, palette, window, cx)
-                            .unwrap_or_else(|| div().into_any_element())
+                        self.render_answered(index, item, palette, cx)
                     }
                 })
                 .into_any_element()
@@ -314,49 +280,30 @@ impl Chat {
     }
 
     fn render_working(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let label = self.transcript.running.then(|| {
-            (
-                (),
-                SharedString::from(format!("Working {}", clock(self.worked()))),
-            )
+        let running = self.transcript.running;
+        let waiting = self.transcript.waiting() && self.failed.is_none();
+        let working = (running || waiting) && self.pending().is_none();
+        let label = working.then(|| {
+            let label = if running {
+                format!("Working {}", clock(self.worked()))
+            } else {
+                "Working".to_owned()
+            };
+
+            ((), SharedString::from(label))
         });
         let phases = motion::presence_by("working", label, window, cx);
-        let tool = match self.transcript.items.last() {
-            Some(Item::Tool {
-                title,
-                status: ToolCallStatus::InProgress | ToolCallStatus::Pending,
-                ..
-            }) => Some(SharedString::from(title.clone())),
-            _ => None,
-        };
-        let tool = motion::presence("working-tool", tool, window, cx);
-        let tool = motion::slot(tool, |title| {
-            div()
-                .truncate()
-                .text_color(Palette::of(cx).muted)
-                .child(title.clone())
-                .into_any_element()
-        });
-        let active = window.is_window_active();
         let muted = Palette::of(cx).muted;
         let line = self
             .lane(div())
             .children(phases.first().map(|phase| {
                 motion::row(
                     phase,
-                    h_flex()
-                        .pb_5()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().flex_none().child(if active {
-                            ShimmerText::new(phase.value.clone()).into_any_element()
-                        } else {
-                            div()
-                                .text_color(muted)
-                                .child(phase.value.clone())
-                                .into_any_element()
-                        }))
-                        .child(tool.min_w_0().overflow_hidden()),
+                    motion::pulse(
+                        "working-pulse",
+                        div().pb_5().text_color(muted).child(phase.value.clone()),
+                        window,
+                    ),
                 )
             }))
             .children(self.render_background(window, cx));
@@ -376,6 +323,7 @@ impl Chat {
     ) -> Div {
         let loading = self.failed.is_none()
             && self.transcript.items.is_empty()
+            && self.queued.is_none()
             && self.entry.updated_at.is_some();
         let size = rems(0.875 * self.scales.1);
 
@@ -389,13 +337,7 @@ impl Chat {
                         .justify_center()
                         .gap_3()
                         .text_color(palette.muted)
-                        .child(if window.is_window_active() {
-                            Spinner::new().color(palette.muted).into_any_element()
-                        } else {
-                            Icon::new(IconName::Loader)
-                                .text_color(palette.muted)
-                                .into_any_element()
-                        })
+                        .child(motion::spinner(Size::Medium, palette.muted, window))
                         .child("Loading conversation")
                         .into_any_element()
                 } else {
@@ -432,30 +374,32 @@ pub(super) fn clock(elapsed: Duration) -> String {
     }
 }
 
-pub(super) fn prose(id: impl Into<ElementId>, text: &str, cx: &App) -> TextView {
-    let theme = cx.theme();
-    let palette = Palette::of(cx);
-    let style = TextViewStyle {
-        paragraph_gap: rems(0.5),
-        highlight_theme: theme.highlight_theme.clone(),
-        code_block: StyleRefinement::default()
-            .rounded_xl()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.raised),
-        is_dark: theme.is_dark(),
-        ..TextViewStyle::default()
-    };
+impl Chat {
+    pub(super) fn prose(&self, id: impl Into<ElementId>, text: &str, cx: &App) -> TextView {
+        let theme = cx.theme();
+        let palette = Palette::of(cx);
+        let style = TextViewStyle {
+            paragraph_gap: rems(0.5),
+            highlight_theme: theme.highlight_theme.clone(),
+            code_block: StyleRefinement::default()
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.raised),
+            is_dark: theme.is_dark(),
+            ..TextViewStyle::default()
+        };
 
-    let id = id.into();
-    let shown = super::memo::prose(&id, text).shown.clone();
+        let id = id.into();
+        let shown = self.memo.prose(&id, text).shown.clone();
 
-    TextView::markdown(id, shown)
-        .style(style)
-        .w_full()
-        .line_height(relative(1.5))
-        .selectable(true)
-        .scrollable(false)
+        TextView::markdown(id, shown)
+            .style(style)
+            .w_full()
+            .line_height(relative(1.5))
+            .selectable(true)
+            .scrollable(false)
+    }
 }
 
 pub(super) fn took(elapsed: Duration) -> String {
@@ -469,39 +413,19 @@ pub(super) fn took(elapsed: Duration) -> String {
     }
 }
 
-pub(super) fn spinner(active: bool, palette: &Palette) -> AnyElement {
-    if active {
-        Spinner::new()
-            .xsmall()
-            .color(palette.muted)
-            .into_any_element()
-    } else {
-        Icon::new(IconName::Loader)
-            .xsmall()
-            .text_color(palette.muted)
-            .into_any_element()
-    }
-}
-
-pub(super) fn status_mark(status: ToolCallStatus, active: bool, palette: &Palette) -> AnyElement {
-    let (label, color) = match status {
-        ToolCallStatus::Pending => ("Pending", palette.muted),
-        ToolCallStatus::InProgress => {
-            return h_flex()
-                .flex_none()
-                .gap_1p5()
-                .child(spinner(active, palette))
-                .child("Running")
-                .into_any_element();
+pub(super) fn status_mark(
+    status: ToolCallStatus,
+    palette: &Palette,
+    window: &Window,
+) -> AnyElement {
+    match status {
+        ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+            motion::spinner(Size::XSmall, palette.muted, window)
         }
-        ToolCallStatus::Completed => ("Done", palette.live),
-        ToolCallStatus::Failed => ("Failed", palette.danger),
-        _ => ("", palette.muted),
-    };
-
-    div()
-        .flex_none()
-        .text_color(color)
-        .child(label)
-        .into_any_element()
+        ToolCallStatus::Failed => div()
+            .text_color(palette.danger)
+            .child("Failed")
+            .into_any_element(),
+        _ => div().into_any_element(),
+    }
 }

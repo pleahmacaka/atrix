@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use atrix_client::replica::top;
 use atrix_client::vaults::META;
 use gpui_kit::assets::IconName;
@@ -6,7 +9,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px, rems};
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, rems};
 
 use super::menus::{area_menu, folder_menu, vault_menu};
 use super::search::{Query, natural};
@@ -14,7 +17,7 @@ use super::store::{Doc, Trashed};
 use super::tree::Target;
 use super::{Knowledge, View};
 use crate::style::Palette;
-use crate::workspace::MOBILE;
+use crate::workspace::{MOBILE, line};
 use crate::{menu, motion, smooth};
 
 #[derive(Clone, PartialEq)]
@@ -59,6 +62,14 @@ enum Item {
     Trashed(Trashed),
 }
 
+pub(super) struct Tree {
+    serial: u64,
+    text: SharedString,
+    collapsed: HashSet<String>,
+    naming: Option<Target>,
+    rows: Vec<Row>,
+}
+
 struct Look {
     depth: usize,
     active: bool,
@@ -82,14 +93,45 @@ impl Knowledge {
             )
     }
 
+    pub fn nav_mark(&self, cx: &App) -> u64 {
+        let mut mark = DefaultHasher::new();
+        self.serial.hash(&mut mark);
+        self.open.hash(&mut mark);
+        (self.view == View::Doc).hash(&mut mark);
+        self.hint.hash(&mut mark);
+        self.cleared.hash(&mut mark);
+        self.trash_open.hash(&mut mark);
+        self.failure.hash(&mut mark);
+        for path in &self.collapsed {
+            path.hash(&mut mark);
+        }
+        for item in &self.trash {
+            (&item.slot, &item.title).hash(&mut mark);
+        }
+        for (name, holder) in &self.holders {
+            (name, holder.is_some()).hash(&mut mark);
+        }
+        if let Some((armed, _)) = &self.armed {
+            armed.hash(&mut mark);
+        }
+        if let Some(naming) = &self.naming {
+            (&naming.target, naming.input.entity_id()).hash(&mut mark);
+        }
+        if let Some(search) = &self.search {
+            search.read(cx).value().hash(&mut mark);
+        }
+
+        mark.finish()
+    }
+
     pub fn render_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
         let search = self.search_field(window, cx);
         if std::mem::take(&mut self.cleared) {
             search.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let query = Query::parse(&search.read(cx).value());
-        let items = self.items(&query);
+        let text = search.read(cx).value();
+        let items = self.items(&text);
 
         let phases = motion::presence_list("kg-nav", items, window, cx);
         let list = v_flex()
@@ -100,8 +142,7 @@ impl Knowledge {
             .overflow_y_scroll()
             .children(phases.iter().map(|phase| {
                 let item = match &phase.value {
-                    Item::Failure(failure) => div()
-                        .px_2()
+                    Item::Failure(failure) => line::inset(div())
                         .pt_2()
                         .text_xs()
                         .text_color(palette.danger)
@@ -115,24 +156,21 @@ impl Knowledge {
                 };
                 motion::row(phase, item)
             }));
-        let field = menu::editable(&search).child(menu::input(&search, window, cx, |input| {
-            input
-                .rounded_lg()
-                .px_2()
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .size_4()
-                        .text_color(palette.muted),
-                )
-                .cleanable(true)
-        }));
+        let field = menu::search(&search, window, cx);
         let field = self.render_search(&search, field, &palette, window, cx);
         let view = cx.entity().downgrade();
 
         v_flex()
             .size_full()
             .px_2()
-            .child(div().flex_none().pt_3().pb_1().child(field))
+            .child(
+                div()
+                    .flex_none()
+                    .pt_3()
+                    .pb_1()
+                    .when(MOBILE, |row| row.px_2())
+                    .child(field),
+            )
             .child(
                 div()
                     .id("kg-nav-area")
@@ -144,7 +182,34 @@ impl Knowledge {
             .into_any_element()
     }
 
-    fn items(&self, query: &Query) -> Vec<(String, Item)> {
+    fn rows(&mut self, text: &SharedString, query: &Query) -> Vec<Row> {
+        let naming = self.naming.as_ref().map(|naming| &naming.target);
+        if let Some(tree) = self.tree.as_ref()
+            && tree.serial == self.serial
+            && tree.text == *text
+            && tree.naming.as_ref() == naming
+            && tree.collapsed == self.collapsed
+        {
+            return tree.rows.clone();
+        }
+        let shown: Vec<&Doc> = (self.vault.docs.iter())
+            .filter(|doc| query.matches(doc))
+            .collect();
+        let mut rows = Vec::new();
+        self.vaults(&shown, !query.is_empty(), &mut rows);
+        self.tree = Some(Tree {
+            serial: self.serial,
+            text: text.clone(),
+            collapsed: self.collapsed.clone(),
+            naming: naming.cloned(),
+            rows: rows.clone(),
+        });
+
+        rows
+    }
+
+    fn items(&mut self, text: &SharedString) -> Vec<(String, Item)> {
+        let query = Query::parse(text);
         let filtering = !query.is_empty();
         let mut items: Vec<(String, Item)> = Vec::new();
         if let Some(failure) = self.failure.clone() {
@@ -156,13 +221,8 @@ impl Knowledge {
                 items.push((format!("offline/{name}"), Item::Failure(text.into())));
             }
         }
-        let shown: Vec<&Doc> = (self.vault.docs.iter())
-            .filter(|doc| query.matches(doc))
-            .collect();
-        let mut rows = Vec::new();
-        self.vaults(&shown, filtering, &mut rows);
         items.extend(
-            rows.into_iter()
+            (self.rows(text, &query).into_iter())
                 .map(|row| (format!("tree/{}", row.key()), Item::Tree(row))),
         );
         if !filtering && !self.trash.is_empty() {
@@ -466,12 +526,9 @@ impl Knowledge {
         let confirm = self.render_confirm(row, window, cx);
         let clicked = row.clone();
         let hover = palette.hover;
-        let item = h_flex()
-            .id(SharedString::from(format!("kg-row/{key}")))
+        let item = h_flex().id(SharedString::from(format!("kg-row/{key}")));
+        let item = line::nested(item, look.depth)
             .map(|item| if MOBILE { item.h_10() } else { item.h_7() })
-            .pl(px(8. + look.depth as f32 * 14.))
-            .pr_2()
-            .gap_2()
             .relative()
             .rounded_lg()
             .text_sm()
@@ -484,7 +541,7 @@ impl Knowledge {
                 look.active,
                 palette.selected,
             ))
-            .child(div().relative().flex().child(look.leading))
+            .child(line::icon(look.leading))
             .child(div().relative().flex_1().min_w_0().child(text))
             .children(confirm.map(|confirm| div().relative().child(confirm)))
             .when(!editing, |item| {
@@ -534,7 +591,7 @@ impl Knowledge {
                     .into_any_element()
             }
             Row::Doc { key, .. } => {
-                let menu = self.doc_menu(key.clone(), cx);
+                let menu = Self::doc_menu(key.clone(), cx);
                 shelf.context_menu(menu).into_any_element()
             }
             Row::Naming { .. } => shelf.into_any_element(),

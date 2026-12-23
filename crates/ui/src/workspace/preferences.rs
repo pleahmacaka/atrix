@@ -2,25 +2,23 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::dialog::DialogEntrance;
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::slider::{Slider, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, Entity, SharedString, Window, div, px, rems, rgb, rgba,
 };
 
 use super::mcp_settings::McpSettings;
+use super::page_title;
 use super::skills::SkillsSettings;
-use super::{Page, Workspace, header};
+use super::{Page, Workspace, back_button, header};
 use super::{agent_config, outdated};
 use crate::invite::{Invite, Paired};
 use crate::menu::Dropdown;
 use crate::settings::Settings;
-use crate::style::Palette;
-use crate::touch::Touch;
+use crate::style::{self, Palette};
 use crate::{menu, motion, smooth};
 
 const SETTLE: f32 = 0.55;
@@ -124,14 +122,7 @@ impl Workspace {
             .size_full()
             .child(header(
                 h_flex().gap_2().child(
-                    Button::new("back")
-                        .ghost()
-                        .small()
-                        .touch()
-                        .icon(Icon::new(IconName::ArrowLeft))
-                        .occlude()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
+                    back_button().on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
                 ),
                 cx,
             ))
@@ -204,7 +195,7 @@ impl Workspace {
             .h_full()
             .overflow_y_scroll()
             .when(back, |body| body.px_4())
-            .when(!back, |body| body.px_6().when(merged, |body| body.pt_1()))
+            .when(!back, |body| body.px_5().when(merged, |body| body.pt_1()))
             .when(!back && !merged, |body| body.pt_4())
             .pb_6()
             .child(content);
@@ -217,20 +208,11 @@ impl Workspace {
                 page.child(header(
                     h_flex()
                         .gap_2()
-                        .child(
-                            Button::new("back")
-                                .ghost()
-                                .small()
-                                .touch()
-                                .icon(Icon::new(IconName::ArrowLeft))
-                                .occlude()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.section_open = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().font_semibold().child(title(section))),
+                        .child(back_button().on_click(cx.listener(|this, _, _, cx| {
+                            this.section_open = false;
+                            cx.notify();
+                        })))
+                        .child(page_title(title(section))),
                     cx,
                 ))
             })
@@ -245,7 +227,7 @@ impl Workspace {
                                 .flex_none()
                                 .w_56()
                                 .h_full()
-                                .child(self.render_settings_nav(section, &palette, window, cx)),
+                                .child(self.render_settings_nav(section, window, cx)),
                         )
                     })
                     .child(body),
@@ -331,11 +313,13 @@ impl Workspace {
         let empty = motion::presence("agents-empty", list.is_empty().then_some(()), window, cx);
         let muted = palette.muted;
 
+        let updates = card(palette, row("Updates").child(tools));
+
         v_flex()
             .gap_2()
-            .child(tools)
             .children(cards)
             .child(add)
+            .child(updates)
             .child(motion::band(empty, |_| {
                 div()
                     .py_2()
@@ -377,6 +361,17 @@ impl Workspace {
                         .as_deref()
                         .is_some_and(|query| config.read(cx).matches(query))
                 }))
+    }
+
+    pub(super) fn sections(&self, cx: &App) -> Vec<Section> {
+        if !matches!(self.page, Page::Settings(_)) {
+            return Vec::new();
+        }
+
+        (SECTIONS.iter())
+            .map(|(id, ..)| *id)
+            .filter(|id| self.admits(*id, cx))
+            .collect()
     }
 
     pub(super) fn follow_filter(&mut self, cx: &mut Context<Self>) {
@@ -424,14 +419,9 @@ impl Workspace {
             Section::Mcp => &["Atrix MCP", "Add server"],
             Section::Skills => &["Add skill"],
             Section::Devices => &["Pair a device", "Add device"],
-            Section::Appearance if super::MOBILE => &[
-                "UI scale",
-                "Text size",
-                "Primary color",
-                "Noise",
-                "Noise level",
-                "Animations",
-            ],
+            Section::Appearance if super::MOBILE => {
+                &["UI scale", "Text size", "Primary color", "Animations"]
+            }
             Section::Appearance => &[
                 "Acrylic window",
                 "Window opacity",
@@ -456,6 +446,7 @@ impl Workspace {
         let dynamic: Vec<String> = match section {
             Section::Devices => (self.devices.iter())
                 .map(|device| device.remote.name.clone())
+                .chain(self.guests().map(|guest| guest.name.clone()))
                 .collect(),
             Section::Agents => (self.agents.iter())
                 .map(|agent| crate::agents::name(&agent.harness))
@@ -474,7 +465,6 @@ impl Workspace {
     pub(super) fn render_settings_nav(
         &self,
         section: Section,
-        palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
@@ -499,7 +489,7 @@ impl Workspace {
                 motion::row(phase, nav)
             })
             .collect();
-        let field = search(&self.settings_filter, palette, window, cx);
+        let field = menu::search(&self.settings_filter, window, cx);
 
         v_flex()
             .flex_1()
@@ -555,6 +545,7 @@ impl Workspace {
                 })
                 .child(
                     ColorPicker::new(&self.accent)
+                        .xsmall()
                         .featured_colors(ACCENTS.iter().map(|hex| rgb(*hex).into()).collect())
                         .p(px(2.))
                         .rounded(px(8.))
@@ -615,7 +606,7 @@ impl Workspace {
             ))
             .child(group(
                 "appearance-noise",
-                filter.any(&["Noise", "Noise level"]),
+                !super::MOBILE && filter.any(&["Noise", "Noise level"]),
                 palette,
                 grain,
                 window,
@@ -698,7 +689,7 @@ impl Workspace {
                             let view = view.clone();
                             let picked = harness.clone();
                             menu.item(
-                                PopupMenuItem::new(crate::agents::name(harness))
+                                menu::item(crate::agents::name(harness))
                                     .checked(*harness == current)
                                     .on_click(move |_, window, cx| {
                                         let picked = picked.clone();
@@ -910,23 +901,6 @@ pub(super) fn group(
     reveal(format!("group/{key}"), open, body, window, cx)
 }
 
-pub(super) fn search(
-    state: &Entity<InputState>,
-    palette: &Palette,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let muted = palette.muted;
-
-    menu::editable(state).child(menu::input(state, window, cx, |input| {
-        input
-            .rounded_lg()
-            .px_2()
-            .prefix(Icon::new(IconName::Search).size_4().text_color(muted))
-            .cleanable(true)
-    }))
-}
-
 pub(super) fn failure(
     id: &'static str,
     error: Option<SharedString>,
@@ -947,12 +921,7 @@ pub(super) fn failure(
 }
 
 pub(super) fn card(palette: &Palette, body: impl IntoElement) -> gpui_kit::Div {
-    div()
-        .px_3p5()
-        .rounded_lg()
-        .border_1()
-        .border_color(palette.selected)
-        .bg(palette.hover)
+    style::card(palette)
         .overflow_hidden()
         .child(div().mt(px(-1.)).child(body))
 }

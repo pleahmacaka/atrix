@@ -9,12 +9,13 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 pub async fn list(harness: String) -> anyhow::Result<String> {
-    let listed = tokio::task::spawn_blocking(move || read(&harness)).await?;
+    let detected = match detected(&harness).await {
+        Ok(detected) => detected,
+        Err(error) => return Ok(format!("{FAILED}{error}")),
+    };
+    let files = tokio::task::spawn_blocking(move || read(&detected)).await?;
 
-    Ok(match listed {
-        Ok(files) => serde_json::to_string(&files)?,
-        Err(error) => format!("{FAILED}{error}"),
-    })
+    Ok(serde_json::to_string(&files)?)
 }
 
 pub async fn save<S>(
@@ -33,7 +34,12 @@ where
             None => anyhow::bail!("the editor left before sending the file"),
         }
     };
-    let saved = tokio::task::spawn_blocking(move || store(&harness, &path, &sent)).await?;
+    let saved = match detected(&harness).await {
+        Ok(detected) => {
+            tokio::task::spawn_blocking(move || store(&detected, &harness, &path, &sent)).await?
+        }
+        Err(error) => Err(error),
+    };
 
     Ok(match saved {
         Ok(()) => "ok".to_owned(),
@@ -41,8 +47,9 @@ where
     })
 }
 
-fn read(harness: &str) -> anyhow::Result<Vec<ConfigFile>> {
-    Ok(known(harness)?
+fn read(detected: &tackroom::Detected) -> Vec<ConfigFile> {
+    detected
+        .config_files()
         .into_iter()
         .map(|file| ConfigFile {
             content: file
@@ -52,11 +59,17 @@ fn read(harness: &str) -> anyhow::Result<Vec<ConfigFile>> {
             path: file.path.to_string_lossy().into_owned(),
             format: format(file.format),
         })
-        .collect())
+        .collect()
 }
 
-fn store(harness: &str, path: &str, sent: &ConfigSave) -> anyhow::Result<()> {
-    let file = known(harness)?
+fn store(
+    detected: &tackroom::Detected,
+    harness: &str,
+    path: &str,
+    sent: &ConfigSave,
+) -> anyhow::Result<()> {
+    let file = detected
+        .config_files()
         .into_iter()
         .find(|file| file.path == Path::new(path))
         .with_context(|| format!("{path} is not a {harness} settings file. Reopen the page."))?;
@@ -73,18 +86,14 @@ fn store(harness: &str, path: &str, sent: &ConfigSave) -> anyhow::Result<()> {
     write(&file.path, format(file.format), &sent.content)
 }
 
-fn known(harness: &str) -> anyhow::Result<Vec<tackroom::ConfigFile>> {
+async fn detected(harness: &str) -> anyhow::Result<tackroom::Detected> {
+    let found = crate::agents::find(harness).await;
     if tackroom::split(harness).1.is_some() {
-        return Ok(crate::profiles::detect(harness)?.config_files());
+        return found;
     }
-    let found = tackroom::harness(harness)
-        .with_context(|| format!("{harness} is unknown. Update Atrix."))?;
-    let detected = tackroom::scan([found])
-        .into_iter()
-        .find(|detected| detected.acp_command().is_some())
-        .with_context(|| format!("{harness} is not installed. Install it first."))?;
+    tackroom::harness(harness).with_context(|| format!("{harness} is unknown. Update Atrix."))?;
 
-    Ok(detected.config_files())
+    found.with_context(|| format!("{harness} is not installed. Install it first."))
 }
 
 fn format(format: tackroom::ConfigFormat) -> ConfigFormat {

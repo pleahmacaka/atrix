@@ -1,8 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use jiff::Timestamp;
+use gpui_kit::App;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+
+use crate::{Profile, disk};
+
+const KEPT: SignedDuration = SignedDuration::from_hours(90 * 24);
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Seen {
@@ -17,18 +22,19 @@ pub struct Seen {
 }
 
 impl Seen {
-    pub fn load(dir: Option<&PathBuf>) -> Self {
+    pub fn load(cx: &App) -> Self {
+        let dir = cx.global::<Profile>().data_dir.as_ref();
         let path = dir.map(|dir| dir.join("seen.json"));
-        let mut seen: Self = path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut seen: Self = path.as_deref().and_then(disk::read).unwrap_or_default();
         seen.path = path;
 
-        if seen.since.is_none() {
-            seen.since = Some(Timestamp::now());
-            seen.save();
+        let now = Timestamp::now();
+        let oldest = now - KEPT;
+        let fresh = seen.since.is_none();
+        seen.since = Some(seen.since.map_or(now, |since| since.max(oldest)));
+        seen.sessions.retain(|_, last| *last > oldest);
+        if fresh {
+            seen.save(cx);
         }
 
         seen
@@ -49,36 +55,31 @@ impl Seen {
         self.revision
     }
 
-    pub fn mark(&mut self, key: String) {
+    pub fn mark(&mut self, key: String, updated_at: Option<&str>, cx: &App) {
+        if self.unread(&key, updated_at) {
+            self.revision += 1;
+        }
         self.sessions.insert(key, Timestamp::now());
-        self.revision += 1;
-        self.save();
+        self.save(cx);
     }
 
     pub fn pinned(&self) -> &[String] {
         &self.pinned
     }
 
-    pub fn toggle_pin(&mut self, key: String) {
+    pub fn toggle_pin(&mut self, key: String, cx: &App) {
         if let Some(at) = self.pinned.iter().position(|pinned| *pinned == key) {
             self.pinned.remove(at);
         } else {
             self.pinned.push(key);
         }
         self.revision += 1;
-        self.save();
+        self.save(cx);
     }
 
-    fn save(&self) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(path, serde_json::to_string(self).unwrap_or_default()));
-        if let Err(error) = written {
-            log::warn!("cannot save read state: {error}");
+    fn save(&self, cx: &App) {
+        if let Some(path) = &self.path {
+            disk::later(path.clone(), self, cx);
         }
     }
 }

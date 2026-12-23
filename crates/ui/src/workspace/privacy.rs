@@ -1,17 +1,17 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{self, InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, AnyElement, App, Context, Div, Entity, Hsla, ObjectFit, SharedString,
-    Stateful, Subscription, Window, div, img, rems,
+    Anchor, AnyElement, App, Context, Div, Entity, Hsla, SharedString, Stateful, Subscription,
+    Window, div, rems,
 };
 
 use super::MOBILE;
 use super::preferences::{Filter, child_row, failure, group, nest, row};
+use crate::grain::grain;
 use crate::menu::{self, Dropdown};
 use crate::motion;
 use crate::privacy;
@@ -53,6 +53,12 @@ pub(super) fn veil(
         a: 1.,
         ..palette.panel
     };
+    let shown = motion::presence(
+        SharedString::from(format!("{id}/cover")),
+        (on && !hovered).then_some(()),
+        window,
+        cx,
+    );
 
     div()
         .id(id)
@@ -60,7 +66,7 @@ pub(super) fn veil(
         .size_full()
         .on_hover(track)
         .child(content)
-        .child(
+        .children(shown.last().map(|phase| {
             div()
                 .absolute()
                 .inset_0()
@@ -68,25 +74,14 @@ pub(super) fn veil(
                 .items_center()
                 .justify_center()
                 .bg(cover)
-                .child(
-                    img(super::noise())
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.12),
-                )
+                .opacity(phase.level)
+                .child(grain(0.12))
                 .child(
                     Icon::new(IconName::EyeOff)
                         .size_6()
                         .text_color(palette.muted),
                 )
-                .with_spring(
-                    SharedString::from(format!("{id}/cover")),
-                    motion::spring(on && !hovered),
-                    |cover, phase| cover.opacity(phase.0.clamp(0., 1.)),
-                ),
-        )
+        }))
 }
 
 pub(super) fn section(window: &mut Window, cx: &mut App) -> AnyElement {
@@ -131,12 +126,25 @@ impl PrivacySettings {
             return;
         }
 
-        let Some(hash) = privacy::hash(&pin) else {
+        let hashed = cx.background_spawn(async move { privacy::hash(&pin) });
+        cx.spawn_in(window, async move |this, cx| {
+            let hash = hashed.await;
+            let _ = this.update_in(cx, |this, window, cx| this.keep(hash, window, cx));
+        })
+        .detach();
+    }
+
+    fn keep(&mut self, hash: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
+        if hash.is_none() {
             self.failed = true;
             cx.notify();
             return;
-        };
-        Settings::change(window, cx, |settings| settings.pin = Some(hash));
+        }
+
+        Settings::change(window, cx, |settings| settings.pin = hash);
         self.close(window, cx);
     }
 
@@ -323,7 +331,7 @@ fn picker<T: Choice, L: Into<SharedString> + Clone + 'static>(
             choices.iter().fold(menu, |menu, (value, label)| {
                 let value = *value;
                 menu.item(
-                    PopupMenuItem::new(label.clone())
+                    menu::item(label.clone())
                         .checked(value == current)
                         .on_click(move |_, window, cx| {
                             Settings::change(window, cx, |settings| value.apply(settings));

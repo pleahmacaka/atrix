@@ -2,13 +2,12 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, Window, div};
 
-use super::{Workspace, preferences};
+use super::{Workspace, line, preferences};
 use crate::inbox::{Inbox, Item, Kind, Progress, State};
 use crate::settings::Settings;
 use crate::style::Palette;
@@ -119,12 +118,7 @@ impl Workspace {
         let (muted, danger) = (palette.muted, palette.danger);
         let status = motion::slot(shown, |(upgrade, check)| {
             let note = |text: &'static str| div().text_sm().text_color(muted).child(text);
-            let busy = |text: &'static str| {
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(ShimmerText::new(text))
-            };
+            let busy = |text: &'static str| motion::pulse("version-busy", note(text), window);
             let button = |id: &'static str, label: SharedString| {
                 Button::new(id).small().label(label).cursor_pointer()
             };
@@ -205,8 +199,13 @@ impl Workspace {
         let banners = motion::presence_by("upgrade", current, window, cx);
 
         (!banners.is_empty()).then(|| {
-            motion::band(banners, |upgrade| self.render_banner(upgrade, window, cx))
-                .into_any_element()
+            motion::band(banners, |upgrade| {
+                div()
+                    .pb_2()
+                    .child(self.render_banner(upgrade, window, cx))
+                    .into_any_element()
+            })
+            .into_any_element()
         })
     }
 
@@ -249,23 +248,20 @@ impl Workspace {
             motion::presence("upgrade-text", Some((text, installing)), window, cx),
             |(text, installing)| {
                 if *installing {
-                    ShimmerText::new(text.clone()).into_any_element()
+                    motion::pulse("upgrade-busy", div().child(text.clone()), window)
                 } else {
                     div().child(text.clone()).into_any_element()
                 }
             },
         );
-        let banner = h_flex()
-            .id("upgrade")
-            .gap_2()
-            .px_3()
+        let banner = line::columns(h_flex().id("upgrade"))
             .h_8()
             .rounded_lg()
             .bg(accent.opacity(0.16))
             .text_sm()
             .text_color(accent.blend(palette.text.opacity(0.45)))
-            .when(super::MOBILE, |banner| banner.h_11().mb_2().text_base())
-            .child(Icon::new(IconName::ArrowDown).size_3p5())
+            .when(super::MOBILE, |banner| banner.h_11().text_base())
+            .child(line::icon(Icon::new(IconName::ArrowDown).size_3p5()))
             .child(label)
             .when(clickable, |banner| {
                 banner

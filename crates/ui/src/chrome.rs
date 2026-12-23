@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, EntityId, Global, Hsla, Pixels, Window, WindowControlArea, div, px,
+    AnyElement, App, Div, EntityId, Global, Hsla, Pixels, Window, WindowControlArea, div, px,
 };
 
 use crate::motion;
@@ -34,6 +34,11 @@ pub fn merged(cx: &App) -> bool {
 
 pub fn drag<E: InteractiveElement>(element: E) -> E {
     element.window_control_area(WindowControlArea::Drag)
+}
+
+// gpui drops the drag area of a reused `.cached()` view, so the strip lies behind the page instead
+pub fn strip() -> Div {
+    drag(div().absolute().top_0().left_0().right_0().h(px(LIP + ROW)))
 }
 
 pub fn controls(window: &mut Window, cx: &mut App) -> AnyElement {

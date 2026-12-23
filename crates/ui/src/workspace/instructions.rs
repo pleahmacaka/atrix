@@ -9,6 +9,7 @@ use super::MOBILE;
 use super::preferences::{label, reveal};
 use crate::motion;
 use crate::settings::Settings;
+use crate::style::{self, Palette};
 use crate::voice::call::INSTRUCTION;
 
 pub(super) const TITLES: [&str; 2] = ["Chat room", "Voice call"];
@@ -155,7 +156,8 @@ impl Render for Instructions {
         let voice = !MOBILE && Settings::get(cx).voice;
         let call = self.render_field(Field::Call, window, cx);
 
-        v_flex()
+        style::card(&Palette::of(cx))
+            .pt_2()
             .child(self.render_field(Field::Room, window, cx))
             .child(reveal("instructions-call", voice, call, window, cx))
     }

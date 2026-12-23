@@ -6,13 +6,14 @@ mod room;
 mod speech;
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigSelectOptions,
 };
-use atrix_client::history::{self, SessionUri};
+use atrix_client::history::{self, Log, SessionUri};
 use atrix_client::{Member, Remote, SessionEntry};
 use atrix_ui::Settings;
 use atrix_ui::notes::Actor;
@@ -53,17 +54,15 @@ pub async fn serve(port: u16, token: String, dir: PathBuf) -> anyhow::Result<()>
         tools += Atrix::note_router();
     }
 
-    let mut atrix = Atrix {
+    let atrix = Atrix {
         host,
         notes: atrix_ui::notes::root(&dir),
         home: dir.clone(),
         mcp: settings.atrix_mcp,
         remembered: settings.options,
+        scanned: Arc::default(),
         tools,
     };
-    if !atrix.can_transcribe().await {
-        atrix.tools.remove_route("transcribe");
-    }
 
     atrix
         .serve(rmcp::transport::stdio())
@@ -81,6 +80,7 @@ struct Atrix {
     home: PathBuf,
     mcp: bool,
     remembered: std::collections::BTreeMap<String, Vec<SessionConfigOption>>,
+    scanned: Arc<Mutex<assets::Scanned>>,
     tools: ToolRouter<Self>,
 }
 
@@ -394,19 +394,13 @@ impl Atrix {
     ) -> Result<String, String> {
         let (remote, session) = self.locate(args).await?;
         let entry = self.find(&remote, &session.harness, &session.id).await?;
-        let log = history::load(&remote, &entry, self.attach())
+        let running = room::resume(&remote, &entry, self.attach())
             .await
-            .map_err(fail("check the device with list_devices"))?;
-        if log.agents.is_empty() {
-            return Err(
-                "The agent did not start; check the harness with list_harnesses and retry."
-                    .to_owned(),
-            );
-        }
+            .map_err(fail("check the harness with list_harnesses and retry"))?;
 
         let mut result = summary(&remote, &entry);
         result["open"] = true.into();
-        result["running"] = log.running.into();
+        result["running"] = running.into();
 
         json(&result)
     }
@@ -450,9 +444,17 @@ impl Atrix {
     )]
     async fn read_session(&self, Parameters(args): Parameters<ReadArgs>) -> Result<String, String> {
         let (remote, session) = self.locate(args.session).await?;
-        let log = history::load(&remote, &session, self.attach())
-            .await
-            .map_err(fail("check the session with get_session"))?;
+        let written = if room::borrowed(&remote, &session).await {
+            history::read(&remote, &session, u64::MAX)
+                .await
+                .map_err(fail("check the device with list_devices"))?
+        } else {
+            None
+        };
+        let log = match written.filter(|log| !log.lines.is_empty()) {
+            Some(log) => log,
+            None => self.peek(&remote, &session).await?,
+        };
         let limit = args.max_chars.unwrap_or(READ_LIMIT).clamp(1, READ_MAX);
         let window = log.window(args.turns, args.before, limit);
 
@@ -487,9 +489,7 @@ impl Atrix {
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<String, String> {
         let (remote, session) = self.locate(args).await?;
-        let log = history::load(&remote, &session, self.attach())
-            .await
-            .map_err(fail("check the session with get_session"))?;
+        let log = self.peek(&remote, &session).await?;
 
         json(&log.options.iter().map(describe_option).collect::<Vec<_>>())
     }
@@ -503,13 +503,20 @@ impl Atrix {
     ) -> Result<String, String> {
         let remote = self.device(args.device.as_deref()).await?;
         let session = entry(args.harness, args.id);
+        let borrowed = room::borrowed(&remote, &session).await;
         let log = history::load(&remote, &session, self.attach())
             .await
             .map_err(fail("check the session with get_session"))?;
-        let (option, value) = pick(&log.options, &args.option, &args.value)?;
-        let options = room::configure(&remote, &session, option, value)
-            .await
-            .map_err(fail("check the value with list_session_options and retry"))?;
+        let changed = match pick(&log.options, &args.option, &args.value) {
+            Ok((option, value)) => room::configure(&remote, &session, option, value)
+                .await
+                .map_err(fail("check the value with list_session_options and retry")),
+            Err(error) => Err(error),
+        };
+        if borrowed {
+            room::give_back(&remote, &session, &log).await;
+        }
+        let options = changed?;
 
         json(&options.iter().map(describe_option).collect::<Vec<_>>())
     }
@@ -582,6 +589,18 @@ impl Atrix {
         self.mcp.then_some(true)
     }
 
+    async fn peek(&self, remote: &Remote, session: &SessionEntry) -> Result<Log, String> {
+        let borrowed = room::borrowed(remote, session).await;
+        let log = history::load(remote, session, self.attach())
+            .await
+            .map_err(fail("check the session with get_session"))?;
+        if borrowed {
+            room::give_back(remote, session, &log).await;
+        }
+
+        Ok(log)
+    }
+
     async fn actor(&self) -> Actor {
         let mut harness = std::env::var("ATRIX_HARNESS").unwrap_or_else(|_| "agent".to_owned());
         let mut model = None;
@@ -589,10 +608,15 @@ impl Atrix {
         if let Ok(room) = std::env::var("ATRIX_ROOM")
             && let Ok(Some((serving, id))) = self.host.room(&room).await
         {
-            model = history::load(&self.host, &entry(serving.clone(), id), None)
-                .await
-                .ok()
-                .and_then(|log| model_of(&log.options));
+            let session = entry(serving.clone(), id);
+            let status = self.host.status(&session).await.ok().flatten();
+            model = match status.and_then(|status| model_of(&status.options)) {
+                Some(model) => Some(model),
+                None => history::load(&self.host, &session, None)
+                    .await
+                    .ok()
+                    .and_then(|log| model_of(&log.options)),
+            };
             harness = serving;
         }
 
@@ -660,11 +684,9 @@ impl Atrix {
 
     async fn find(&self, remote: &Remote, harness: &str, id: &str) -> Result<SessionEntry, String> {
         remote
-            .sessions()
+            .entry(harness, id)
             .await
             .map_err(fail("check the device with list_devices"))?
-            .into_iter()
-            .find(|entry| entry.harness == harness && entry.id == id)
             .ok_or_else(|| {
                 format!(
                     "No {harness} session {id} is on {}; find it with find_sessions.",

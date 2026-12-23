@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
-use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{self, Input, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::{Popover, PopoverState};
+use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, Animation, AnimationExt, AnyView, App, Bounds, ClipboardItem, Context, DismissEvent,
@@ -20,6 +20,9 @@ use gpui_kit::{
 
 use crate::motion;
 use crate::style::Palette;
+use crate::touch::MOBILE;
+
+pub const ROW: f32 = 40.;
 
 pub fn input(
     state: &Entity<InputState>,
@@ -42,6 +45,28 @@ pub fn input(
             ))
         },
     )
+}
+
+pub fn item(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    if !MOBILE {
+        return PopupMenuItem::new(label);
+    }
+
+    PopupMenuItem::element(move |_, _| h_flex().h(px(ROW)).child(label.clone()))
+}
+
+pub fn search(state: &Entity<InputState>, window: &Window, cx: &App) -> impl IntoElement + use<> {
+    let muted = Palette::of(cx).muted;
+
+    editable(state).child(input(state, window, cx, |input| {
+        input
+            .rounded_lg()
+            .px_2()
+            .when(MOBILE, |input| input.large().rounded_xl().px_3())
+            .prefix(Icon::new(IconName::Search).size_4().text_color(muted))
+            .cleanable(true)
+    }))
 }
 
 pub fn field(
@@ -194,6 +219,13 @@ pub fn copy_message(
     move |popup, _, _| popup.item(copy("Copy message", IconName::Copy, text.clone()))
 }
 
+pub fn danger(label: &'static str, icon: IconName) -> PopupMenuItem {
+    let danger = Palette::new(None).danger;
+
+    PopupMenuItem::element(move |_, _| div().text_color(danger).child(label))
+        .icon(Icon::new(icon).text_color(danger))
+}
+
 type Open = Rc<dyn Fn(&mut Window, &mut Context<PopoverState>) -> AnyView>;
 
 pub trait Dropdown: Selectable + InteractiveElement + IntoElement + 'static {
@@ -265,11 +297,6 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Menu<T> {
         let key = SharedString::from(format!("dropdown:{:?}", self.id));
         let opened = window.use_keyed_state(key.clone(), cx, |_, _| Opened::default());
         let reduce = cx.reduce_motion();
-        let below = matches!(
-            self.anchor,
-            Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight
-        );
-        let drift = if below { -motion::LIFT } else { motion::LIFT };
         let ghost = opened.update(cx, |opened, _| {
             if opened
                 .ghost
@@ -324,7 +351,7 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Menu<T> {
                     .with_animation(
                         "menu-enter",
                         Animation::new(motion::ENTER).with_easing(ease_out_quint()),
-                        move |surface, delta| surface.opacity(delta).top(px(drift * (1. - delta))),
+                        |surface, delta| surface.opacity(delta),
                     )
             });
 
@@ -339,7 +366,6 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Menu<T> {
                         .w(bounds.size.width)
                         .h(bounds.size.height)
                         .opacity(level)
-                        .top(px(drift * (1. - level)))
                         .child(menu)
                         .child(div().absolute().inset_0().occlude()),
                 ),

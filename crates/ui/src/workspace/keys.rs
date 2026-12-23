@@ -96,6 +96,8 @@ impl Workspace {
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
         self.peek = false;
+        self.peek_inside = false;
+        self.peek_grace = None;
         cx.notify();
     }
 

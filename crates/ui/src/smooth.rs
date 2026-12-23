@@ -33,6 +33,8 @@ static BAND: AtomicU32 = AtomicU32::new(NO_BAND);
 
 const NO_BAND: u32 = u32::MAX;
 
+static DEPTH: AtomicU32 = AtomicU32::new(0);
+
 pub fn ease(pending: Pixels, elapsed: f32) -> Pixels {
     if pending.abs() < px(SNAP) {
         pending
@@ -321,8 +323,10 @@ impl<E: Element> Element for Scroll<E> {
     ) {
         let band = if self.surface.a < 1. { EDGE } else { 0. };
         let outer = BAND.swap(band.to_bits(), Ordering::Relaxed);
+        let nested = DEPTH.fetch_add(1, Ordering::Relaxed) > 0;
         self.element
             .paint(id, inspector_id, bounds, layout, inner, window, cx);
+        DEPTH.fetch_sub(1, Ordering::Relaxed);
         BAND.store(outer, Ordering::Relaxed);
 
         let offset = self.track.offset();
@@ -375,6 +379,15 @@ impl<E: Element> Element for Scroll<E> {
                 return;
             }
             let delta = line * -lines.y;
+            let reached = track.offset() + pending.get();
+            let room = if delta > px(0.) {
+                track.max() - reached
+            } else {
+                reached
+            };
+            if nested && room < px(0.5) {
+                return;
+            }
             if lines.y.fract() == 0. {
                 pending.set(track.room(pending.get() + delta));
             } else {

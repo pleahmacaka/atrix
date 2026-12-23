@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::ContentBlock;
 use atrix_client::history::SessionUri;
@@ -126,7 +127,7 @@ impl Chat {
 
     pub(super) fn blocks_of(&mut self, attachment: Attachment, cx: &App) -> Vec<ContentBlock> {
         let Some(uri) = mention::uri_of(&attachment.block) else {
-            return vec![attachment.block];
+            return vec![Arc::unwrap_or_clone(attachment.block)];
         };
 
         let excerpt = self
@@ -138,7 +139,7 @@ impl Chat {
         let device = self.remote.id.to_string();
         let embeds = self.entry.embeds || mention::embeds(&device, &self.entry.harness, cx);
 
-        mention::blocks(attachment.block, &excerpt, embeds)
+        mention::blocks(Arc::unwrap_or_clone(attachment.block), &excerpt, embeds)
     }
 
     pub(super) fn render_mentions(
@@ -153,13 +154,6 @@ impl Chat {
             Vec::new()
         };
 
-        mention::render(
-            &self.mentions.suggest,
-            hits,
-            self.inset(),
-            window,
-            cx,
-            Self::mention,
-        )
+        mention::render(&self.mentions.suggest, hits, window, cx, Self::mention)
     }
 }

@@ -4,11 +4,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, Size, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, WeakEntity, Window, div, px, rems};
 
-use super::Compose;
+use super::{Compose, working};
 use crate::style::Palette;
 use crate::workspace::MOBILE;
 use crate::{menu, motion, spawn};
@@ -478,7 +478,7 @@ impl Compose {
             ),
             Some(Panel::HostKey(fingerprint)) => (
                 "Unknown host key",
-                self.render_host_key(fingerprint, busy, cx),
+                self.render_host_key(fingerprint, busy, window, cx),
             ),
             Some(Panel::Passphrase(key)) => {
                 ("Unlock key", self.render_passphrase(key, busy, window, cx))
@@ -510,10 +510,18 @@ impl Compose {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let label = if editing { "Save" } else { "Add" };
         let save = Button::new("ssh-add")
             .primary()
-            .label(if editing { "Save" } else { "Add" })
-            .loading(busy)
+            .accessibility_label(label)
+            .child(working(
+                "ssh-add-busy",
+                label,
+                busy,
+                Size::Small,
+                window,
+                cx,
+            ))
             .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.save_workspace(cx)));
@@ -541,14 +549,27 @@ impl Compose {
             .into_any_element()
     }
 
-    fn render_host_key(&self, fingerprint: &str, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_host_key(
+        &self,
+        fingerprint: &str,
+        busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = Palette::of(cx);
         let always = fingerprint.to_owned();
         let once = fingerprint.to_owned();
         let trust = Button::new("ssh-trust")
             .primary()
-            .label("Trust")
-            .loading(busy)
+            .accessibility_label("Trust")
+            .child(working(
+                "ssh-trust-busy",
+                "Trust",
+                busy,
+                Size::Small,
+                window,
+                cx,
+            ))
             .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.trust(always.clone(), true, cx)));
@@ -596,8 +617,15 @@ impl Compose {
         let name = key.rsplit(['/', '\\']).next().unwrap_or(key).to_owned();
         let unlock = Button::new("ssh-unlock")
             .primary()
-            .label("Unlock")
-            .loading(busy)
+            .accessibility_label("Unlock")
+            .child(working(
+                "ssh-unlock-busy",
+                "Unlock",
+                busy,
+                Size::Small,
+                window,
+                cx,
+            ))
             .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx)));

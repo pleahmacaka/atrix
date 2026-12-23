@@ -31,14 +31,28 @@ impl Body {
 
     pub fn adopt(&mut self, text: &str) {
         let (lead, parts, tail) = split(text);
-        let mut old = std::mem::take(&mut self.blocks);
+        let mut old: Vec<_> = (std::mem::take(&mut self.blocks).into_iter())
+            .map(Some)
+            .collect();
+        let mut kept: Vec<Option<u64>> = (parts.iter())
+            .map(|(text, _)| {
+                let same = |block: &Option<Block>| {
+                    (block.as_ref()).is_some_and(|block| block.text == *text)
+                };
+                let at = old.iter().position(same)?;
+
+                old[at].take().map(|block| block.id)
+            })
+            .collect();
+        for (id, block) in kept.iter_mut().zip(&mut old) {
+            if id.is_none() {
+                *id = block.take().map(|block| block.id);
+            }
+        }
         let mut blocks = Vec::with_capacity(parts.len());
 
-        for (text, gap) in parts {
-            let id = match old.iter().position(|block| block.text == text) {
-                Some(at) => old.remove(at).id,
-                None => self.fresh(),
-            };
+        for ((text, gap), id) in parts.into_iter().zip(kept) {
+            let id = id.unwrap_or_else(|| self.fresh());
             blocks.push(Block { id, text, gap });
         }
 

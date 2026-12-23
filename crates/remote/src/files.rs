@@ -1,6 +1,7 @@
 use russh_sftp::client::fs::Metadata;
 use russh_sftp::protocol::FileAttributes;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 
 use crate::Session;
 use crate::args;
@@ -15,6 +16,21 @@ const LINE_MAX: usize = 2000;
 const LIST_MAX: usize = 1000;
 
 pub async fn resolve(link: &Link, path: &str) -> Result<String, String> {
+    let path = lexical(link, path)?;
+    linked(link, &path).await?;
+
+    Ok(path)
+}
+
+async fn examine(link: &Link, path: &str) -> Result<(String, Option<Metadata>), String> {
+    let path = lexical(link, path)?;
+    let (linked, meta) = tokio::join!(linked(link, &path), metadata(link, &path));
+    linked?;
+
+    Ok((path, meta))
+}
+
+fn lexical(link: &Link, path: &str) -> Result<String, String> {
     let joined = if path.starts_with('/') {
         path.to_owned()
     } else {
@@ -38,7 +54,11 @@ pub async fn resolve(link: &Link, path: &str) -> Result<String, String> {
         ));
     }
 
-    let mut probe = path.as_str();
+    Ok(path)
+}
+
+async fn linked(link: &Link, path: &str) -> Result<(), String> {
+    let mut probe = path;
     loop {
         if let Ok(real) = link.sftp.canonicalize(probe).await {
             let real = real.to_string();
@@ -56,7 +76,7 @@ pub async fn resolve(link: &Link, path: &str) -> Result<String, String> {
         }
     }
 
-    Ok(path)
+    Ok(())
 }
 
 pub fn inside(root: &str, path: &str) -> bool {
@@ -81,11 +101,13 @@ fn guard(session: &Session, path: &str, meta: &Metadata) -> Result<(), String> {
     }
 }
 
-pub async fn read(link: &Link, session: &mut Session, args: args::Read) -> Result<String, String> {
-    let path = resolve(link, &args.file_path).await?;
-    let meta = metadata(link, &path)
-        .await
-        .ok_or_else(|| format!("{path} does not exist."))?;
+pub async fn read(
+    link: &Link,
+    session: &Mutex<Session>,
+    args: args::Read,
+) -> Result<String, String> {
+    let (path, meta) = examine(link, &args.file_path).await?;
+    let meta = meta.ok_or_else(|| format!("{path} does not exist."))?;
     if meta.is_dir() {
         return Err(format!("{path} is a folder; list it with LS."));
     }
@@ -101,7 +123,7 @@ pub async fn read(link: &Link, session: &mut Session, args: args::Read) -> Resul
         .read(path.as_str())
         .await
         .map_err(|error| format!("Cannot read {path}: {error}."))?;
-    session.read.insert(path.clone(), meta.mtime);
+    (session.lock().await.read).insert(path.clone(), meta.mtime);
 
     if bytes.iter().take(8000).any(|byte| *byte == 0) {
         return Ok(format!("{path} is a binary file of {} bytes.", bytes.len()));
@@ -138,8 +160,7 @@ pub async fn write(
     session: &mut Session,
     args: args::Write,
 ) -> Result<String, String> {
-    let path = resolve(link, &args.file_path).await?;
-    let existing = metadata(link, &path).await;
+    let (path, existing) = examine(link, &args.file_path).await?;
     if let Some(meta) = &existing {
         if meta.is_dir() {
             return Err(format!("{path} is a folder."));
@@ -165,10 +186,8 @@ pub async fn write(
 }
 
 pub async fn edit(link: &Link, session: &mut Session, args: args::Edit) -> Result<String, String> {
-    let path = resolve(link, &args.file_path).await?;
-    let meta = metadata(link, &path)
-        .await
-        .ok_or_else(|| format!("{path} does not exist; create it with Write."))?;
+    let (path, meta) = examine(link, &args.file_path).await?;
+    let meta = meta.ok_or_else(|| format!("{path} does not exist; create it with Write."))?;
     guard(session, &path, &meta)?;
     if args.old_string.is_empty() {
         return Err("old_string is empty; pass the exact text to replace.".to_owned());

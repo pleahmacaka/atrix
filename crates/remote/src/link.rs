@@ -49,14 +49,27 @@ pub struct Output {
     pub timed_out: bool,
 }
 
+const UNREAD_MAX: usize = 1 << 20;
+
+// a Glob lists up to 100000 paths, and Bash reads its exit code from the last line
+const HEAD_MAX: usize = 32 << 20;
+
+const TAIL_MAX: usize = 1 << 20;
+
 #[derive(Default)]
 pub struct Job {
     pub output: Vec<u8>,
-    pub shown: usize,
     pub code: Option<u32>,
     pub signal: Option<String>,
     pub done: bool,
     group: Option<u32>,
+}
+
+impl Job {
+    fn push(&mut self, data: &[u8]) {
+        let room = UNREAD_MAX.saturating_sub(self.output.len());
+        self.output.extend_from_slice(&data[..data.len().min(room)]);
+    }
 }
 
 pub struct Check {
@@ -417,11 +430,11 @@ impl Link {
                         header.extend_from_slice(&data);
                         if header.contains(&b'\n') {
                             job.group = take_group(&mut header);
-                            job.output.append(&mut header);
+                            job.push(&header);
                         }
                     }
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        job.output.extend_from_slice(&data);
+                        job.push(&data);
                     }
                     ChannelMsg::ExitStatus { exit_status } => job.code = Some(exit_status),
                     ChannelMsg::ExitSignal { signal_name, .. } => {
@@ -521,10 +534,17 @@ const GROUP: &str =
 
 fn collect(output: &mut Output, message: ChannelMsg) {
     match message {
-        ChannelMsg::Data { data } => output.stdout.extend_from_slice(&data),
-        ChannelMsg::ExtendedData { data, .. } => output.stderr.extend_from_slice(&data),
+        ChannelMsg::Data { data } => append(&mut output.stdout, &data),
+        ChannelMsg::ExtendedData { data, .. } => append(&mut output.stderr, &data),
         ChannelMsg::ExitStatus { exit_status } => output.code = Some(exit_status),
         _ => {}
+    }
+}
+
+fn append(kept: &mut Vec<u8>, data: &[u8]) {
+    kept.extend_from_slice(data);
+    if kept.len() > HEAD_MAX + 2 * TAIL_MAX {
+        kept.drain(HEAD_MAX..kept.len() - TAIL_MAX);
     }
 }
 

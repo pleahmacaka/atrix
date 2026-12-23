@@ -1,25 +1,29 @@
 use std::path::{Path, PathBuf};
 
+use atrix_client::disk::{persist, stored};
 use atrix_client::{Member, Remote, now};
-use iroh::{EndpointId, SecretKey};
+use iroh::EndpointId;
+use tokio::sync::watch;
 
+#[derive(Clone)]
 pub struct Roster {
     me: EndpointId,
     members: Vec<Member>,
     path: PathBuf,
+    pub changes: watch::Sender<()>,
 }
 
 impl Roster {
-    pub fn load(dir: &Path, me: &Remote) -> Self {
+    pub fn load(dir: &Path, me: &Remote) -> anyhow::Result<Self> {
         let path = dir.join("roster.json");
-        let stored: Option<Vec<Member>> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
+        let stored: Option<Vec<Member>> =
+            stored(&path, |bytes| serde_json::from_slice(bytes).ok())?;
 
         let mut roster = Self {
             me: me.id,
             members: stored.unwrap_or_else(|| legacy(dir)),
             path,
+            changes: watch::Sender::new(()),
         };
         if roster.find(me.id).is_none() {
             roster.members.push(Member {
@@ -33,16 +37,17 @@ impl Roster {
         }
         roster.save();
 
-        roster
+        Ok(roster)
     }
 
     pub fn save(&self) {
-        let written = serde_json::to_string_pretty(&self.members)
+        let written = serde_json::to_vec_pretty(&self.members)
             .map_err(std::io::Error::other)
-            .and_then(|text| std::fs::write(&self.path, text));
+            .and_then(|bytes| persist(&self.path, &bytes));
         if let Err(error) = written {
             log::warn!("cannot save the device list: {error}");
         }
+        self.changes.send_replace(());
     }
 
     pub fn all(&self) -> Vec<Member> {
@@ -91,7 +96,7 @@ impl Roster {
         match self.find_mut(device.id) {
             Some(member) if member.present() => false,
             Some(member) => {
-                member.added = added.added;
+                renew(member);
                 member.trusted = false;
                 true
             }
@@ -99,6 +104,12 @@ impl Roster {
                 self.members.push(added);
                 true
             }
+        }
+    }
+
+    pub fn admit(&mut self, id: EndpointId) {
+        if let Some(member) = self.find_mut(id).filter(|member| !member.present()) {
+            renew(member);
         }
     }
 
@@ -112,11 +123,11 @@ impl Roster {
         }
     }
 
-    pub fn unpair(&mut self, id: EndpointId) -> Option<Remote> {
+    pub fn unpair(&mut self, id: EndpointId) -> Option<Member> {
         let member = self.find_mut(id).filter(|member| member.present())?;
         member.removed = Some(now().max(member.added + 1));
 
-        member.remote()
+        Some(member.clone())
     }
 
     pub fn rename(&mut self, id: EndpointId, name: &str) -> bool {
@@ -130,7 +141,7 @@ impl Roster {
         true
     }
 
-    pub fn adopt(&mut self, incoming: &[Member]) {
+    pub fn adopt(&mut self, from: EndpointId, incoming: &[Member]) {
         let me = self.me;
         let mine = incoming.iter().find(|member| member.id() == Some(me));
 
@@ -139,10 +150,11 @@ impl Roster {
             member.trusted = mine.trusted;
             member.removed = None;
         }
-        self.merge(incoming, true);
+        self.merge(from, incoming, true);
+        self.admit(from);
     }
 
-    pub fn merge(&mut self, incoming: &[Member], from_trusted: bool) -> bool {
+    pub fn merge(&mut self, from: EndpointId, incoming: &[Member], from_trusted: bool) -> bool {
         let mut changed = false;
 
         for theirs in incoming {
@@ -152,28 +164,34 @@ impl Roster {
             let Some(ours) = self.find_mut(id) else {
                 if theirs.present() || from_trusted {
                     let mut member = theirs.clone();
-                    member.trusted &= from_trusted;
+                    if !from_trusted {
+                        member.trusted = false;
+                        member.added = now();
+                    }
                     self.members.push(member);
                     changed = true;
                 }
                 continue;
             };
 
-            if theirs.named > ours.named {
+            if theirs.named > ours.named && (from_trusted || id == from) {
                 ours.name.clone_from(&theirs.name);
                 ours.named = theirs.named;
                 changed = true;
             }
-            if from_trusted && theirs.added > ours.added && theirs.present() {
-                ours.added = theirs.added;
-                changed = true;
+            if !from_trusted {
+                continue;
             }
-            if from_trusted && theirs.trusted && !ours.trusted {
+            if theirs.trusted && !ours.trusted {
                 ours.trusted = true;
                 changed = true;
             }
-            if from_trusted && theirs.removed > ours.removed {
+            if theirs.removed > ours.removed {
                 ours.removed = theirs.removed;
+                changed = true;
+            }
+            if theirs.present() && !ours.present() && theirs.added > ours.added {
+                ours.added = theirs.added;
                 changed = true;
             }
         }
@@ -207,6 +225,10 @@ impl Roster {
     }
 }
 
+fn renew(member: &mut Member) {
+    member.added = now().max(member.removed.map_or(0, |removed| removed + 1));
+}
+
 fn legacy(dir: &Path) -> Vec<Member> {
     let links: Vec<String> = std::fs::read_to_string(dir.join("devices.json"))
         .ok()
@@ -225,20 +247,4 @@ fn legacy(dir: &Path) -> Vec<Member> {
             removed: None,
         })
         .collect()
-}
-
-pub fn secret(dir: &Path) -> anyhow::Result<SecretKey> {
-    let path = dir.join("key");
-
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice())
-    {
-        return Ok(SecretKey::from_bytes(&bytes));
-    }
-
-    let key = SecretKey::generate();
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(&path, key.to_bytes())?;
-
-    Ok(key)
 }

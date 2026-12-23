@@ -22,13 +22,15 @@ pub(super) struct Said {
     pub sessions: Vec<(String, SessionUri)>,
 }
 
-thread_local! {
-    static PROSE: RefCell<HashMap<ElementId, Rc<Prose>>> = RefCell::default();
-    static SAID: RefCell<HashMap<usize, Rc<Said>>> = RefCell::default();
+#[derive(Default)]
+pub(super) struct Memo {
+    prose: RefCell<HashMap<ElementId, Rc<Prose>>>,
+    said: RefCell<HashMap<usize, Rc<Said>>>,
 }
 
-pub(super) fn prose(id: &ElementId, text: &str) -> Rc<Prose> {
-    PROSE.with_borrow_mut(|cache| {
+impl Memo {
+    pub fn prose(&self, id: &ElementId, text: &str) -> Rc<Prose> {
+        let mut cache = self.prose.borrow_mut();
         let previous = cache.get(id);
         if let Some(found) = previous.filter(|found| found.source.as_ref() == text) {
             return found.clone();
@@ -60,7 +62,37 @@ pub(super) fn prose(id: &ElementId, text: &str) -> Rc<Prose> {
         cache.insert(id.clone(), made.clone());
 
         made
-    })
+    }
+
+    pub fn said(&self, index: usize, text: &str) -> Rc<Said> {
+        let mut cache = self.said.borrow_mut();
+        if let Some(found) = cache
+            .get(&index)
+            .filter(|found| found.source.as_ref() == text)
+        {
+            return found.clone();
+        }
+
+        let (relay, inner) = match relayed(text) {
+            Some((order, body)) => (Some(order.to_owned()), body),
+            None => (None, text),
+        };
+        let Tidy {
+            body,
+            files,
+            sessions,
+        } = tidy(inner);
+        let made = Rc::new(Said {
+            source: SharedString::from(text.to_owned()),
+            relay,
+            body: SharedString::from(body),
+            files: files.into_iter().map(SharedString::from).collect(),
+            sessions,
+        });
+        cache.insert(index, made.clone());
+
+        made
+    }
 }
 
 fn boundary(text: &str, from: usize) -> Option<usize> {
@@ -107,35 +139,4 @@ fn broken(text: &str) -> String {
     }
 
     out
-}
-
-pub(super) fn said(index: usize, text: &str) -> Rc<Said> {
-    SAID.with_borrow_mut(|cache| {
-        if let Some(found) = cache
-            .get(&index)
-            .filter(|found| found.source.as_ref() == text)
-        {
-            return found.clone();
-        }
-
-        let (relay, inner) = match relayed(text) {
-            Some((order, body)) => (Some(order.to_owned()), body),
-            None => (None, text),
-        };
-        let Tidy {
-            body,
-            files,
-            sessions,
-        } = tidy(inner);
-        let made = Rc::new(Said {
-            source: SharedString::from(text.to_owned()),
-            relay,
-            body: SharedString::from(body),
-            files: files.into_iter().map(SharedString::from).collect(),
-            sessions,
-        });
-        cache.insert(index, made.clone());
-
-        made
-    })
 }

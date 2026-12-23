@@ -97,19 +97,6 @@ impl Atrix {
     }
 }
 
-impl Atrix {
-    pub(super) async fn can_transcribe(&self) -> bool {
-        let Ok(remotes) = self.remotes().await else {
-            return false;
-        };
-
-        route::probe(remotes)
-            .await
-            .iter()
-            .any(|(_, load)| load.allowed)
-    }
-}
-
 fn describe(remote: &Remote, load: Option<&Load>) -> serde_json::Value {
     let mut described = serde_json::json!({
         "id": remote.id.to_string(),

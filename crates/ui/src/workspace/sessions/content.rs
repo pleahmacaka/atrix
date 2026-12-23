@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -7,71 +7,43 @@ use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Icon, StyledExt, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, Pixels, Rems, SharedString, StyleRefinement, WeakEntity,
-    Window, div, px, rems,
+    AnyElement, App, Context, Div, Entity, Pixels, Rems, SharedString, WeakEntity, Window, div,
+    rems,
 };
 
 use super::super::panes::DraggedSession;
-use super::super::{MOBILE, Workspace};
+use super::super::{MOBILE, Workspace, line};
 use super::{Bundle, Row, session_menu};
-use crate::menu;
 use crate::motion;
 use crate::settings::{Group, Settings};
 use crate::style::Palette;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(in crate::workspace) struct Cells {
     pub(super) list: Shelf,
     pub(super) pinned: Shelf,
-    stirred: Rc<Cell<bool>>,
 }
 
-impl Default for Cells {
-    fn default() -> Self {
-        let stirred = Rc::<Cell<bool>>::default();
-
-        Self {
-            list: Shelf::new(&stirred),
-            pinned: Shelf::new(&stirred),
-            stirred,
-        }
-    }
-}
-
-impl Cells {
-    pub(in crate::workspace) fn stirred(&self) -> bool {
-        self.stirred.replace(false)
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Shelf {
     rows: Rc<RefCell<HashMap<SharedString, Entity<RowView>>>>,
-    stirred: Rc<Cell<bool>>,
 }
 
 impl Shelf {
-    fn new(stirred: &Rc<Cell<bool>>) -> Self {
-        Self {
-            rows: Rc::default(),
-            stirred: stirred.clone(),
-        }
-    }
-
+    // never `.cached()` a row: the sidebar is cached too, and gpui panics on a nested cache that skipped a frame
     pub(super) fn cell(
         &self,
         key: &SharedString,
         rows: &Rc<Vec<Row>>,
         index: usize,
         view: &WeakEntity<Workspace>,
-        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let known = self.rows.borrow().get(key).cloned();
-        let (cell, changed) = match known {
+        let cell = match known {
             Some(cell) => {
-                let changed = cell.update(cx, |cell, _| cell.place(rows, index));
-                (cell, changed)
+                cell.update(cx, |cell, _| cell.place(rows, index));
+                cell
             }
             None => {
                 let cell = cx.new(|_| RowView {
@@ -80,21 +52,12 @@ impl Shelf {
                     index,
                     view: view.clone(),
                 });
-                let stirred = self.stirred.clone();
-                cx.observe(&cell, move |_, _| stirred.set(true)).detach();
                 self.rows.borrow_mut().insert(key.clone(), cell.clone());
-                (cell, true)
+                cell
             }
         };
 
-        let Some(row) = rows.get(index).filter(|_| !changed) else {
-            return cell.into_any_element();
-        };
-        let compact = compact(cx);
-        let height = line(row, compact).to_pixels(window.rem_size()) + gap(compact) * 2.;
-
-        cell.cached(StyleRefinement::default().w_full().h(height))
-            .into_any_element()
+        cell.into_any_element()
     }
 
     pub(super) fn prune<'a>(&self, keys: impl ExactSizeIterator<Item = &'a SharedString>) {
@@ -115,12 +78,9 @@ struct RowView {
 }
 
 impl RowView {
-    fn place(&mut self, rows: &Rc<Vec<Row>>, index: usize) -> bool {
-        let changed = !Rc::ptr_eq(&self.rows, rows) || self.index != index;
+    fn place(&mut self, rows: &Rc<Vec<Row>>, index: usize) {
         self.rows = rows.clone();
         self.index = index;
-
-        changed
     }
 }
 
@@ -135,21 +95,16 @@ impl Render for RowView {
     }
 }
 
-fn compact(cx: &App) -> bool {
-    Settings::get(cx).compact && !MOBILE
+pub(super) fn height(row: &Row, window: &Window, cx: &App) -> Pixels {
+    tall(row, cx).to_pixels(window.rem_size()) + line::margin(cx) * 2.
 }
 
-fn gap(compact: bool) -> Pixels {
-    if compact { px(1.) } else { px(2.) }
-}
+fn tall(row: &Row, cx: &App) -> Rems {
+    let full = line::height(cx);
 
-fn line(row: &Row, compact: bool) -> Rems {
     match row {
-        _ if MOBILE => rems(3.),
-        Row::Group { .. } if compact => rems(1.5),
-        Row::Group { .. } => rems(1.75),
-        _ if compact => rems(1.75),
-        _ => rems(2.),
+        Row::Group { .. } if !MOBILE => rems(full.0 - 0.25),
+        _ => full,
     }
 }
 
@@ -161,8 +116,6 @@ fn render_row(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
-    let compact = compact(cx);
-
     let bundle = match row {
         Row::Session { bundle, .. } => *bundle,
         _ => None,
@@ -192,21 +145,20 @@ fn render_row(
     div()
         .w_full()
         .relative()
-        .py(gap(compact))
+        .py(line::margin(cx))
         .child(frame)
-        .child(row_content(key, row, compact, palette, view, window, cx))
+        .child(row_content(key, row, palette, view, window, cx))
 }
 
 fn row_content(
     key: &SharedString,
     row: &Row,
-    compact: bool,
     palette: &Palette,
     view: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let height = line(row, compact);
+    let height = tall(row, cx);
     let (muted, text, hover) = (palette.muted, palette.text, palette.hover);
     let hover_id = SharedString::from(format!("hover/{key}"));
     let menu_id = SharedString::from(format!("menu/{key}"));
@@ -215,11 +167,16 @@ fn row_content(
         Row::Group {
             icon,
             name,
-            link,
             id,
             collapsed,
+            offline,
         } => {
-            let link = link.clone();
+            let offline = motion::presence(
+                SharedString::from(format!("offline/{key}")),
+                Some(*offline),
+                window,
+                cx,
+            );
             let toggled = id.clone();
             let view = view.clone();
             let names = motion::presence(
@@ -228,16 +185,20 @@ fn row_content(
                 window,
                 cx,
             );
-            let header = h_flex()
-                .id(key.clone())
+            let header = line::columns(h_flex().id(key.clone()))
                 .w_full()
                 .h(height)
-                .px_2()
-                .gap_2()
                 .rounded_lg()
                 .text_xs()
                 .text_color(muted)
-                .child((**icon).clone().size_3p5())
+                .child(line::icon(motion::slot(offline, |offline| {
+                    let icon = if *offline {
+                        Icon::new(IconName::MonitorOff)
+                    } else {
+                        (**icon).clone()
+                    };
+                    icon.size_3p5().into_any_element()
+                })))
                 .child(div().flex_1().min_w_0().child(motion::band(names, |name| {
                     div().truncate().child(name.clone()).into_any_element()
                 })))
@@ -255,39 +216,22 @@ fn row_content(
                         cx.notify();
                     });
                 });
-            let header = motion::hovered(hover_id, header, window, cx, move |header, t| {
-                header.text_color(motion::mix(muted, text, t))
-            });
 
-            div()
-                .id(menu_id)
-                .child(header)
-                .context_menu(move |popup, _, _| match &link {
-                    Some(link) => {
-                        popup.item(menu::copy("Copy device link", IconName::Link, link.clone()))
-                    }
-                    None => popup,
-                })
-                .into_any_element()
+            motion::hovered(hover_id, header, window, cx, move |header, t| {
+                header.text_color(motion::mix(muted, text, t))
+            })
+            .into_any_element()
         }
         Row::Date(label) => h_flex()
             .id(key.clone())
             .w_full()
             .h(height)
-            .when(MOBILE, |row| row.text_base())
-            .px_2p5()
             .items_center()
-            .text_xs()
-            .font_medium()
-            .text_color(muted)
-            .child(div().min_w_0().truncate().child(label.clone()))
+            .child(line::heading(label.clone(), palette))
             .into_any_element(),
-        Row::Note(note) => h_flex()
-            .id(key.clone())
+        Row::Note(note) => line::inset(h_flex().id(key.clone()))
             .w_full()
             .h(height)
-            .when(MOBILE, |row| row.gap_3().text_base())
-            .px_2()
             .text_sm()
             .text_color(muted)
             .child(div().min_w_0().truncate().child(note.clone()))
@@ -335,8 +279,7 @@ fn row_content(
             let dot = palette.unread;
             let live_dot = palette.live;
             let grouped_harness = Settings::get(cx).group == Group::Harness;
-            let harness = crate::assets::logo(&entry.harness)
-                .map_or_else(|| Icon::new(IconName::Bot), |path| Icon::empty().path(path));
+            let harness = crate::agents::glyph(&entry.harness);
             let has_indicators = !live.is_empty() || !dots.is_empty();
             let live_slot = (!live.is_empty()).then(|| {
                 motion::slot(live, move |_| {
@@ -360,18 +303,14 @@ fn row_content(
                 .gap_1p5()
                 .children(live_slot)
                 .children(unread_slot);
-            let row = h_flex()
-                .id(key.clone())
+            let row = line::columns(h_flex().id(key.clone()))
                 .w_full()
-                .gap_2()
-                .px_2p5()
                 .h(height)
-                .when(MOBILE, |row| row.gap_3().text_base())
                 .rounded_lg()
                 .text_sm()
                 .child(motion::highlight(pick, *selected, palette.selected))
                 .when(!grouped_harness, |row| {
-                    row.child(harness.size_3p5().text_color(muted))
+                    row.child(line::icon(harness.size_3p5().text_color(muted)))
                 })
                 .child(
                     div()

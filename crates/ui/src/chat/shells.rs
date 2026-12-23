@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -24,9 +24,8 @@ const TAIL_LINES: usize = 3;
 #[derive(Default)]
 struct Shells {
     open: bool,
-    armed: Option<Instant>,
-    read: Option<Instant>,
     tails: HashMap<String, SharedString>,
+    poll: Option<gpui_kit::Task<()>>,
 }
 
 #[derive(Clone)]
@@ -47,9 +46,6 @@ impl Chat {
         let label = self.transcript.tasks.label();
         let state = window.use_keyed_state("shells", cx, |_, _| Shells::default());
         let open = state.read(cx).open && label.is_some();
-        if open {
-            self.refresh(&state, cx);
-        }
 
         let rows: Vec<(String, Row)> = if open {
             let tails = &state.read(cx).tails;
@@ -79,7 +75,12 @@ impl Chat {
             .child(div().truncate().child(phase.value.clone()))
             .child(motion::chevron("shells-chevron", open))
             .on_click(cx.listener(move |_, _, _, cx| {
-                toggled.update(cx, |shells, _| shells.open = !shells.open);
+                let open = !toggled.read(cx).open;
+                let poll = open.then(|| Self::poll_shells(&toggled, cx));
+                toggled.update(cx, |shells, _| {
+                    shells.open = open;
+                    shells.poll = poll;
+                });
                 cx.notify();
             }));
         let head = motion::hovered("shells-trigger", head, window, cx, move |row, level| {
@@ -109,14 +110,15 @@ impl Chat {
     }
 
     fn row_of(&self, task: &Task, tails: &HashMap<String, SharedString>) -> Row {
-        let command = task.tool.as_ref().and_then(|tool| {
-            self.transcript.items.iter().find_map(|item| match item {
-                Item::Tool { id, title, .. } if id == tool && *title != task.title => {
+        let command = task
+            .tool
+            .as_ref()
+            .and_then(|tool| match self.transcript.tool_of(tool)? {
+                Item::Tool { title, .. } if *title != task.title => {
                     Some(SharedString::from(title.clone()))
                 }
                 _ => None,
-            })
-        });
+            });
 
         Row {
             shell: task.shell,
@@ -127,36 +129,45 @@ impl Chat {
         }
     }
 
-    fn refresh(&self, state: &Entity<Shells>, cx: &mut Context<Self>) {
-        let due = |at: Option<Instant>| at.is_none_or(|at| at.elapsed() >= TICK);
-        let (read, armed) = {
-            let shells = state.read(cx);
-            (due(shells.read), due(shells.armed))
-        };
+    fn outputs(&self) -> Vec<(String, PathBuf)> {
+        if self.remote.local.is_none() {
+            return Vec::new();
+        }
 
-        if read {
-            let tails: HashMap<String, SharedString> = self
-                .transcript
-                .tasks
-                .running()
-                .filter_map(|task| {
-                    let path = task.output.as_deref()?;
-                    Some((task.id.clone(), tail(path)?))
-                })
-                .collect();
-            state.update(cx, |shells, _| {
-                shells.read = Some(Instant::now());
-                shells.tails = tails;
-            });
-        }
-        if armed {
-            state.update(cx, |shells, _| shells.armed = Some(Instant::now()));
-            cx.spawn(async move |this, cx| {
+        self.transcript
+            .tasks
+            .running()
+            .filter_map(|task| Some((task.id.clone(), task.output.clone()?)))
+            .collect()
+    }
+
+    fn poll_shells(state: &Entity<Shells>, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
+        let state = state.downgrade();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let outputs = this.update(cx, |this, _| {
+                    let running = this.transcript.tasks.running().next().is_some();
+                    running.then(|| this.outputs())
+                });
+                let Ok(Some(outputs)) = outputs else {
+                    let _ = state.update(cx, |shells, _| *shells = Shells::default());
+                    break;
+                };
+                let tails = cx.background_executor().spawn(async move {
+                    outputs
+                        .into_iter()
+                        .filter_map(|(id, path)| Some((id, tail(&path)?)))
+                        .collect()
+                });
+                let tails = tails.await;
+                let shown = state.update(cx, |shells, _| shells.tails = tails);
+                if shown.is_err() || this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
                 cx.background_executor().timer(TICK).await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
-        }
+            }
+        })
     }
 }
 

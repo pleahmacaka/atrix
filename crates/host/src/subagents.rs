@@ -1,14 +1,17 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use atrix_client::subagent::{Step, Thread};
 use serde_json::Value;
+use tokio::task::spawn_blocking;
 
-use crate::{Key, search};
+use crate::tail::Tail;
+use crate::{Host, Key};
 
 const STALE: Duration = Duration::from_secs(300);
 
@@ -38,38 +41,111 @@ const SUMMARY_KEYS: [&str; 9] = [
     "prompt",
 ];
 
-pub(crate) async fn serve(key: Key, agent: String, hint: String) -> anyhow::Result<String> {
-    let (harness, session) = key;
-    let thread =
-        tokio::task::spawn_blocking(move || read(&harness, &session, &agent, &hint)).await?;
+type Reader = fn(&mut Fold, &Value);
 
-    Ok(serde_json::to_string(&thread)?)
+#[derive(Default)]
+struct Fold {
+    tail: Tail,
+    thread: Thread,
+    tools: HashMap<String, usize>,
+    handbacks: Vec<String>,
 }
 
-fn read(harness: &str, session: &str, agent: &str, hint: &str) -> Option<Thread> {
-    let (path, name, mut thread) = match tackroom::split(harness).0 {
+type Folds = HashMap<PathBuf, (Instant, Arc<Mutex<Fold>>)>;
+
+static FOLDS: LazyLock<Mutex<Folds>> = LazyLock::new(Default::default);
+
+type Launched = HashMap<(PathBuf, String), (PathBuf, String)>;
+
+static LAUNCHED: LazyLock<Mutex<Launched>> = LazyLock::new(Default::default);
+
+impl Host {
+    pub(crate) async fn subagent(
+        &self,
+        (harness, session): Key,
+        agent: String,
+        hint: String,
+        brief: bool,
+    ) -> anyhow::Result<String> {
+        let kind = tackroom::split(&harness).0.to_owned();
+        let owner = if kind == "codex" { &agent } else { &session };
+        let Some(path) = self.transcript(&harness, owner).await else {
+            return Ok("null".to_owned());
+        };
+        let thread = spawn_blocking(move || read(&kind, path, &agent, &hint, brief)).await?;
+
+        Ok(serde_json::to_string(&thread)?)
+    }
+}
+
+fn read(kind: &str, transcript: PathBuf, agent: &str, hint: &str, brief: bool) -> Option<Thread> {
+    let (path, name, mut thread) = match kind {
         "claude-code" => {
-            let parent = search::transcript(session)?;
-            let (path, name) = claude_file(&parent, agent, hint)?;
+            let (path, name) = claude_file(&transcript, agent, hint)?;
             let info = meta(&path);
-            let mut thread = claude(&lines(&path));
-            thread.kind = info["agentType"].as_str().map(str::to_owned);
-            thread.done |= info["finished"].as_bool() == Some(true)
+            let over = info["finished"].as_bool() == Some(true)
                 || info["stoppedByUser"].as_bool() == Some(true)
-                || idle(&path) > HUSH && notified(&parent, agent);
+                || idle(&path) > STALE;
+            let mut thread = if brief && over {
+                Thread::default()
+            } else {
+                folded(&path, Fold::claude)
+            };
+            thread.kind = info["agentType"].as_str().map(str::to_owned);
+            thread.done |= over || idle(&path) > HUSH && notified(&transcript, agent);
             (path, name, thread)
         }
         "codex" => {
-            let path = search::transcript(agent)?;
-            let thread = codex(&lines(&path));
-            (path, agent.to_owned(), thread)
+            let thread = if brief && idle(&transcript) > STALE {
+                Thread::default()
+            } else {
+                folded(&transcript, Fold::codex)
+            };
+            (transcript, agent.to_owned(), thread)
         }
         _ => return None,
     };
     thread.agent = Some(name);
+    if brief {
+        thread.steps.clear();
+    }
     settle(&mut thread, &path);
 
     Some(thread)
+}
+
+fn folded(path: &Path, reader: Reader) -> Thread {
+    let fold = {
+        let mut folds = crate::lock(&FOLDS);
+        folds.retain(|_, (used, _)| used.elapsed() < STALE);
+        let (used, fold) = folds
+            .entry(path.to_owned())
+            .or_insert_with(|| (Instant::now(), Arc::default()));
+        *used = Instant::now();
+
+        fold.clone()
+    };
+    let mut fold = crate::lock(&fold);
+    let growth = fold.tail.growth(path);
+    if growth.as_ref().is_ok_and(|growth| growth.is_eq()) {
+        return fold.thread.clone();
+    }
+    if growth.is_ok_and(Ordering::is_lt) {
+        *fold = Fold::default();
+    }
+
+    let mut tail = std::mem::take(&mut fold.tail);
+    let read = tail.read(path, u64::MAX, |line| {
+        if let Ok(line) = serde_json::from_slice(line) {
+            reader(&mut fold, &line);
+        }
+    });
+    fold.tail = tail;
+    if let Err(error) = read {
+        log::debug!("cannot read {}: {error}", path.display());
+    }
+
+    fold.thread.clone()
 }
 
 fn meta(transcript: &Path) -> Value {
@@ -77,18 +153,6 @@ fn meta(transcript: &Path) -> Value {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
-}
-
-fn lines(path: &Path) -> Vec<Value> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
-        .collect()
 }
 
 fn settle(thread: &mut Thread, path: &Path) {
@@ -102,13 +166,16 @@ fn settle(thread: &mut Thread, path: &Path) {
         .is_some_and(|idle| idle > STALE);
     thread.done |= quiet;
 
-    let end = if thread.done {
-        modified
-    } else {
-        Some(SystemTime::now())
-    };
+    if !thread.done {
+        // the answer of a quiet thread has to stay the same, or its steps travel again on every poll
+        thread.started = born
+            .and_then(|born| born.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs());
+        return;
+    }
+
     thread.seconds = born
-        .zip(end)
+        .zip(modified)
         .and_then(|(born, end)| end.duration_since(born).ok())
         .map(|took| took.as_secs());
 }
@@ -162,13 +229,25 @@ fn notified(parent: &Path, key: &str) -> bool {
 
 fn claude_file(parent: &Path, key: &str, hint: &str) -> Option<(PathBuf, String)> {
     let dir = parent.with_extension("").join("subagents");
+    let slot = (dir.clone(), key.to_owned());
+    let known = crate::lock(&LAUNCHED).get(&slot).cloned();
+    if let Some(known) = known.filter(|(path, _)| path.is_file()) {
+        return Some(known);
+    }
+    let seen: HashSet<PathBuf> = crate::lock(&LAUNCHED)
+        .iter()
+        .filter(|((parent, _), _)| *parent == dir)
+        .map(|(_, (path, _))| path.clone())
+        .collect();
     let hint = hint.trim();
+    let mut found = None;
     let mut guessed: Option<(SystemTime, PathBuf, String)> = None;
 
     for path in std::fs::read_dir(&dir)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| !seen.contains(path))
     {
         let Some(name) = path
             .file_name()
@@ -182,9 +261,13 @@ fn claude_file(parent: &Path, key: &str, hint: &str) -> Option<(PathBuf, String)
         let launched = meta(&path)["toolUseId"].as_str().map(str::to_owned);
 
         match launched {
-            Some(id) if id == key => return Some((path, name)),
-            Some(_) => continue,
-            None if hint.is_empty() || !opens_with(&path, hint) => continue,
+            Some(id) => {
+                if id == key {
+                    found = Some((path.clone(), name.clone()));
+                }
+                crate::lock(&LAUNCHED).insert((dir.clone(), id), (path, name));
+            }
+            None if found.is_some() || hint.is_empty() || !opens_with(&path, hint) => {}
             None => {
                 let modified = path
                     .metadata()
@@ -197,7 +280,7 @@ fn claude_file(parent: &Path, key: &str, hint: &str) -> Option<(PathBuf, String)
         }
     }
 
-    guessed.map(|(_, path, name)| (path, name))
+    found.or_else(|| guessed.map(|(_, path, name)| (path, name)))
 }
 
 fn opens_with(path: &Path, hint: &str) -> bool {
@@ -223,12 +306,14 @@ fn opens_with(path: &Path, hint: &str) -> bool {
     text.contains(hint)
 }
 
-fn claude(lines: &[Value]) -> Thread {
-    let mut thread = Thread::default();
-    let mut tools: HashMap<String, usize> = HashMap::new();
-    let mut handbacks: Vec<String> = Vec::new();
-
-    for line in lines {
+impl Fold {
+    fn claude(&mut self, line: &Value) {
+        let Self {
+            thread,
+            tools,
+            handbacks,
+            ..
+        } = self;
         let role = line["type"].as_str().unwrap_or_default();
         let content = &line["message"]["content"];
         if line["origin"]["kind"].as_str() == Some("coordinator") {
@@ -236,10 +321,10 @@ fn claude(lines: &[Value]) -> Thread {
                 thread.done = false;
                 thread.steps.push(Step::Relayed(text));
             }
-            continue;
+            return;
         }
         if !matches!(role, "user" | "assistant") || line["isMeta"].as_bool() == Some(true) {
-            continue;
+            return;
         }
 
         if role == "assistant" {
@@ -273,7 +358,7 @@ fn claude(lines: &[Value]) -> Thread {
                     stop,
                     Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
                 );
-            continue;
+            return;
         }
 
         thread.done = false;
@@ -300,14 +385,8 @@ fn claude(lines: &[Value]) -> Thread {
         }
     }
 
-    thread
-}
-
-fn codex(lines: &[Value]) -> Thread {
-    let mut thread = Thread::default();
-    let mut tools: HashMap<String, usize> = HashMap::new();
-
-    for line in lines {
+    fn codex(&mut self, line: &Value) {
+        let Self { thread, tools, .. } = self;
         let payload = &line["payload"];
         let kind = payload["type"].as_str().unwrap_or_default();
         match line["type"].as_str() {
@@ -320,7 +399,7 @@ fn codex(lines: &[Value]) -> Thread {
                 "message" => {
                     let agent = payload["role"].as_str() == Some("assistant");
                     if !agent && payload["role"].as_str() != Some("user") {
-                        continue;
+                        return;
                     }
                     let blocks = payload["content"].as_array().map(Vec::as_slice);
                     for block in blocks.unwrap_or_default() {
@@ -354,8 +433,6 @@ fn codex(lines: &[Value]) -> Thread {
             _ => {}
         }
     }
-
-    thread
 }
 
 fn relayed(text: &str) -> Option<String> {

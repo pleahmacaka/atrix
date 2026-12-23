@@ -1,15 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atrix_client::{Hit, SessionEntry, find_all};
 
 use crate::{SEARCH_LIMIT, SNIPPET_AFTER, SNIPPET_BEFORE};
 
-const WARMERS: usize = 2;
-
-const WARM_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
-
-pub(crate) fn transcripts() -> HashMap<String, PathBuf> {
+fn transcripts() -> HashMap<String, PathBuf> {
     let mut files = HashMap::new();
     let Some(home) = std::env::home_dir() else {
         return files;
@@ -30,8 +27,11 @@ fn collect(dir: &Path, depth: usize, files: &mut HashMap<String, PathBuf>) {
         return;
     };
 
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path.is_dir() {
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let folder = (entry.file_type())
+            .is_ok_and(|kind| kind.is_dir() || kind.is_symlink() && path.is_dir());
+        if folder {
             if depth > 0 {
                 collect(&path, depth - 1, files);
             }
@@ -48,16 +48,8 @@ fn collect(dir: &Path, depth: usize, files: &mut HashMap<String, PathBuf>) {
     }
 }
 
-pub(crate) fn snippet(path: &Path, query: &str) -> Option<String> {
+fn snippet(path: &Path, query: &str) -> Option<String> {
     crate::corpus::find(path, query, |text| around(text, query))
-}
-
-pub(crate) fn warm_later() {
-    tokio::spawn(async {
-        tokio::time::sleep(WARM_AFTER).await;
-        let paths = transcripts().into_values().collect();
-        let _ = tokio::task::spawn_blocking(move || crate::corpus::warm(paths, WARMERS)).await;
-    });
 }
 
 fn around(text: &str, query: &str) -> Option<String> {
@@ -85,78 +77,98 @@ fn around(text: &str, query: &str) -> Option<String> {
     Some(words.join(" "))
 }
 
-pub(crate) fn transcript(id: &str) -> Option<PathBuf> {
+pub(crate) fn transcript(harness: &str, id: &str) -> Option<PathBuf> {
     let home = std::env::home_dir()?;
+    let (default, inner, depth) = match tackroom::split(harness).0 {
+        "claude-code" => (".claude", "projects", 1),
+        "codex" => (".codex", "sessions", 3),
+        _ => return None,
+    };
     let name = format!("{id}.jsonl");
-    let claude = crate::profiles::homes("claude-code", &home, ".claude")
-        .into_iter()
-        .map(|root| (root.join("projects"), 1));
-    let codex = crate::profiles::homes("codex", &home, ".codex")
-        .into_iter()
-        .map(|root| (root.join("sessions"), 3));
 
-    claude
-        .chain(codex)
-        .find_map(|(dir, depth)| find(&dir, &name, depth))
+    crate::profiles::homes(tackroom::split(harness).0, &home, default)
+        .into_iter()
+        .find_map(|root| find(&root.join(inner), &name, depth))
 }
 
 fn find(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
+    let mut folders = Vec::new();
 
-    entries
-        .iter()
-        .find(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|file| file.to_str())
-                    .is_some_and(|file| file.ends_with(name))
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() || kind.is_symlink() && entry.path().is_dir() {
+            folders.push(entry.path());
+        } else if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|file| file.ends_with(name))
+        {
+            return Some(entry.path());
+        }
+    }
+
+    (depth > 0)
+        .then(|| {
+            folders
+                .iter()
+                .find_map(|folder| find(folder, name, depth - 1))
         })
-        .cloned()
-        .or_else(|| {
-            (depth > 0)
-                .then(|| {
-                    entries
-                        .iter()
-                        .filter(|path| path.is_dir())
-                        .find_map(|path| find(path, name, depth - 1))
-                })
-                .flatten()
-        })
+        .flatten()
 }
 
-pub(crate) fn hits(entries: &[SessionEntry], query: &str) -> Vec<Hit> {
+pub(crate) async fn run(mut entries: Vec<SessionEntry>, query: String) -> Vec<Hit> {
+    let found = tokio::task::spawn_blocking(move || {
+        entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        hits(&entries, &query)
+    })
+    .await;
+    tokio::spawn(crate::corpus::drop_when_idle());
+
+    found.unwrap_or_default()
+}
+
+fn hits(entries: &[SessionEntry], query: &str) -> Vec<Hit> {
     let files = transcripts();
+    let next = AtomicUsize::new(0);
+    let count = AtomicUsize::new(0);
+    let search = || {
+        let mut found = Vec::new();
+        while count.load(Ordering::Relaxed) < SEARCH_LIMIT {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(entry) = entries.get(at) else {
+                break;
+            };
+            let Some(snippet) = (files.get(&entry.id)).and_then(|path| snippet(path, query)) else {
+                continue;
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+            let hit = Hit {
+                snippet,
+                harness: entry.harness.clone(),
+                id: entry.id.clone(),
+            };
+            found.push((at, hit));
+        }
+
+        found
+    };
+
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
-    let chunk = entries.len().div_ceil(threads).max(1);
-    let mut hits: Vec<Hit> = std::thread::scope(|scope| {
-        let workers: Vec<_> = entries
-            .chunks(chunk)
-            .map(|part| {
-                let files = &files;
-                scope.spawn(move || {
-                    part.iter()
-                        .filter_map(|entry| {
-                            Some(Hit {
-                                snippet: snippet(files.get(&entry.id)?, query)?,
-                                harness: entry.harness.clone(),
-                                id: entry.id.clone(),
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
+    let mut hits: Vec<(usize, Hit)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(entries.len()))
+            .map(|_| scope.spawn(search))
             .collect();
+
         workers
             .into_iter()
             .flat_map(|worker| worker.join().unwrap_or_default())
             .collect()
     });
+    hits.sort_unstable_by_key(|(at, _)| *at);
     hits.truncate(SEARCH_LIMIT);
 
-    hits
+    hits.into_iter().map(|(_, hit)| hit).collect()
 }

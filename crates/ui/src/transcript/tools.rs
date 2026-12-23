@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use acp_room::event::text_of;
-use agent_client_protocol::v1::schema::{ToolCallContent, ToolCallStatus};
+use agent_client_protocol::v1::schema::{Diff, ToolCallContent, ToolCallLocation, ToolCallStatus};
+use gpui_kit::SharedString;
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
@@ -11,35 +12,39 @@ const DIFF_LINES: usize = 400;
 
 const CONTEXT: usize = 3;
 
+const DIFF_TIME: Duration = Duration::from_millis(50);
+
+const PARSED_LIMIT: usize = 256 * 1024;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Detail {
-    pub input: Option<String>,
+    pub about: Option<SharedString>,
+    pub input: Option<SharedString>,
     pub output: Vec<Output>,
     pub since: Option<Instant>,
     pub took: Option<Duration>,
+    pub asks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
-    Text(String),
-    Diff { path: String, hunks: Vec<Hunk> },
+    Text(SharedString),
+    Diff {
+        path: SharedString,
+        hunks: Vec<Hunk>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hunk {
-    pub old_start: usize,
-    pub old_len: usize,
-    pub new_start: usize,
-    pub new_len: usize,
     pub lines: Vec<Line>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub mark: Mark,
-    pub old: Option<usize>,
-    pub new: Option<usize>,
-    pub text: String,
+    pub number: Option<usize>,
+    pub text: SharedString,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,51 +59,83 @@ impl Detail {
         &mut self,
         input: Option<&Value>,
         content: Option<&[ToolCallContent]>,
+        places: Option<&[ToolCallLocation]>,
         output: Option<&Value>,
     ) {
-        if let Some(input) = input.and_then(readable) {
-            self.input = Some(input);
+        if let Some(input) = input {
+            self.asks |= input.get("questions").is_some_and(Value::is_array);
+            let field = |key: &str| {
+                let text = input.get(key)?.as_str()?.trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            };
+            if let Some(command) = field("command") {
+                self.about = field("description").map(SharedString::from);
+                self.input = Some(capped(command).into());
+            } else if let Some(text) = readable(input) {
+                self.input = Some(capped(text).into());
+            }
         }
         if let Some(content) = content.filter(|content| !content.is_empty()) {
-            self.output = content.iter().filter_map(shown).collect();
+            self.output = shown(content, places.unwrap_or_default());
         }
         if self.output.is_empty()
             && let Some(text) = output.and_then(readable)
         {
-            self.output = vec![Output::Text(capped(text))];
+            self.output = vec![Output::Text(capped(text).into())];
         }
     }
 
-    pub fn time(&mut self, status: ToolCallStatus, live: bool) {
-        if !live {
+    pub fn time(&mut self, status: ToolCallStatus, at: Option<Instant>) {
+        let Some(at) = at else {
             return;
-        }
+        };
         let running = matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
         if running && self.since.is_none() {
-            self.since = Some(Instant::now());
+            self.since = Some(at);
         }
         if !running && self.took.is_none() {
-            self.took = self.since.map(|since| since.elapsed());
+            self.took = (self.since).map(|since| at.saturating_duration_since(since));
         }
     }
 }
 
-fn shown(content: &ToolCallContent) -> Option<Output> {
-    match content {
-        ToolCallContent::Content(content) => {
-            let text = structured(unfenced(text_of(std::slice::from_ref(&content.content))));
-            (!text.trim().is_empty()).then(|| Output::Text(capped(text)))
+fn shown(content: &[ToolCallContent], places: &[ToolCallLocation]) -> Vec<Output> {
+    let mut places = places.iter();
+    let mut shown = Vec::new();
+
+    for part in content {
+        match part {
+            ToolCallContent::Content(content) => {
+                let text = structured(unfenced(text_of(std::slice::from_ref(&content.content))));
+                if !text.trim().is_empty() {
+                    shown.push(Output::Text(capped(text).into()));
+                }
+            }
+            ToolCallContent::Diff(diff) => {
+                let line = places.next().and_then(|place| place.line);
+                let changed = hunks(diff, line.map(|line| line as usize));
+                let file = SharedString::from(diff.path.display().to_string());
+                match shown.last_mut() {
+                    Some(Output::Diff { path, hunks }) if *path == file => hunks.extend(changed),
+                    _ => shown.push(Output::Diff {
+                        path: file,
+                        hunks: changed,
+                    }),
+                }
+            }
+            _ => {}
         }
-        ToolCallContent::Diff(diff) => Some(Output::Diff {
-            path: diff.path.display().to_string(),
-            hunks: hunks(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text),
-        }),
-        _ => None,
     }
+
+    shown
 }
 
-fn hunks(old: &str, new: &str) -> Vec<Hunk> {
-    let diff = TextDiff::from_lines(old, new);
+fn hunks(change: &Diff, line: Option<usize>) -> Vec<Hunk> {
+    let start = line.or_else(|| change.old_text.is_none().then_some(1));
+    let old = change.old_text.as_deref().unwrap_or_default();
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIME)
+        .diff_lines(old, change.new_text.as_str());
     let mut hunks = Vec::new();
     let mut kept = 0usize;
 
@@ -106,11 +143,6 @@ fn hunks(old: &str, new: &str) -> Vec<Hunk> {
         if kept >= DIFF_LINES {
             break;
         }
-        let Some(first) = ops.first() else {
-            continue;
-        };
-        let old_start = first.old_range().start + 1;
-        let new_start = first.new_range().start + 1;
         let mut lines = Vec::new();
 
         'ops: for op in &ops {
@@ -125,25 +157,17 @@ fn hunks(old: &str, new: &str) -> Vec<Hunk> {
                 };
                 lines.push(Line {
                     mark,
-                    old: change.old_index().map(|index| index + 1),
-                    new: change.new_index().map(|index| index + 1),
-                    text: change.value().trim_end_matches(['\r', '\n']).to_owned(),
+                    number: start.zip(change.new_index()).map(|(at, index)| at + index),
+                    text: (change.value().trim_end_matches(['\r', '\n']))
+                        .to_owned()
+                        .into(),
                 });
                 kept += 1;
             }
         }
 
         if !lines.is_empty() {
-            let old_len = lines.iter().filter(|line| line.old.is_some()).count();
-            let new_len = lines.iter().filter(|line| line.new.is_some()).count();
-
-            hunks.push(Hunk {
-                old_start,
-                old_len,
-                new_start,
-                new_len,
-                lines,
-            });
+            hunks.push(Hunk { lines });
         }
     }
 
@@ -176,6 +200,10 @@ fn readable(value: &Value) -> Option<String> {
 }
 
 fn structured(text: String) -> String {
+    if text.len() > PARSED_LIMIT {
+        return text;
+    }
+
     match serde_json::from_str::<Value>(text.trim()) {
         Ok(value @ (Value::Object(_) | Value::Array(_))) => readable(&value).unwrap_or(text),
         _ => text,

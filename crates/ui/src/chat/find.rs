@@ -1,18 +1,25 @@
-use atrix_client::find_all;
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, Entity, Focusable, SharedString, Subscription, Window, div, rems};
+use gpui_kit::{
+    Context, Div, Entity, Focusable, SharedString, Subscription, Task, Window, div, px, rems,
+};
 
-use super::Chat;
+use super::{CHROME, Chat};
 use crate::style::Palette;
+use crate::touch::{MOBILE, Touch};
 use crate::transcript::Item;
 use crate::{menu, motion};
 
+const DEBOUNCE: Duration = Duration::from_millis(100);
+
 pub struct Find {
     input: Entity<InputState>,
+    typed: Option<Task<()>>,
     query: String,
     hits: Vec<usize>,
     at: usize,
@@ -36,16 +43,20 @@ impl Find {
     }
 }
 
-fn matches(blocks: &[usize], items: &[Item], query: &str) -> Vec<usize> {
+fn matches(blocks: &[usize], items: &[Item], query: &str, from: usize) -> Vec<usize> {
     if query.trim().is_empty() {
         return Vec::new();
     }
 
+    let query = query.to_lowercase();
     blocks
         .iter()
         .enumerate()
+        .skip(from)
         .filter(|(_, start)| match items.get(**start) {
-            Some(Item::User(text) | Item::Agent { text, .. }) => !find_all(text, query).is_empty(),
+            Some(Item::User(text) | Item::Agent { text, .. }) => {
+                text.to_lowercase().contains(&query)
+            }
             _ => false,
         })
         .map(|(ix, _)| ix)
@@ -70,19 +81,16 @@ impl Chat {
 
         let input = cx.new(|cx| menu::field("Find", window, cx));
         input.update(cx, |input, cx| input.focus(window, cx));
-        let subscription =
-            cx.subscribe_in(&input, window, |this, input, event, _, cx| match event {
-                InputEvent::Change => {
-                    let query = input.read(cx).value().to_string();
-                    this.search(query, cx);
-                }
-                InputEvent::PressEnter { shift, .. } => this.step_find(!*shift, cx),
-                InputEvent::Focus => this.recent(cx),
-                InputEvent::Blur => {}
-            });
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
+            InputEvent::Change => this.search_soon(cx),
+            InputEvent::PressEnter { shift, .. } => this.step_find(!*shift, cx),
+            InputEvent::Focus => this.recent(cx),
+            InputEvent::Blur => {}
+        });
 
         self.find = Some(Find {
             input,
+            typed: None,
             query: String::new(),
             hits: Vec::new(),
             at: 0,
@@ -97,14 +105,26 @@ impl Chat {
         cx.notify();
     }
 
-    fn search(&mut self, query: String, cx: &mut Context<Self>) {
+    fn search_soon(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+
+        find.typed = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| this.search(cx));
+        }));
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
         let top = self.list.logical_scroll_top().item_ix;
         let Some(find) = self.find.as_mut() else {
             return;
         };
 
-        find.query = query;
-        find.hits = matches(&self.blocks, &self.transcript.items, &find.query);
+        find.typed = None;
+        find.query = find.input.read(cx).value().to_string();
+        find.hits = matches(&self.blocks, &self.transcript.items, &find.query, 0);
         find.at = find.hits.iter().position(|&ix| ix >= top).unwrap_or(0);
         if let Some(ix) = self.found() {
             self.jump(ix, cx);
@@ -112,13 +132,19 @@ impl Chat {
         cx.notify();
     }
 
-    pub(super) fn refind(&mut self) {
+    pub(super) fn refind(&mut self, from: usize) {
         let Some(find) = self.find.as_mut() else {
             return;
         };
 
         let current = find.hits.get(find.at).copied();
-        find.hits = matches(&self.blocks, &self.transcript.items, &find.query);
+        find.hits.retain(|&ix| ix < from);
+        find.hits.extend(matches(
+            &self.blocks,
+            &self.transcript.items,
+            &find.query,
+            from,
+        ));
         find.at = current
             .and_then(|current| find.hits.iter().position(|&ix| ix >= current))
             .unwrap_or(0);
@@ -128,6 +154,10 @@ impl Chat {
         let Some(find) = self.find.as_mut() else {
             return;
         };
+        if find.typed.is_some() {
+            self.search(cx);
+            return;
+        }
         let count = find.hits.len();
         if count == 0 {
             return;
@@ -157,11 +187,13 @@ impl Chat {
 
         div()
             .absolute()
-            .top_2()
+            .top(px(8. + if self.floating() { CHROME } else { 0. }))
             .right_6()
+            .when(MOBILE, |bar| bar.left_3().right_3())
             .child(motion::slot(phases, |(input, counter)| {
                 h_flex()
                     .id("find-bar")
+                    .when(MOBILE, |bar| bar.w_full())
                     .occlude()
                     .gap_1()
                     .p_1()
@@ -175,6 +207,7 @@ impl Chat {
                     .child(
                         div()
                             .w(rems(12.))
+                            .when(MOBILE, |field| field.flex_1())
                             .child(Input::new(input).xsmall().appearance(false)),
                     )
                     .child(div().text_color(palette.muted).child(counter.clone()))
@@ -182,6 +215,7 @@ impl Chat {
                         Button::new("find-previous")
                             .ghost()
                             .xsmall()
+                            .reach()
                             .icon(Icon::new(IconName::ChevronUp))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
@@ -190,6 +224,7 @@ impl Chat {
                         Button::new("find-next")
                             .ghost()
                             .xsmall()
+                            .reach()
                             .icon(Icon::new(IconName::ChevronDown))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
@@ -198,6 +233,7 @@ impl Chat {
                         Button::new("find-close")
                             .ghost()
                             .xsmall()
+                            .reach()
                             .icon(Icon::new(IconName::X))
                             .cursor_pointer()
                             .on_click(

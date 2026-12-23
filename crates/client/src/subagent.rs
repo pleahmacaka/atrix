@@ -6,6 +6,7 @@ pub struct Thread {
     pub kind: Option<String>,
     pub done: bool,
     pub seconds: Option<u64>,
+    pub started: Option<u64>,
     pub steps: Vec<Step>,
 }
 

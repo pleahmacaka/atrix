@@ -1,9 +1,10 @@
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::{Sizable, Size, StyledExt, v_flex};
+use gpui_kit::component::{Disableable, Sizable, Size, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnimationExt, App, Corners, Div, Entity, SharedString, SpringAnimationElement, Window, div, px,
+    AnimationExt, App, Div, ElementId, Entity, Pixels, Rems, SharedString, SpringAnimationElement,
+    Window, div, px, rems,
 };
 
 use crate::motion;
@@ -11,10 +12,18 @@ use crate::style::Palette;
 
 const ROWS: usize = 8;
 
-fn radius(level: f32) -> f32 {
-    let t = level.clamp(0., 1.);
+const HALF_HEIGHT: f32 = 1.3125;
 
-    9999. + (24. - 9999.) * t
+const ROUNDED: f32 = 1.5;
+
+const TEXT: f32 = 0.875;
+
+const SLACK: Pixels = px(12.);
+
+const LONG: usize = 1024;
+
+fn radius(level: f32) -> Rems {
+    rems(HALF_HEIGHT + (ROUNDED - HALF_HEIGHT) * level.clamp(0., 1.))
 }
 
 pub fn pill(
@@ -39,7 +48,7 @@ pub fn pill(
         .bg(palette.raised)
         .shadow_md()
         .with_spring(shape, motion::spring(expanded), move |pill, phase| {
-            pill.corner_radii(Corners::all(px(radius(phase.0))))
+            pill.rounded(radius(phase.0))
         });
     let overlay = div()
         .absolute()
@@ -54,14 +63,14 @@ pub fn pill(
                 .border_1()
                 .border_color(rim)
                 .with_spring(edge, motion::spring(expanded), |rim, phase| {
-                    rim.corner_radii(Corners::all(px(radius(phase.0))))
+                    rim.rounded(radius(phase.0))
                 }),
         );
 
     shell.child(overlay)
 }
 
-pub fn round_button(id: &'static str, palette: &Palette, cx: &App) -> Button {
+pub fn round_button(id: &'static str, enabled: bool, palette: &Palette, cx: &App) -> Button {
     Button::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
@@ -71,6 +80,58 @@ pub fn round_button(id: &'static str, palette: &Palette, cx: &App) -> Button {
                 .active(palette.text.opacity(0.75)),
         )
         .rounded_full()
+        .disabled(!enabled)
+        // the custom variant paints its colour at 20%, so a live button looks disabled
+        .when(enabled, |button| button.bg(palette.text).cursor_pointer())
+}
+
+pub fn working(
+    id: impl Into<ElementId>,
+    face: impl IntoElement,
+    busy: bool,
+    size: Size,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let muted = Palette::of(cx).muted;
+    let turning = motion::presence(id, busy.then_some(()), window, cx);
+    let level = turning.first().map_or(0., |phase| phase.level);
+
+    div()
+        .relative()
+        .child(div().opacity(1. - level).child(face))
+        .children(turning.first().map(|phase| {
+            motion::show(phase, motion::spinner(size, muted, window))
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+        }))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Line {
+    grown: bool,
+    width: Pixels,
+    screen: Pixels,
+}
+
+fn overflows(text: &SharedString, width: Pixels, window: &Window) -> bool {
+    if text.contains('\n') || text.len() > LONG {
+        return true;
+    }
+    if text.is_empty() || width <= px(0.) {
+        return false;
+    }
+
+    let run = window.text_style().to_run(text.len());
+    let size = window.rem_size() * TEXT;
+    let line = window
+        .text_system()
+        .shape_line(text.clone(), size, &[run], None);
+
+    line.width + SLACK > width
 }
 
 pub fn grown(
@@ -79,27 +140,27 @@ pub fn grown(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    let (len, newline, rows) = {
+    let (text, width) = {
         let state = input.read(cx);
-        let text = state.value();
-        (
-            text.len(),
-            text.contains('\n'),
-            state.display_map().wrap_row_count(),
-        )
+        (state.value(), state.input_bounds().size.width)
     };
+    let screen = window.viewport_size().width;
     let held = window.use_keyed_state(SharedString::from(format!("{id}-grown")), cx, |_, _| {
-        None::<usize>
+        Line::default()
     });
-    let next = match *held.read(cx) {
-        _ if len == 0 => None,
-        None if newline || rows > 1 => Some(len),
-        Some(at) if !newline && rows <= 1 && len < at => None,
-        kept => kept,
-    };
-    held.update(cx, |held, _| *held = next);
+    let mut line = *held.read(cx);
+    if !line.grown && width > px(0.) {
+        line.width = if line.screen == screen {
+            line.width.min(width)
+        } else {
+            width
+        };
+        line.screen = screen;
+    }
+    line.grown = overflows(&text, line.width, window);
+    held.update(cx, |held, _| *held = line);
 
-    next.is_some()
+    line.grown
 }
 
 pub fn grow(

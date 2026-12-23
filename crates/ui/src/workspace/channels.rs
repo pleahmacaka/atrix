@@ -9,16 +9,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, SharedString, Subscription, Window, div, rems,
+    AnyElement, App, Context, Div, Entity, EntityId, SharedString, StyleRefinement, Subscription,
+    Window, div, rems,
 };
 
 use self::actions::ChannelMenu;
+pub(super) use self::sync::known;
 use super::sidebar::nav_entry;
-use super::{MOBILE, Page, Workspace};
+use super::{MOBILE, Page, Workspace, line};
 use crate::chat::Chat;
 use crate::settings::Settings;
 use crate::style::Palette;
@@ -50,6 +51,12 @@ impl Attached {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct Listed {
+    list: Vec<Channel>,
+    naming: Option<(Option<String>, EntityId)>,
+}
+
 pub(super) struct Channels {
     list: Vec<Channel>,
     current: String,
@@ -58,6 +65,7 @@ pub(super) struct Channels {
     fresh: HashSet<String>,
     failed: HashMap<String, SharedString>,
     offline: HashSet<String>,
+    missed: HashMap<String, usize>,
     unlisted: Option<SharedString>,
     naming: Option<Naming>,
     watching: bool,
@@ -83,6 +91,7 @@ impl Channels {
             fresh: HashSet::new(),
             failed: HashMap::new(),
             offline: HashSet::new(),
+            missed: HashMap::new(),
             unlisted: None,
             naming: None,
             watching: false,
@@ -98,6 +107,15 @@ impl Channels {
         self.list.iter_mut().find(|channel| channel.id == id)
     }
 
+    pub(super) fn listed(&self) -> Listed {
+        let naming = self.naming.as_ref();
+
+        Listed {
+            list: self.list.clone(),
+            naming: naming.map(|naming| (naming.channel.clone(), naming.input.entity_id())),
+        }
+    }
+
     pub(super) fn chat(&self, id: &str) -> Option<Entity<Chat>> {
         self.chats.get(id).map(|attached| attached.chat.clone())
     }
@@ -110,7 +128,7 @@ pub(super) fn is_channel(entry: &SessionEntry, cx: &App) -> bool {
         .as_ref()
         .is_some_and(|dir| bot::channel_of(dir, &entry.cwd).is_some());
 
-    local || sync::known(entry, cx)
+    local || known(cx).contains(&entry.id)
 }
 
 impl Workspace {
@@ -346,12 +364,12 @@ impl Workspace {
             cx,
         );
         let header = h_flex()
-            .px_2()
+            .pr_1()
             .pt_3()
             .pb_1()
             .justify_between()
             .items_center()
-            .child(div().text_xs().text_color(palette.muted).child("Channels"))
+            .child(line::heading("Channels", &palette))
             .child(
                 Button::new("new-channel")
                     .ghost()
@@ -503,17 +521,22 @@ impl Workspace {
     ) -> AnyElement {
         let chat = self.channels.chat(id);
         let status = self.channel_status(id);
-        let key = (chat.as_ref().map(Entity::entity_id), status.clone());
+        let key = match &chat {
+            Some(chat) => Ok(chat.entity_id()),
+            None => Err(status.clone()),
+        };
         let current = Some((key, (chat, status)));
         let shown = motion::presence_by("channel-page", current, window, cx);
 
-        motion::stage(shown, |(chat, status)| match chat {
+        motion::swap(shown, Palette::of(cx).panel, |(chat, status)| match chat {
             Some(chat) => {
                 chat.update(cx, |chat, cx| {
                     chat.set_back(back, cx);
                     chat.set_shared(false, cx);
                 });
-                chat.clone().into_any_element()
+                chat.clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
             }
             None => {
                 let state = ChannelState {
@@ -543,7 +566,7 @@ impl Workspace {
                             .gap_2()
                             .min_w_0()
                             .child(leave)
-                            .child(div().truncate().font_semibold().child(name)),
+                            .child(super::page_title(name)),
                         cx,
                     ))
                     .child(div().flex_1().min_h_0().child(state))
@@ -560,7 +583,7 @@ struct ChannelState {
 }
 
 impl RenderOnce for ChannelState {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = Palette::of(cx);
         let (tone, text, waiting) = match self.status {
             Ok(label) => (palette.muted, label, true),
@@ -581,7 +604,7 @@ impl RenderOnce for ChannelState {
                 h_flex()
                     .gap_2()
                     .when(waiting, |row| {
-                        row.child(Spinner::new().xsmall().color(palette.muted))
+                        row.child(motion::spinner(Size::XSmall, palette.muted, window))
                     })
                     .child(text),
             )

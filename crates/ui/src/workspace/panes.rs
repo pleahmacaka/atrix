@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use atrix_client::SessionEntry;
 use gpui_kit::assets::IconName;
@@ -26,12 +26,14 @@ const MIN_WIDTH: Pixels = px(320.);
 const MIN_HEIGHT: Pixels = px(220.);
 const MAX_COLUMNS: usize = 4;
 const MAX_ROWS: usize = 3;
+const RECENT: usize = 6;
+const SLIDE: Duration = Duration::from_millis(300);
 pub(super) const SIDEBAR_RANGE: (f32, f32) = (200., 480.);
 
 pub(super) struct Pane {
     chat: Entity<Chat>,
     born: Instant,
-    replaced: Option<(Entity<Chat>, Instant)>,
+    slot: u64,
     _subscription: Subscription,
 }
 
@@ -54,6 +56,7 @@ struct Flow {
     anchors: Vec<EntityId>,
     closings: Vec<(usize, Instant)>,
     clock: Clock,
+    sidebar: Option<(bool, Option<Instant>)>,
 }
 
 struct Column<'a> {
@@ -164,7 +167,7 @@ impl Workspace {
     }
 
     fn new_pane(
-        &self,
+        &mut self,
         device: usize,
         entry: SessionEntry,
         window: &mut Window,
@@ -175,7 +178,13 @@ impl Workspace {
             return None;
         }
         let remote = self.devices.get(device)?.remote.clone();
-        let chat = cx.new(|cx| Chat::new(remote, entry, false, window, cx));
+        let chat = match self.recall(&key, cx) {
+            Some(chat) => chat,
+            None => {
+                let birth = self.birth.take();
+                cx.new(|cx| Chat::new(remote, entry, birth, false, window, cx))
+            }
+        };
 
         Some(self.wrap(chat, window, cx))
     }
@@ -186,30 +195,67 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        chat.update(cx, |chat, cx| chat.set_place(Place::Pane, cx));
+        chat.update(cx, |chat, cx| {
+            chat.wake(cx);
+            chat.set_place(Place::Pane, cx);
+        });
         let subscription =
             cx.subscribe_in(&chat, window, |this, chat, event, window, cx| match event {
                 ChatEvent::Renamed => this.refresh(cx),
+                ChatEvent::Titled => this.retitle(chat, cx),
                 ChatEvent::Failed => {}
                 ChatEvent::Back => this.remove_pane(chat.entity_id(), window, cx),
                 ChatEvent::Closed => {
-                    this.forget_tab(chat.entity_id());
-                    this.remove_pane(chat.entity_id(), window, cx);
+                    this.drop_chat(chat, window, cx);
                     this.refresh(cx);
+                    cx.notify();
                 }
                 ChatEvent::PopOut => this.pop_out(chat.clone(), window, cx),
                 ChatEvent::Sent => this.pin_tab(chat.entity_id(), cx),
             });
 
         Pane {
+            slot: chat.entity_id().as_u64(),
             chat,
             born: Instant::now(),
-            replaced: None,
             _subscription: subscription,
         }
     }
 
-    fn session_key(&self, device: usize, entry: &SessionEntry) -> Option<(String, String, String)> {
+    pub(super) fn drop_chat(
+        &mut self,
+        chat: &Entity<Chat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.forget_tab(chat.entity_id());
+        self.remove_pane(chat.entity_id(), window, cx);
+        self.recent.retain(|kept| kept != chat);
+    }
+
+    fn shelve(&mut self, chat: Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
+        chat.update(cx, |chat, cx| chat.rest(window, cx));
+        self.recent.retain(|kept| *kept != chat);
+        self.recent.insert(0, chat);
+        self.recent.truncate(RECENT);
+    }
+
+    fn recall(
+        &mut self,
+        key: &(String, String, String),
+        cx: &Context<Self>,
+    ) -> Option<Entity<Chat>> {
+        let at = (self.recent.iter()).position(|chat| &chat.read(cx).key() == key)?;
+        let chat = self.recent.remove(at);
+
+        (!chat.read(cx).failed()).then_some(chat)
+    }
+
+    pub(super) fn session_key(
+        &self,
+        device: usize,
+        entry: &SessionEntry,
+    ) -> Option<(String, String, String)> {
         let remote = &self.devices.get(device)?.remote;
 
         Some((
@@ -251,15 +297,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let chat = pane.chat.clone();
-        let split = self.pane_count() > 1 && !cx.reduce_motion();
         match self.active.and_then(|id| self.find_pane(id)) {
             Some((column, row)) => {
-                if split {
-                    pane.replaced = Some((self.panes[column][row].chat.clone(), Instant::now()));
+                pane.slot = self.panes[column][row].slot;
+                let old = std::mem::replace(&mut self.panes[column][row], pane);
+                if old.chat != chat {
+                    self.shelve(old.chat, window, cx);
                 }
-                self.panes[column][row] = pane;
             }
-            None => self.panes = vec![vec![pane]],
+            None => {
+                let old = std::mem::replace(&mut self.panes, vec![vec![pane]]);
+                for old in old.into_iter().flatten().filter(|old| old.chat != chat) {
+                    self.shelve(old.chat, window, cx);
+                }
+            }
         }
         self.activate(chat, typing, window, cx);
         self.mark_open(cx);
@@ -286,6 +337,18 @@ impl Workspace {
     }
 
     pub(super) fn remove_pane(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.pane_chat(id) {
+            self.detach_pane(id, window, cx);
+            self.shelve(chat, window, cx);
+        }
+    }
+
+    pub(super) fn detach_pane(
         &mut self,
         id: EntityId,
         window: &mut Window,
@@ -330,22 +393,7 @@ impl Workspace {
     pub(super) fn expire_panes(&mut self, window: &mut Window, reduce: bool) {
         let over = |since: Instant| reduce || since.elapsed() >= motion::EXIT;
         self.closing.retain(|closing| !over(closing.since));
-        for pane in self.panes.iter_mut().flatten() {
-            if pane
-                .replaced
-                .as_ref()
-                .is_some_and(|(_, since)| over(*since))
-            {
-                pane.replaced = None;
-            }
-        }
-
-        let fading = self
-            .panes
-            .iter()
-            .flatten()
-            .any(|pane| pane.replaced.is_some());
-        if !self.closing.is_empty() || fading {
+        if !self.closing.is_empty() {
             window.request_animation_frame();
         }
     }
@@ -495,12 +543,17 @@ impl Workspace {
             chat.set_shared(shared, cx);
         });
 
+        let corner = crate::chrome::corner(cx);
+        let edge = match corner.pane == Some(id) {
+            true => f32::from(corner.inset) + 4.,
+            false => 4.,
+        };
         let content = div()
             .size_full()
             .relative()
             .child(chat.cached(StyleRefinement::default().size_full()))
             .child(
-                div().absolute().top_1().right_1().child(
+                div().occlude().absolute().top_1p5().right(px(edge)).child(
                     Button::new(("close-pane", id.as_u64()))
                         .ghost()
                         .small()
@@ -512,13 +565,14 @@ impl Workspace {
                         })),
                 ),
             );
-        let content = motion::arrive(content, Some(pane.born), window, cx);
-        let replaced = pane.replaced.as_ref().map(|(old, since)| {
+        let shown = motion::level(pane.born, false, now, reduce);
+        let veil = (shown < 1.).then(|| {
+            window.request_animation_frame();
             div()
                 .absolute()
                 .inset_0()
-                .opacity(motion::level(*since, true, now, reduce))
-                .child(old.clone().cached(StyleRefinement::default().size_full()))
+                .bg(Palette::of(cx).panel)
+                .opacity(1. - shown)
         });
         let border = div()
             .absolute()
@@ -544,7 +598,7 @@ impl Workspace {
                 }
             }))
             .child(content)
-            .children(replaced)
+            .children(veil)
             .child(border)
             .into_any_element();
 
@@ -556,6 +610,29 @@ impl Workspace {
                 .into_any_element(),
             None => cell.into_any_element(),
         }
+    }
+
+    fn sidebar_moved(&self, flow: &Entity<Flow>, cx: &mut Context<Self>) -> bool {
+        let known = flow.read(cx).sidebar;
+        if let Some((open, since)) = known
+            && open == self.sidebar
+        {
+            return since.is_some_and(|since| since.elapsed() < SLIDE);
+        }
+        let since = known.map(|_| Instant::now());
+        flow.update(cx, |flow, _| flow.sidebar = Some((self.sidebar, since)));
+
+        since.is_some()
+    }
+
+    fn stage_width(&self, window: &Window) -> Pixels {
+        let side = if self.sidebar {
+            self.sidebar_width
+        } else {
+            super::rail::RAIL
+        };
+
+        window.viewport_size().width - px(side) - window.rem_size() * 0.375 - px(2.)
     }
 
     pub(super) fn render_panes(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -622,16 +699,27 @@ impl Workspace {
         }
 
         let free = clock.animating.get();
-        let shape = columns
+        let live = columns.iter().filter(|column| column.closing.is_none());
+        let count = live.count().max(1) as f32;
+        let sliding = self.sidebar_moved(&flow, cx);
+        let fit = if free && container > px(0.) {
+            Some(container / count)
+        } else {
+            (sliding && columns.len() == 1).then(|| self.stage_width(window))
+        };
+        for (pane, _) in columns
             .iter()
-            .map(|column| column.cells.len().to_string())
-            .collect::<Vec<_>>()
-            .join("-");
+            .filter(|column| column.closing.is_none())
+            .flat_map(|column| &column.cells)
+        {
+            pane.chat.update(cx, |chat, cx| chat.fit(fit, cx));
+        }
 
         let panels = columns
             .into_iter()
-            .enumerate()
-            .map(|(column_ix, column)| {
+            .map(|column| {
+                let slot = column.cells[0].0.slot;
+                let count = column.cells.len();
                 let rows = column
                     .cells
                     .into_iter()
@@ -645,8 +733,8 @@ impl Workspace {
                     })
                     .collect::<Vec<_>>();
 
-                let id = SharedString::from(format!("panes-{shape}-{column_ix}"));
-                let state = group(&id, window, cx);
+                let sizes = SharedString::from(format!("panes-{slot}-{count}"));
+                let state = group(&sizes, window, cx);
                 let range = if free || column.closing.is_some() {
                     px(0.)..Pixels::MAX
                 } else {
@@ -657,7 +745,7 @@ impl Workspace {
                     .size_range(range)
                     .flex_basis(px(0.))
                     .child(
-                        v_resizable(id)
+                        v_resizable(("panes", slot))
                             .with_state(&state)
                             .with_handle_appearance(resettable(state))
                             .children(rows),

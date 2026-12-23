@@ -1,13 +1,11 @@
 use atrix_client::bot::EVERYTHING;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::prelude::*;
 use gpui_kit::{Context, WeakEntity, Window};
 
 use super::Workspace;
-use crate::agents;
-use crate::style::Palette;
+use crate::{agents, menu};
 
 pub(super) struct ChannelMenu {
     pub(super) id: String,
@@ -48,7 +46,7 @@ impl ChannelMenu {
         if let Some(home) = self.move_here.clone() {
             let (view, id) = (view.clone(), self.id.clone());
             popup = popup.item(
-                PopupMenuItem::new("Move to this device")
+                menu::item("Move to this device")
                     .icon(IconName::Monitor)
                     .on_click(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
@@ -67,7 +65,7 @@ impl ChannelMenu {
     fn rename(&self, view: &WeakEntity<Workspace>) -> PopupMenuItem {
         let (view, id) = (view.clone(), self.id.clone());
 
-        PopupMenuItem::new("Rename")
+        menu::item("Rename")
             .icon(IconName::Pencil)
             .on_click(move |_, window, cx| {
                 let id = id.clone();
@@ -80,15 +78,7 @@ impl ChannelMenu {
     fn delete(&self, view: &WeakEntity<Workspace>) -> PopupMenuItem {
         let (view, id) = (view.clone(), self.id.clone());
 
-        PopupMenuItem::element(|_, _| {
-            let danger = Palette::new(None).danger;
-            h_flex()
-                .gap_2()
-                .text_color(danger)
-                .child(Icon::new(IconName::Trash).size_4().text_color(danger))
-                .child("Delete")
-        })
-        .on_click(move |_, window, cx| {
+        menu::danger("Delete", IconName::Trash).on_click(move |_, window, cx| {
             let _ = view.update(cx, |this, cx| {
                 this.delete_channel(&id, window, cx);
             });
@@ -99,7 +89,7 @@ impl ChannelMenu {
 fn pick(view: &WeakEntity<Workspace>, id: &str, harness: &str, current: bool) -> PopupMenuItem {
     let (view, id, picked) = (view.clone(), id.to_owned(), harness.to_owned());
 
-    PopupMenuItem::new(agents::name(harness))
+    menu::item(agents::name(harness))
         .checked(current)
         .on_click(move |_, window, cx| {
             let _ = view.update(cx, |this, cx| {

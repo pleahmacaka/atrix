@@ -1,12 +1,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, TitleBar, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, ThemeStyled, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Window, div, px};
 
-use super::{MOBILE, Page, WIDE, Workspace, header, outdated, rail, sidebar, tabs};
+use super::page_title;
+use super::{MOBILE, Page, WIDE, Workspace, back_button, header, outdated, rail, sidebar, tabs};
 use crate::inbox::{self, Inbox};
 use crate::pop::{self, Pop};
 use crate::style::Palette;
@@ -178,17 +177,11 @@ impl Workspace {
                     .gap_2()
                     .when(back, |row| {
                         row.child(
-                            Button::new("back")
-                                .ghost()
-                                .small()
-                                .touch()
-                                .icon(Icon::new(IconName::ArrowLeft))
-                                .occlude()
-                                .cursor_pointer()
+                            back_button()
                                 .on_click(cx.listener(|this, _, _, cx| this.show(Page::Home, cx))),
                         )
                     })
-                    .child(div().font_semibold().child("Inbox")),
+                    .child(page_title("Inbox")),
                 cx,
             ))
             .child(smooth::region("inbox-page-scroll", body, window, cx))

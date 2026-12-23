@@ -1,5 +1,4 @@
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -7,7 +6,7 @@ use gpui_kit::{Anchor, AnyElement, Context, Window};
 
 use super::Workspace;
 use super::preferences::{Filter, group, row, value};
-use crate::menu::Dropdown;
+use crate::menu::{self, Dropdown};
 use crate::motion;
 use crate::settings::Settings;
 use crate::style::Palette;
@@ -53,31 +52,32 @@ impl Workspace {
         );
 
         let view = cx.entity().downgrade();
-        let menu = Button::new("recognition-device")
-            .small()
-            .outline()
-            .label(label)
-            .dropdown_caret(true)
-            .cursor_pointer()
-            .dropdown(Anchor::TopRight, move |menu, _, _| {
-                let choices = std::iter::once((None, "Automatic".to_owned())).chain(
-                    devices
-                        .iter()
-                        .map(|(id, name)| (Some(id.clone()), name.clone())),
-                );
-                choices.fold(menu, |menu, (id, name)| {
-                    let view = view.clone();
-                    let checked = id == wanted;
-                    menu.item(PopupMenuItem::new(name).checked(checked).on_click(
-                        move |_, window, cx| {
-                            let id = id.clone();
-                            let _ = view.update(cx, |this, cx| {
-                                this.change(window, cx, |settings| settings.speech_device = id);
-                            });
-                        },
-                    ))
-                })
-            });
+        let menu =
+            Button::new("recognition-device")
+                .small()
+                .outline()
+                .label(label)
+                .dropdown_caret(true)
+                .cursor_pointer()
+                .dropdown(Anchor::TopRight, move |menu, _, _| {
+                    let choices = std::iter::once((None, "Automatic".to_owned())).chain(
+                        devices
+                            .iter()
+                            .map(|(id, name)| (Some(id.clone()), name.clone())),
+                    );
+                    choices.fold(menu, |menu, (id, name)| {
+                        let view = view.clone();
+                        let checked = id == wanted;
+                        menu.item(menu::item(name).checked(checked).on_click(
+                            move |_, window, cx| {
+                                let id = id.clone();
+                                let _ = view.update(cx, |this, cx| {
+                                    this.change(window, cx, |settings| settings.speech_device = id);
+                                });
+                            },
+                        ))
+                    })
+                });
         let device = row(DEVICE).child(
             h_flex()
                 .flex_none()

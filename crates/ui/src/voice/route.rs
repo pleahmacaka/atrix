@@ -19,7 +19,10 @@ struct Reach {
     remotes: Vec<Remote>,
     loads: HashMap<String, Load>,
     checked: Option<Instant>,
+    shown: Outline,
 }
+
+type Outline = (Vec<String>, Option<String>);
 
 impl Global for Reach {}
 
@@ -83,6 +86,19 @@ pub fn loads(cx: &App) -> Vec<(Remote, Load)> {
         .collect()
 }
 
+fn outline(cx: &App) -> Outline {
+    let loads = loads(cx);
+    let allowed = (loads.iter())
+        .filter(|(_, load)| load.allowed)
+        .map(|(remote, _)| remote.id.to_string())
+        .collect();
+
+    (
+        allowed,
+        choose(None, &loads).map(|remote| remote.id.to_string()),
+    )
+}
+
 pub fn remote_ready(cx: &App) -> bool {
     loads(cx)
         .iter()
@@ -120,7 +136,9 @@ pub fn track(remotes: Vec<Remote>, cx: &mut App) {
         reach.remotes = remotes;
         reach.checked = None;
     }
-    refresh(cx);
+    if Settings::get(cx).voice {
+        refresh(cx);
+    }
 }
 
 pub fn refresh(cx: &mut App) {
@@ -144,9 +162,11 @@ pub fn refresh(cx: &mut App) {
                 .into_iter()
                 .map(|(remote, load)| (remote.id.to_string(), load))
                 .collect();
+            cx.default_global::<Reach>().loads = loads;
+            let shown = outline(cx);
             let reach = cx.default_global::<Reach>();
-            if reach.loads != loads {
-                reach.loads = loads;
+            if reach.shown != shown {
+                reach.shown = shown;
                 cx.refresh_windows();
             }
         });

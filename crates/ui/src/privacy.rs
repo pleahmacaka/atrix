@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::f32::consts::TAU;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
@@ -13,13 +12,18 @@ use gpui_kit::component::{Icon, StyledExt, TITLE_BAR_HEIGHT, WindowExt, h_flex, 
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt, App, Context, DispatchPhase, Div, Entity, FocusHandle, Focusable,
-    Global, Hsla, Image, ImageFormat, MouseDownEvent, MouseMoveEvent, ObjectFit, RenderOnce,
-    ScrollEvent, SharedString, Subscription, WeakEntity, Window, canvas, div, img, px, rems,
+    Global, Hsla, MouseDownEvent, MouseMoveEvent, ObjectFit, RenderOnce, ScrollEvent, SharedString,
+    Subscription, WeakEntity, Window, canvas, div, img, px, rems,
 };
 
+use crate::grain::grain;
 use crate::settings::Settings;
 use crate::style::Palette;
-use crate::{menu, motion};
+use crate::{chrome, menu, motion};
+
+mod frost;
+
+pub use frost::{Shot, Snapshot};
 
 const POLL: Duration = Duration::from_secs(1);
 
@@ -40,7 +44,7 @@ pub fn init(cx: &mut App) {
 
     cx.spawn(async move |cx| {
         loop {
-            let wanted = cx.update(|cx| Settings::get(cx).share_blur);
+            let wanted = cx.update(|cx| Settings::get(cx).share_blur && !cx.windows().is_empty());
             let sharing = wanted
                 && cx
                     .background_spawn(async { is_screen_sharing::is_screen_sharing() })
@@ -90,22 +94,44 @@ pub fn lock(window: &mut Window, cx: &mut App) {
     }
 
     window.close_all_dialogs(cx);
-    Settings::store(cx, |settings| settings.locked = true);
+    let shots = frost::shots(window, cx);
+    cx.spawn(async move |cx| {
+        let images = cx
+            .background_spawn(async move { frost::develop(shots) })
+            .await;
+        cx.update(|cx| {
+            frost::hang(images, cx);
+            Settings::store(cx, |settings| settings.locked = true);
+        });
+    })
+    .detach();
 }
 
+struct Activity(Rc<Cell<Instant>>);
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self(Rc::new(Cell::new(Instant::now())))
+    }
+}
+
+impl Global for Activity {}
+
 pub struct Lock {
+    titled: bool,
     field: Entity<InputState>,
     last: Rc<Cell<Instant>>,
     wrong: bool,
+    checking: bool,
     shake: usize,
     previous: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Lock {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(titled: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let field = cx.new(|cx| menu::field("PIN", window, cx).masked(true));
-        let last = Rc::new(Cell::new(Instant::now()));
+        let last = cx.default_global::<Activity>().0.clone();
         let subscriptions = vec![
             cx.subscribe_in(&field, window, |this, _, event, window, cx| {
                 if let InputEvent::Change | InputEvent::PressEnter { .. } = event {
@@ -129,9 +155,11 @@ impl Lock {
         .detach();
 
         Self {
+            titled,
             field,
             last,
             wrong: false,
+            checking: false,
             shake: 0,
             previous: None,
             _subscriptions: subscriptions,
@@ -153,6 +181,9 @@ impl Lock {
     }
 
     fn attempt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking {
+            return;
+        }
         let typed = self.field.read(cx).value();
         let pin = digits(&typed);
         if pin != typed.as_ref() {
@@ -168,7 +199,20 @@ impl Lock {
             return;
         }
 
-        let opened = (Settings::get(cx).pin.as_deref()).is_some_and(|hash| verify(&pin, hash));
+        self.checking = true;
+        let hash = Settings::get(cx).pin.clone();
+        let checked =
+            cx.background_spawn(async move { hash.is_some_and(|hash| verify(&pin, &hash)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = checked.await;
+            let _ = this.update_in(cx, |this, window, cx| this.settle(opened, window, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn settle(&mut self, opened: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.checking = false;
         self.field
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.wrong = !opened;
@@ -178,9 +222,6 @@ impl Lock {
         if opened {
             Settings::store(cx, |settings| settings.locked = false);
             self.last.set(Instant::now());
-            if let Some(previous) = self.previous.take() {
-                previous.focus(window, cx);
-            }
         }
         cx.notify();
     }
@@ -242,6 +283,8 @@ impl Render for Lock {
                 self.previous = self.previous.take().or_else(|| window.focused(cx));
                 handle.focus(window, cx);
             }
+        } else if let Some(previous) = self.previous.take() {
+            previous.focus(window, cx);
         }
 
         let shown = motion::presence("lock", locked.then_some(()), window, cx);
@@ -251,20 +294,48 @@ impl Render for Lock {
             window,
             cx,
         );
-        let veil = Hsla {
-            a: 0.78,
+        let solid = Hsla {
+            a: 1.,
             ..palette.panel
         };
+        let top = if self.titled || !chrome::merged(cx) {
+            TITLE_BAR_HEIGHT
+        } else {
+            px(0.)
+        };
+        let height = window.viewport_size().height;
+        let frost = frost::of(window, cx).map(|image| {
+            img(image)
+                .absolute()
+                .top(-top)
+                .left_0()
+                .w_full()
+                .h(height)
+                .object_fit(ObjectFit::Fill)
+        });
         let danger = palette.danger;
         let field = &self.field;
         let view = cx.entity().downgrade();
         let typed = digits(&self.field.read(cx).value()).len();
         let shaking = locked && self.wrong;
         let shake = self.shake;
+        let bare = !self.titled && chrome::merged(cx);
+        let strip = (bare && !shown.is_empty()).then(|| {
+            h_flex()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(chrome::LIP + 1. + chrome::ROW))
+                .pt(px(chrome::LIP + 1.))
+                .pr(px(10.))
+                .justify_end()
+                .child(chrome::controls(window, cx))
+        });
 
         div()
             .absolute()
-            .top(TITLE_BAR_HEIGHT)
+            .top(top)
             .left_0()
             .right_0()
             .bottom_0()
@@ -292,20 +363,16 @@ impl Render for Lock {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(veil)
+                    .overflow_hidden()
+                    .bg(solid)
                     .opacity(level)
-                    .child(
-                        img(noise())
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .opacity(0.12),
-                    )
+                    .children(frost)
+                    .child(div().absolute().inset_0().bg(solid.opacity(0.45)))
+                    .child(grain(0.12))
+                    .children(strip.map(chrome::drag))
                     .child(
                         v_flex()
                             .relative()
-                            .top(px(motion::LIFT * (1. - level)))
                             .items_center()
                             .gap_5()
                             .px_7()
@@ -486,18 +553,4 @@ fn dots(typed: usize, palette: &Palette) -> Div {
                     },
                 )
         }))
-}
-
-fn noise() -> Arc<Image> {
-    static NOISE: OnceLock<Arc<Image>> = OnceLock::new();
-
-    NOISE
-        .get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Svg,
-                br#"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="3" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="100%" height="100%" filter="url(#grain)"/></svg>"#
-                    .to_vec(),
-            ))
-        })
-        .clone()
 }

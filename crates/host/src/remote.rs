@@ -71,8 +71,8 @@ impl Remotes {
             .unwrap_or_default()
     }
 
-    pub async fn list(&self) -> Vec<Workspace> {
-        let connected = self.manager.connected().await;
+    pub fn list(&self) -> Vec<Workspace> {
+        let connected = self.manager.connected();
 
         self.load()
             .into_iter()
@@ -276,7 +276,7 @@ impl Remotes {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         Ok(match request {
-            Request::List => serde_json::to_string(&self.list().await)?,
+            Request::List => serde_json::to_string(&self.list())?,
             Request::Save => {
                 let wanted: Workspace = serde_json::from_str(&body(ws).await?)?;
                 match self.save(wanted).await {
@@ -316,8 +316,8 @@ impl Remotes {
 }
 
 impl Remotes {
-    pub async fn tag(&self, sessions: &mut [SessionEntry]) {
-        let workspaces = self.list().await;
+    pub fn tag(&self, sessions: &mut [SessionEntry]) {
+        let workspaces = self.list();
         for entry in sessions {
             entry.remote = id_of(&entry.cwd)
                 .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id))

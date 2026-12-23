@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{ToolCallStatus, ToolKind};
@@ -8,16 +8,22 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, Hsla, IntoElement, RenderOnce, ScrollHandle,
-    SharedString, StyleRefinement, Styled, Task, Window, div, rems,
+    AnyElement, App, Context, Div, Entity, Hsla, IntoElement, ListAlignment, ListState, RenderOnce,
+    ScrollHandle, SharedString, StyleRefinement, Styled, Task, Window, div, list, px, rems,
 };
 
 use super::Chat;
-use crate::motion;
 use crate::style::Palette;
-use crate::transcript::{Hunk, Item, Line, Mark, Output};
+use crate::transcript::{Detail, Hunk, Item, Line, Mark, Output};
+use crate::{motion, smooth};
 
 const FOLD: Duration = Duration::from_secs(4);
+
+const STREAMS: usize = 4;
+
+const WHOLE: usize = 40;
+
+const TALL: f32 = 24.;
 
 #[derive(Default)]
 pub(super) struct WorkState {
@@ -36,19 +42,14 @@ struct AutoDiff {
 #[derive(Default)]
 struct StreamState {
     handle: ScrollHandle,
-    hash: u64,
+    title: String,
+    input: SharedString,
+    markdown: SharedString,
 }
 
 impl WorkState {
-    fn open(&self, key: &str, tool: &str) -> bool {
-        if let Some(&open) = self.manual.get(key) {
-            return open;
-        }
-
-        match &self.auto {
-            Some(auto) if auto.id == tool => auto.open,
-            _ => true,
-        }
+    fn open(&self, key: &str) -> bool {
+        self.manual.get(key).copied().unwrap_or(true)
     }
 
     pub(super) fn auto_open(&self, tool: &str) -> bool {
@@ -57,16 +58,8 @@ impl WorkState {
             .is_some_and(|auto| auto.id == tool && auto.open)
     }
 
-    pub(super) fn close_auto(&mut self, tool: &str) {
-        if let Some(auto) = self.auto.as_mut()
-            && auto.id == tool
-        {
-            auto.open = false;
-        }
-    }
-
-    fn toggle(&mut self, key: &str, tool: &str) {
-        let open = self.open(key, tool);
+    fn toggle(&mut self, key: &str) {
+        let open = self.open(key);
 
         self.manual.insert(key.to_owned(), !open);
     }
@@ -102,7 +95,9 @@ impl Chat {
         };
 
         let work = self.work_state();
-        let existing = work.read(cx).auto.as_ref().map(|auto| auto.id.clone());
+        let existing = (work.read(cx).auto.as_ref())
+            .filter(|auto| !auto.done)
+            .map(|auto| auto.id.clone());
         let target = newest.or_else(|| {
             let id = existing?;
             let status = items
@@ -170,41 +165,33 @@ impl Chat {
         });
     }
 
-    pub(super) fn stream_handle(
-        &self,
-        tool: &str,
-        text: &str,
-        cx: &mut Context<Self>,
-    ) -> ScrollHandle {
-        let work = self.work_state();
-        let hash = hash_text(text);
-
-        work.update(cx, |state, _| {
-            let entry = state.stream.entry(tool.to_owned()).or_default();
-            if entry.hash != hash {
-                entry.hash = hash;
-                entry.handle.scroll_to_bottom();
-            }
-
-            entry.handle.clone()
-        })
-    }
-
     pub(super) fn render_stream(
         &self,
         tool: StreamTool<'_>,
-        input: &str,
+        input: &SharedString,
         cx: &mut Context<Self>,
     ) -> StreamInput {
-        let language = language_for(tool.kind, tool.title, input);
-        let scroll = self.stream_handle(tool.id, input, cx);
+        let id = SharedString::from(format!("stream/{}", tool.at));
 
-        StreamInput {
-            id: SharedString::from(format!("stream/{}", tool.at)),
-            text: input.to_owned(),
-            language: language.to_owned(),
-            scroll,
-        }
+        self.work.update(cx, |state, _| {
+            if state.stream.len() >= STREAMS && !state.stream.contains_key(tool.id) {
+                state.stream.clear();
+            }
+            let entry = state.stream.entry(tool.id.to_owned()).or_default();
+            if entry.input != *input || entry.title != tool.title {
+                let language = language_for(tool.kind, tool.title, input);
+                entry.title = tool.title.to_owned();
+                entry.input = input.clone();
+                entry.markdown = fenced(language, input).into();
+                entry.handle.scroll_to_bottom();
+            }
+
+            StreamInput {
+                id,
+                markdown: entry.markdown.clone(),
+                scroll: entry.handle.clone(),
+            }
+        })
     }
 }
 
@@ -213,13 +200,6 @@ pub(super) struct StreamTool<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub kind: ToolKind,
-}
-
-fn hash_text(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-
-    hasher.finish()
 }
 
 pub(super) fn tool_icon(kind: ToolKind) -> IconName {
@@ -321,8 +301,7 @@ fn language_of(extension: &str) -> Option<&'static str> {
 #[derive(IntoElement)]
 pub(super) struct StreamInput {
     id: SharedString,
-    text: String,
-    language: String,
+    markdown: SharedString,
     scroll: ScrollHandle,
 }
 
@@ -331,8 +310,7 @@ impl RenderOnce for StreamInput {
         let palette = Palette::of(cx);
         let Self {
             id,
-            text,
-            language,
+            markdown,
             scroll,
         } = self;
         let mut style = TextViewStyle::default().paragraph_gap(rems(0.)).code_block(
@@ -345,8 +323,6 @@ impl RenderOnce for StreamInput {
         );
         style.highlight_theme = cx.theme().highlight_theme.clone();
         style.is_dark = cx.theme().is_dark();
-        let markdown = fenced(&language, &text);
-
         div()
             .id(SharedString::from(format!("stream-well/{id}")))
             .relative()
@@ -360,7 +336,7 @@ impl RenderOnce for StreamInput {
             .border_color(palette.border)
             .bg(palette.raised)
             .child(
-                TextView::markdown(id, SharedString::from(markdown))
+                TextView::markdown(id, markdown)
                     .style(style)
                     .w_full()
                     .selectable(true)
@@ -390,9 +366,9 @@ fn fenced(language: &str, code: &str) -> String {
 #[derive(IntoElement)]
 pub(super) struct DiffCard {
     pub key: String,
-    pub tool: String,
-    pub path: String,
-    pub hunks: Vec<Hunk>,
+    pub detail: Arc<Detail>,
+    pub index: usize,
+    pub named: bool,
     pub work: Entity<WorkState>,
 }
 
@@ -401,12 +377,15 @@ impl RenderOnce for DiffCard {
         let palette = Palette::of(cx);
         let Self {
             key,
-            tool,
-            path,
-            hunks,
+            detail,
+            index,
+            named,
             work,
         } = self;
-        let open = work.read(cx).open(&key, &tool);
+        let Some(Output::Diff { path, .. }) = detail.output.get(index) else {
+            return div();
+        };
+        let open = !named || work.read(cx).open(&key);
         let body = motion::presence(
             SharedString::from(format!("diff-body/{key}")),
             open.then_some(()),
@@ -416,7 +395,6 @@ impl RenderOnce for DiffCard {
         let (muted, text) = (palette.muted, palette.text);
         let toggled_work = work.clone();
         let toggled_key = key.clone();
-        let toggled_tool = tool.clone();
         let header = h_flex()
             .id(SharedString::from(format!("diff-head/{key}")))
             .gap_1p5()
@@ -432,7 +410,7 @@ impl RenderOnce for DiffCard {
             .child(div().flex_1().min_w_0().truncate().child(path.clone()))
             .on_click(move |_, _, cx| {
                 toggled_work.update(cx, |state, cx| {
-                    state.toggle(&toggled_key, &toggled_tool);
+                    state.toggle(&toggled_key);
                     cx.notify();
                 });
             });
@@ -447,12 +425,13 @@ impl RenderOnce for DiffCard {
             .iter()
             .map(|phase| {
                 let content = div()
-                    .id(SharedString::from(format!("diff-body-rows/{key}")))
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .max_h(rems(24.))
-                    .overflow_y_scroll()
-                    .children(render_hunks(&hunks, &palette));
+                    .w_full()
+                    .when(named, |rows| rows.border_t_1().border_color(palette.border))
+                    .child(DiffRows {
+                        key: SharedString::from(format!("diff-rows/{key}")),
+                        detail: detail.clone(),
+                        index,
+                    });
 
                 motion::row(phase, content)
             })
@@ -466,34 +445,87 @@ impl RenderOnce for DiffCard {
             .border_color(palette.border)
             .bg(palette.raised)
             .overflow_hidden()
-            .child(header)
+            .children(named.then_some(header))
             .children(rows)
     }
 }
 
-fn render_hunks(hunks: &[Hunk], palette: &Palette) -> Vec<AnyElement> {
-    let mut rows = Vec::new();
+#[derive(IntoElement)]
+struct DiffRows {
+    key: SharedString,
+    detail: Arc<Detail>,
+    index: usize,
+}
 
-    for hunk in hunks {
-        rows.push(
-            h_flex()
-                .px_2()
-                .py_0p5()
-                .bg(palette.selected)
-                .text_xs()
-                .text_color(palette.muted)
-                .child(SharedString::from(format!(
-                    "@@ -{},{} +{},{} @@",
-                    hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
-                )))
-                .into_any_element(),
-        );
-        for line in &hunk.lines {
-            rows.push(diff_line(line, palette).into_any_element());
+impl RenderOnce for DiffRows {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { key, detail, index } = self;
+        let hunks = hunks(&detail, index);
+        let count =
+            hunks.iter().map(|hunk| hunk.lines.len()).sum::<usize>() + hunks.len().max(1) - 1;
+        let bar = SharedString::from(format!("{key}/scroll"));
+        let clear = gpui_kit::black().opacity(0.);
+
+        if count <= WHOLE {
+            let palette = Palette::of(cx);
+            let rows = div()
+                .id(key)
+                .py_1()
+                .max_h(rems(TALL))
+                .overflow_y_scroll()
+                .children((0..count).map(|ix| diff_row(hunks, ix, &palette)));
+
+            return smooth::region(bar, rows, window, cx)
+                .surface(clear)
+                .into_any_element();
         }
+
+        let state = window
+            .use_keyed_state(key, cx, |_, _| {
+                ListState::new(0, ListAlignment::Top, px(200.))
+            })
+            .read(cx)
+            .clone();
+        if state.item_count() != count {
+            state.reset_with_uniform_height(count, window.line_height());
+        }
+        let shown = detail.clone();
+        let rows = list(state.clone(), move |ix, _, cx| {
+            diff_row(self::hunks(&shown, index), ix, &Palette::of(cx))
+        })
+        .w_full()
+        .h(rems(TALL));
+
+        smooth::scroll(bar, state, rows, window, cx)
+            .surface(clear)
+            .into_any_element()
+    }
+}
+
+fn hunks(detail: &Detail, index: usize) -> &[Hunk] {
+    match detail.output.get(index) {
+        Some(Output::Diff { hunks, .. }) => hunks,
+        _ => &[],
+    }
+}
+
+fn diff_row(hunks: &[Hunk], mut ix: usize, palette: &Palette) -> AnyElement {
+    for hunk in hunks {
+        if let Some(line) = hunk.lines.get(ix) {
+            return diff_line(line, palette).into_any_element();
+        }
+        ix -= hunk.lines.len();
+        if ix == 0 {
+            break;
+        }
+        ix -= 1;
     }
 
-    rows
+    div()
+        .w_full()
+        .py_1()
+        .child(div().h_px().bg(palette.border))
+        .into_any_element()
 }
 
 fn diff_line(line: &Line, palette: &Palette) -> Div {
@@ -502,8 +534,7 @@ fn diff_line(line: &Line, palette: &Palette) -> Div {
         Mark::Removed => (palette.danger.opacity(0.14), "-", palette.danger),
         Mark::Kept => (transparent(palette), " ", palette.muted),
     };
-    let old = line.old.map(|line| line.to_string()).unwrap_or_default();
-    let new = line.new.map(|line| line.to_string()).unwrap_or_default();
+    let number = line.number.map(|line| line.to_string()).unwrap_or_default();
 
     h_flex()
         .w_full()
@@ -519,15 +550,7 @@ fn diff_line(line: &Line, palette: &Palette) -> Div {
                 .w(rems(2.5))
                 .text_right()
                 .text_color(palette.muted)
-                .child(SharedString::from(old)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .w(rems(2.5))
-                .text_right()
-                .text_color(palette.muted)
-                .child(SharedString::from(new)),
+                .child(SharedString::from(number)),
         )
         .child(
             div()
@@ -536,12 +559,7 @@ fn diff_line(line: &Line, palette: &Palette) -> Div {
                 .text_color(sign_color)
                 .child(SharedString::from(sign)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(SharedString::from(line.text.clone())),
-        )
+        .child(div().flex_1().min_w_0().child(line.text.clone()))
 }
 
 fn transparent(palette: &Palette) -> Hsla {

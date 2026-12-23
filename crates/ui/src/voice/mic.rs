@@ -8,8 +8,10 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled, h_flex, v_flex};
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, Sizable, Size, StyledExt, ThemeStyled, h_flex, v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, Context, Entity, EventEmitter, Global, MouseDownEvent, Pixels,
@@ -18,7 +20,8 @@ use gpui_kit::{
 
 use super::listen::{Dictation, Failure, has_input, inputs};
 use super::route;
-use crate::menu::Dropdown;
+use crate::compose::working;
+use crate::menu::{self, Dropdown};
 use crate::motion;
 use crate::settings::Settings;
 use crate::workspace::MOBILE;
@@ -34,7 +37,10 @@ const HISTORY: usize = 96;
 const PROBE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
-struct Present(Option<bool>);
+struct Present {
+    found: Option<bool>,
+    inputs: Vec<(String, String)>,
+}
 
 impl Global for Present {}
 
@@ -46,23 +52,38 @@ fn watch(cx: &mut App) {
     cx.set_global(Present::default());
     cx.spawn(async move |cx| {
         loop {
-            let found = cx.background_executor().spawn(async { has_input() }).await;
-            cx.update(|cx| {
-                if cx.global::<Present>().0 != Some(found) {
-                    cx.set_global(Present(Some(found)));
-                    cx.refresh_windows();
-                }
-            });
+            if cx.update(|cx| Settings::get(cx).voice && !cx.windows().is_empty()) {
+                let found = cx.background_executor().spawn(async { has_input() }).await;
+                cx.update(|cx| {
+                    if cx.global::<Present>().found != Some(found) {
+                        cx.global_mut::<Present>().found = Some(found);
+                        list(cx);
+                        cx.refresh_windows();
+                    }
+                });
+            }
             cx.background_executor().timer(PROBE).await;
         }
     })
     .detach();
 }
 
+fn list(cx: &mut App) {
+    let read = cx.background_spawn(async { inputs() });
+
+    cx.spawn(async move |cx| {
+        let inputs = read.await;
+        cx.update(|cx| cx.default_global::<Present>().inputs = inputs);
+    })
+    .detach();
+}
+
+fn found(cx: &App) -> Option<bool> {
+    cx.try_global::<Present>()?.found
+}
+
 pub fn present(cx: &App) -> bool {
-    cx.try_global::<Present>()
-        .and_then(|present| present.0)
-        .unwrap_or(false)
+    found(cx).unwrap_or(false)
 }
 
 pub enum MicEvent {
@@ -80,7 +101,7 @@ pub struct Mic {
     input: Entity<TextareaState>,
     dictation: Option<Dictation>,
     anchor: usize,
-    written: usize,
+    written: String,
     lead: bool,
     seen: u64,
     level: f32,
@@ -112,7 +133,7 @@ impl Mic {
             input,
             dictation: None,
             anchor: 0,
-            written: 0,
+            written: String::new(),
             lead: false,
             seen: 0,
             level: 0.,
@@ -174,7 +195,7 @@ impl Mic {
         if self.dismiss(cx) {
             return;
         }
-        if !has_input() {
+        if found(cx) == Some(false) {
             self.failed = Some(Failure::Microphone);
             cx.notify();
             return;
@@ -189,7 +210,7 @@ impl Mic {
         let cursor = input.cursor();
         let before = input.value().get(..cursor).unwrap_or_default().to_owned();
         self.anchor = cursor;
-        self.written = 0;
+        self.written.clear();
         self.lead = before
             .chars()
             .next_back()
@@ -243,11 +264,6 @@ impl Mic {
         self.history.push_back(self.level);
 
         if done {
-            let end = self.anchor + self.written;
-            self.input.update(cx, |input, cx| {
-                let end = end.min(input.value().len());
-                input.set_selected_range(end..end, cx);
-            });
             self.failed = failed;
             self.dictation = None;
             self.level = 0.;
@@ -291,16 +307,40 @@ impl Mic {
             (true, false) => format!(" {text}"),
             _ => text.to_owned(),
         };
-        let (anchor, written, length) = (self.anchor, self.written, text.len());
+        let written = std::mem::replace(&mut self.written, text.clone());
+        let input = self.input.read(cx);
+        let (value, cursor) = (input.value(), input.cursor());
+        let found = (value.match_indices(written.as_str()))
+            .map(|(at, _)| at)
+            .min_by_key(|at| at.abs_diff(self.anchor));
+
+        let (range, text) = match found {
+            Some(start) => {
+                self.anchor = start;
+                (start..start + written.len(), text)
+            }
+            None => {
+                let known = written.chars().count();
+                let more = text.chars().skip(known).collect();
+                (value.len()..value.len(), more)
+            }
+        };
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        let caret = if cursor < range.start {
+            cursor
+        } else if cursor > range.end {
+            cursor - range.len() + text.len()
+        } else {
+            range.start + text.len()
+        };
 
         self.input.update(cx, |input, cx| {
-            let total = input.value().len();
-            let start = anchor.min(total);
-            input.set_selected_range(start..(start + written).min(total), cx);
+            input.set_selected_range(range, cx);
             input.replace(text, window, cx);
-            input.set_selected_range(start..start + length, cx);
+            input.set_selected_range(caret..caret, cx);
         });
-        self.written = length;
     }
 }
 
@@ -329,7 +369,7 @@ impl Render for Mic {
                     .child(motion::slot(options, |_| {
                         h_flex()
                             .items_center()
-                            .child(self.button(id, cx))
+                            .child(self.button(id, window, cx))
                             .child(self.options(id, cx))
                             .into_any_element()
                     }))
@@ -340,16 +380,27 @@ impl Render for Mic {
 }
 
 impl Mic {
-    fn button(&self, id: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn button(&self, id: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active();
+        let busy = self.state() == State::Finishing;
+        let icon = Icon::new(IconName::Mic).size_3p5();
 
         Button::new(("mic", id))
             .when(active, |button| button.primary())
             .when(!active, |button| button.ghost())
             .small()
-            .icon(Icon::new(IconName::Mic))
+            .size_6()
+            .p_0()
+            .child(working(
+                ("mic-busy", id),
+                icon,
+                busy,
+                Size::Small,
+                window,
+                cx,
+            ))
             .rounded_full()
-            .loading(self.state() == State::Finishing)
+            .disabled(busy)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
             .into_any_element()
@@ -371,9 +422,15 @@ impl Mic {
             .icon(Icon::new(IconName::ChevronDown))
             .rounded_full()
             .cursor_pointer()
-            .dropdown(Anchor::BottomRight, move |menu, _, _| {
+            .on_hover(|hover, _, cx| {
+                if *hover {
+                    list(cx);
+                }
+            })
+            .dropdown(Anchor::BottomRight, move |menu, _, cx| {
+                let inputs = cx.global::<Present>().inputs.clone();
                 let menu = if grouped { menu.label("Input") } else { menu };
-                let menu = choices(menu, "System default", &microphone, inputs(), |settings| {
+                let menu = choices(menu, "System default", &microphone, inputs, |settings| {
                     &mut settings.microphone
                 });
                 if !grouped {
@@ -477,7 +534,7 @@ fn choices(
         .fold(menu, |menu, (value, name)| {
             let checked = *current == value;
             menu.item(
-                PopupMenuItem::new(name)
+                menu::item(name)
                     .checked(checked)
                     .on_click(move |_, window, cx| {
                         let value = value.clone();

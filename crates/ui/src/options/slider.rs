@@ -11,7 +11,7 @@ use gpui_kit::{
 use crate::motion;
 use crate::style::Palette;
 
-pub const WIDTH: f32 = 256.;
+pub const WIDTH: f32 = 224.;
 const THUMB: f32 = 16.;
 const BAR: f32 = 6.;
 const HIT: f32 = 24.;
@@ -250,8 +250,7 @@ impl Render for EffortSlider {
         v_flex()
             .flex_none()
             .w(px(WIDTH))
-            .gap_1()
-            .py_1()
+            .pb_1()
             .child(track)
             .child(labels)
     }

@@ -128,6 +128,9 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.resting {
+            return;
+        }
         if self.shortcut(event, window, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -148,7 +151,7 @@ impl Chat {
                 Key::Moved => true,
                 Key::Pick(ix) => {
                     let name = hits.swap_remove(ix).name;
-                    let sent = key == "enter" && text.trim_start_matches('/') == name;
+                    let sent = key == "enter" && *text.trim_start_matches('/') == *name;
                     if !sent {
                         self.complete(&name, window, cx);
                     }
@@ -181,40 +184,31 @@ impl Chat {
         } else {
             Vec::new()
         };
-        let mut popups = self.slash.render(
-            "slash",
-            hits,
-            self.inset(),
-            window,
-            cx,
-            |row, command, palette, cx| {
-                let name = command.name.clone();
-                row.gap_3()
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_semibold()
-                            .child(SharedString::from(format!("/{}", command.name))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(palette.muted)
-                            .child(SharedString::from(command.description)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.complete(&name, window, cx);
-                    }))
-            },
-        );
+        let mut popups =
+            self.slash
+                .render("slash", hits, window, cx, |row, command, palette, cx| {
+                    let name = command.name.clone();
+                    row.gap_3()
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_semibold()
+                                .child(SharedString::from(format!("/{}", command.name))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(palette.muted)
+                                .child(command.description),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.complete(&name, window, cx);
+                        }))
+                });
         popups.extend(self.render_mentions(shown, window, cx));
 
         popups
-    }
-
-    pub(super) fn inset(&self) -> f32 {
-        if self.back { 0.75 } else { 1.5 }
     }
 }

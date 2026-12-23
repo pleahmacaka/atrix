@@ -8,7 +8,7 @@ use super::Knowledge;
 use super::store::Trashed;
 use crate::motion;
 use crate::style::Palette;
-use crate::workspace::MOBILE;
+use crate::workspace::{MOBILE, line};
 
 impl Knowledge {
     pub(super) fn render_trash_head(
@@ -20,20 +20,13 @@ impl Knowledge {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover = palette.hover;
-        let head = h_flex()
-            .id("kg-trash")
+        let head = line::columns(h_flex().id("kg-trash"))
             .map(|head| if MOBILE { head.h_10() } else { head.h_7() })
             .mt_3()
-            .px_2()
-            .gap_2()
             .rounded_lg()
             .text_sm()
             .text_color(palette.muted)
-            .child(
-                div()
-                    .flex()
-                    .child(motion::chevron("kg-trash-chevron", open)),
-            )
+            .child(line::icon(motion::chevron("kg-trash-chevron", open)))
             .child(div().flex_1().child("Trash"))
             .child(div().text_xs().child(SharedString::from(count.to_string())))
             .cursor_pointer()
@@ -81,15 +74,13 @@ impl Knowledge {
         });
         let restored = slot.clone();
 
-        h_flex()
-            .id(SharedString::from(format!("kg-trashed/{slot}")))
+        let row = h_flex().id(SharedString::from(format!("kg-trashed/{slot}")));
+
+        line::nested(row, 1)
             .map(|row| if MOBILE { row.h_10() } else { row.h_7() })
-            .pl_6()
-            .pr_1()
-            .gap_2()
             .text_sm()
             .text_color(palette.muted)
-            .child(Icon::new(IconName::FileX).size_3p5())
+            .child(line::icon(Icon::new(IconName::FileX).size_3p5()))
             .child(
                 div()
                     .flex_1()

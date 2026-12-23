@@ -136,7 +136,7 @@ impl Profile {
                     h_flex()
                         .gap_2()
                         .text_sm()
-                        .child(agents::avatar(harness, rems(1.25), palette))
+                        .child(agents::mark(harness, palette))
                         .child(
                             div()
                                 .flex_1()

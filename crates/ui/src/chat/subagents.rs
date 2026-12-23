@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_client_protocol::v1::schema::ToolCallStatus;
 use atrix_client::subagent::{Step, Thread as Disk};
@@ -7,9 +7,7 @@ use futures::future::join_all;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Selectable, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, Context, Div, FollowMode, ListAlignment, ListState, SharedString, Task,
@@ -17,7 +15,7 @@ use gpui_kit::{
 };
 
 use super::Chat;
-use crate::menu::Dropdown;
+use crate::menu::{self, Dropdown};
 use crate::style::Palette;
 use crate::touch::Touch;
 use crate::transcript::{Item, Thread};
@@ -32,6 +30,8 @@ const SHOWN: usize = 3;
 const HINT: usize = 80;
 
 const MISSES: u32 = 10;
+
+const RECENT: usize = 8;
 
 const RELAY_HEAD: &str = "Send this message ";
 
@@ -136,10 +136,14 @@ impl Chat {
     }
 
     fn thread_time(&self, thread: &Thread) -> Option<Duration> {
-        let disk = self
-            .disk(&thread.id)
-            .and_then(|disk| disk.seconds)
-            .map(Duration::from_secs);
+        let disk = self.disk(&thread.id).and_then(|disk| {
+            let started = disk.started.map(Duration::from_secs);
+            let since = started.and_then(|at| {
+                let started = SystemTime::UNIX_EPOCH + at;
+                SystemTime::now().duration_since(started).ok()
+            });
+            since.or_else(|| disk.seconds.map(Duration::from_secs))
+        });
         if self.thread_running(thread) {
             thread.since.map(|since| since.elapsed()).or(disk)
         } else {
@@ -164,6 +168,9 @@ impl Chat {
         if self.subagents.focus == id {
             return;
         }
+        if id.is_some() {
+            self.subagents.poll = None;
+        }
         self.subagents.focus = id;
         self.subagents.rows.clear();
         self.subagents.born.clear();
@@ -175,7 +182,7 @@ impl Chat {
     pub(super) fn threads_changed(&mut self, cx: &mut Context<Self>) {
         let running = self.transcript.running;
         if !running {
-            self.transcript.threads.finish();
+            self.transcript.threads.finish(Instant::now());
             if self.subagents.active {
                 for watch in self.subagents.watch.values_mut() {
                     watch.awaiting = None;
@@ -231,24 +238,38 @@ impl Chat {
         (thread.map(|thread| thread.id.clone()), name.to_owned())
     }
 
-    fn watched(&self, thread: &Thread) -> bool {
+    fn focused(&self, id: &str) -> bool {
+        self.subagents.focus.as_deref() == Some(id)
+    }
+
+    fn alive(&self, thread: &Thread) -> bool {
+        thread.live
+            || (self.transcript.tasks.running())
+                .any(|task| task.tool.as_deref() == Some(&thread.id))
+    }
+
+    fn watched(&self, thread: &Thread, recent: bool) -> bool {
         let open = match self.disk(&thread.id) {
             Some(disk) => !disk.done,
-            None => self.searching(&thread.id),
+            None => (recent || self.alive(thread)) && self.searching(&thread.id),
         };
-        let wanted =
-            open || self.awaiting(&thread.id) || self.subagents.focus.as_ref() == Some(&thread.id);
+        let wanted = open || self.awaiting(&thread.id) || self.focused(&thread.id);
 
         wanted && (!thread.codex || thread.agent.is_some())
     }
 
     fn wanted(&self) -> Vec<(String, String, String)> {
-        self.transcript
-            .threads
-            .list
+        if self.resting {
+            return Vec::new();
+        }
+        let threads = &self.transcript.threads.list;
+        let newest = threads.len().saturating_sub(RECENT);
+
+        threads
             .iter()
-            .filter(|thread| self.watched(thread))
-            .filter_map(|thread| {
+            .enumerate()
+            .filter(|(ix, thread)| self.watched(thread, *ix >= newest))
+            .filter_map(|(_, thread)| {
                 let key = if thread.codex {
                     thread.agent.clone()?
                 } else {
@@ -260,14 +281,8 @@ impl Chat {
             .collect()
     }
 
-    fn poll_threads(&mut self, cx: &mut Context<Self>) {
-        let idle = self
-            .transcript
-            .threads
-            .list
-            .iter()
-            .all(|t| !self.watched(t));
-        if self.subagents.poll.is_some() || idle {
+    pub(super) fn poll_threads(&mut self, cx: &mut Context<Self>) {
+        if self.subagents.poll.is_some() || self.wanted().is_empty() {
             return;
         }
 
@@ -281,10 +296,12 @@ impl Chat {
                     }
                     let remote = this.remote.clone();
                     let entry = this.entry.clone();
+                    let focus = this.subagents.focus.clone();
                     Some(spawn(cx, async move {
                         join_all(wanted.into_iter().map(|(id, key, hint)| {
                             let (remote, entry) = (&remote, &entry);
-                            async move { (id, remote.subagent(entry, &key, &hint).await) }
+                            let brief = focus.as_ref() != Some(&id);
+                            async move { (id, remote.subagent(entry, &key, &hint, brief).await) }
                         }))
                         .await
                     }))
@@ -310,6 +327,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        let mut ticking = false;
         for (id, found) in answers {
             let found = match found {
                 Ok(found) => found,
@@ -325,11 +343,18 @@ impl Chat {
                 changed = true;
             }
             match found {
-                Some(disk) if watch.disk.as_ref() != Some(&disk) => {
-                    watch.disk = Some(disk);
-                    changed = true;
+                Some(mut disk) => {
+                    ticking |= !disk.done;
+                    if disk.steps.is_empty()
+                        && let Some(known) = &watch.disk
+                    {
+                        disk.steps.clone_from(&known.steps);
+                    }
+                    if watch.disk.as_ref() != Some(&disk) {
+                        watch.disk = Some(disk);
+                        changed = true;
+                    }
                 }
-                Some(_) => {}
                 None => {
                     watch.misses += 1;
                     changed = true;
@@ -338,6 +363,8 @@ impl Chat {
         }
         if changed {
             self.refresh_thread();
+        }
+        if changed || ticking {
             cx.notify();
         }
     }
@@ -547,10 +574,7 @@ impl Chat {
             .text_color(palette.muted)
             .child(motion::slot(state, |running| {
                 if *running {
-                    Spinner::new()
-                        .xsmall()
-                        .color(palette.muted)
-                        .into_any_element()
+                    motion::spinner(Size::XSmall, palette.muted, window)
                 } else {
                     Icon::new(IconName::CircleCheck)
                         .size_3p5()
@@ -596,9 +620,7 @@ impl Chat {
                         )),
                 )
                 .into_any_element(),
-            Row::Agent(text) => {
-                super::blocks::prose(("thread-agent", ix), &text, cx).into_any_element()
-            }
+            Row::Agent(text) => (self.prose(("thread-agent", ix), &text, cx)).into_any_element(),
             Row::Tools(tools) => v_flex()
                 .gap_2()
                 .children(tools.into_iter().map(|(title, mark)| {
@@ -609,7 +631,7 @@ impl Chat {
                         .text_color(palette.muted)
                         .child(Icon::new(IconName::Wrench).size_3p5())
                         .child(div().flex_1().min_w_0().truncate().child(title))
-                        .child(mark_label(mark, &palette))
+                        .child(mark_label(mark, &palette, window))
                 }))
                 .into_any_element(),
         };
@@ -661,7 +683,7 @@ impl Chat {
             .collect();
         let rest: Vec<(String, String)> = newest
             .clone()
-            .filter(|ix| !shown.contains(ix))
+            .filter(|ix| any_running && !shown.contains(ix))
             .map(|ix| (threads[ix].id.clone(), title(&threads[ix])))
             .collect();
         let hidden_running = running.iter().filter(|ix| !shown.contains(ix)).count();
@@ -670,7 +692,7 @@ impl Chat {
             1 => "1 more".to_owned(),
             count => format!("{count} more"),
         };
-        let more = (any_running && !rest.is_empty()).then_some(((), (label, rest)));
+        let more = (!rest.is_empty()).then_some(((), (label, rest)));
 
         let rows: Vec<AnyElement> = motion::presence_list("thread-tree", rows, window, cx)
             .iter()
@@ -716,12 +738,10 @@ impl Chat {
                     for (id, label) in &listed {
                         let view = view.clone();
                         let id = id.clone();
-                        menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                            move |_, _, cx| {
-                                let _ = view
-                                    .update(cx, |this, cx| this.open_thread(Some(id.clone()), cx));
-                            },
-                        ));
+                        menu = menu.item(menu::item(label.clone()).on_click(move |_, _, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.open_thread(Some(id.clone()), cx));
+                        }));
                     }
                     menu
                 });
@@ -764,24 +784,11 @@ fn title(thread: &Thread) -> String {
     }
 }
 
-fn mark_label(mark: Mark, palette: &Palette) -> AnyElement {
+fn mark_label(mark: Mark, palette: &Palette, window: &Window) -> AnyElement {
     match mark {
-        Mark::Running => h_flex()
-            .flex_none()
-            .gap_1p5()
-            .child(Spinner::new().xsmall().color(palette.muted))
-            .child("Running")
-            .into_any_element(),
-        Mark::Done => div()
-            .flex_none()
-            .text_color(palette.live)
-            .child("Done")
-            .into_any_element(),
-        Mark::Stopped => div()
-            .flex_none()
-            .text_color(palette.muted)
-            .child("Stopped")
-            .into_any_element(),
+        Mark::Running => motion::spinner(Size::XSmall, palette.muted, window),
+        Mark::Done => div().into_any_element(),
+        Mark::Stopped => div().flex_none().child("Stopped").into_any_element(),
     }
 }
 

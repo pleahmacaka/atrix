@@ -96,13 +96,12 @@ pub fn embeds(device: &str, harness: &str, cx: &App) -> bool {
 }
 
 pub async fn excerpt(target: Target) -> String {
-    match history::load(&target.remote, &target.entry, None).await {
-        Ok(log) => log.window(None, None, EXCERPT).transcript,
-        Err(error) => {
+    history::excerpt(&target.remote, &target.entry, EXCERPT)
+        .await
+        .unwrap_or_else(|error| {
             log::warn!("cannot read the mentioned session: {error:#}");
             String::new()
-        }
-    }
+        })
 }
 
 pub fn blocks(link: ContentBlock, excerpt: &str, embeds: bool) -> Vec<ContentBlock> {
@@ -183,7 +182,7 @@ pub fn hits(suggest: &Suggest, text: &str, except: Option<&str>, cx: &App) -> Ve
         })
         .cloned()
         .collect();
-    hits.sort_by_key(|target| {
+    hits.sort_by_cached_key(|target| {
         std::cmp::Reverse(
             target
                 .entry
@@ -200,7 +199,6 @@ pub fn hits(suggest: &Suggest, text: &str, except: Option<&str>, cx: &App) -> Ve
 pub fn render<V: 'static>(
     suggest: &Suggest,
     hits: Vec<Target>,
-    inset: f32,
     window: &mut Window,
     cx: &mut Context<V>,
     on_pick: fn(&mut V, Target, &mut Window, &mut Context<V>),
@@ -208,12 +206,11 @@ pub fn render<V: 'static>(
     suggest.render(
         "mention",
         hits,
-        inset,
         window,
         cx,
-        |row, target, palette, cx| {
+        move |row, target, palette, cx| {
             row.gap_2()
-                .child(agents::avatar(&target.entry.harness, rems(1.25), palette))
+                .child(agents::mark(&target.entry.harness, palette))
                 .child(
                     div()
                         .flex_1()
@@ -239,6 +236,6 @@ pub fn chip(harness: &str, title: impl Into<SharedString>, palette: &Palette) ->
     h_flex()
         .gap_1p5()
         .text_sm()
-        .child(agents::avatar(harness, rems(1.), palette))
+        .child(agents::mark(harness, palette))
         .child(div().max_w(rems(14.)).truncate().child(title.into()))
 }

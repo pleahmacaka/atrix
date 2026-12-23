@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use atrix_client::bot::{Change, Channel, EVERYTHING, Refused};
@@ -19,19 +20,22 @@ const REACH: Duration = Duration::from_secs(5);
 
 const OPENING: Duration = Duration::from_secs(120);
 
+const MISSES: usize = 3;
+
 const UNLISTED: &str =
     "Cannot load channels from this device's host. Restart Atrix, then try again.";
 
 const DELETED: &str = "This channel was deleted. Pick another channel.";
 
 #[derive(Default)]
-pub(crate) struct ChannelSessions(HashSet<String>);
+struct ChannelSessions(Rc<HashSet<String>>);
 
 impl Global for ChannelSessions {}
 
-pub(super) fn known(entry: &SessionEntry, cx: &App) -> bool {
+pub(in crate::workspace) fn known(cx: &App) -> Rc<HashSet<String>> {
     cx.try_global::<ChannelSessions>()
-        .is_some_and(|known| known.0.contains(&entry.id))
+        .map(|known| known.0.clone())
+        .unwrap_or_default()
 }
 
 fn offline(name: &str) -> SharedString {
@@ -65,7 +69,9 @@ impl Workspace {
                 if let Some(listed) = listed {
                     let applied = this.update_in(cx, |this, window, cx| match listed {
                         Ok(listed) => {
-                            this.channels.unlisted = None;
+                            if this.channels.unlisted.take().is_some() {
+                                cx.notify();
+                            }
                             this.apply_channels(listed, window, cx);
                         }
                         Err(error) => {
@@ -113,12 +119,15 @@ impl Workspace {
             }
         }
 
-        let sessions = listed
+        let sessions: HashSet<String> = listed
             .iter()
             .filter_map(|channel| channel.session.clone())
             .collect();
-        cx.set_global(ChannelSessions(sessions));
-        let changed = self.channels.list != listed;
+        let regrouped = *known(cx) != sessions;
+        if regrouped {
+            cx.set_global(ChannelSessions(Rc::new(sessions)));
+        }
+        let changed = regrouped || self.channels.list != listed;
         self.channels.list = listed;
 
         let Page::Channel(open) = &self.page else {
@@ -128,6 +137,7 @@ impl Workspace {
             return;
         };
         let open = open.clone();
+        let status = self.channel_status(&open);
         if self.channels.find(&open).is_none() {
             self.open_channel(EVERYTHING.to_owned(), window, cx);
         } else if !self.channels.failed.contains_key(&open) || self.channels.offline.contains(&open)
@@ -135,7 +145,9 @@ impl Workspace {
             self.ensure_channel(&open, window, cx);
         }
         self.check_owner(&open, window, cx);
-        cx.notify();
+        if changed || !stale.is_empty() || self.channel_status(&open) != status {
+            cx.notify();
+        }
     }
 
     fn check_owner(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,8 +179,15 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.channels.pinging = false;
                 if reached {
+                    this.channels.missed.remove(&id);
                     return;
                 }
+                let missed = this.channels.missed.entry(id.clone()).or_default();
+                *missed += 1;
+                if *missed < MISSES {
+                    return;
+                }
+                this.channels.missed.remove(&id);
                 this.channels.chats.remove(&id);
                 this.channels.offline.insert(id.clone());
                 this.channels.failed.insert(id, offline(&owner.name));
@@ -318,7 +337,7 @@ impl Workspace {
             title: Some(channel.name.clone()),
             ..entry
         };
-        let chat = cx.new(|cx| Chat::new(owner, entry, true, window, cx));
+        let chat = cx.new(|cx| Chat::new(owner, entry, None, true, window, cx));
         let watched = id.to_owned();
         let subscription = cx.subscribe_in(&chat, window, move |this, _, event, window, cx| {
             let id = watched.clone();
@@ -336,7 +355,7 @@ impl Workspace {
                     cx.notify();
                 }
                 ChatEvent::Back => this.show(Page::Home, cx),
-                ChatEvent::Renamed | ChatEvent::PopOut | ChatEvent::Sent => {}
+                ChatEvent::Renamed | ChatEvent::Titled | ChatEvent::PopOut | ChatEvent::Sent => {}
             }
         });
 

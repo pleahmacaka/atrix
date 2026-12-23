@@ -15,10 +15,11 @@ use super::slider::{self, Effort, EffortSlider};
 use crate::menu;
 use crate::motion;
 use crate::style::Palette;
+use crate::touch::MOBILE;
 
 const SEARCH_MIN: usize = 8;
 
-const LIST_HEIGHT: f32 = 340.;
+const LIST_HEIGHT: f32 = 232.;
 
 const MORE: &str = "More models";
 
@@ -26,7 +27,6 @@ const MORE: &str = "More models";
 pub struct Entry {
     pub value: String,
     pub name: SharedString,
-    pub detail: Option<SharedString>,
 }
 
 pub struct Spec {
@@ -169,7 +169,7 @@ impl ModelMenu {
             .id(id.clone())
             .relative()
             .w_full()
-            .rounded_lg()
+            .rounded_md()
             .cursor_pointer()
             .child(motion::highlight(
                 SharedString::from(format!("{id}/hover")),
@@ -181,9 +181,10 @@ impl ModelMenu {
                     .relative()
                     .w_full()
                     .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_1p5()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .when(MOBILE, |row| row.h(px(menu::ROW)))
                     .text_xs()
                     .text_color(palette.muted)
                     .child(motion::chevron(
@@ -259,27 +260,17 @@ impl ModelMenu {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .px_2p5()
-                    .py_2()
+                    .px_2()
+                    .py_0p5()
+                    .when(MOBILE, |row| row.h(px(menu::ROW)))
+                    .text_sm()
                     .text_color(text)
                     .child(
-                        Icon::new(IconName::Cpu)
-                            .size_4()
-                            .flex_none()
-                            .text_color(if picked { accent } else { muted }),
-                    )
-                    .child(
-                        v_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(entry.name.clone()))
-                            .children(entry.detail.clone().map(|detail| {
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(if picked { accent.opacity(0.8) } else { muted })
-                                    .child(detail)
-                            })),
+                            .truncate()
+                            .child(entry.name.clone()),
                     )
                     .when(default, |row| {
                         row.child(
@@ -342,7 +333,6 @@ impl ModelMenu {
             motion::band(body, |_| {
                 v_flex()
                     .w_full()
-                    .gap_0p5()
                     .children(rows.take().unwrap_or_default())
                     .into_any_element()
             })
@@ -404,13 +394,13 @@ impl Render for ModelMenu {
                 .w_full()
                 .pt_1()
                 .child(div().mx_1().h(px(1.)).bg(palette.border))
-                .child(div().px_3().pt_2().pb_1().child(slider))
+                .child(div().px_2().pt_1().child(slider))
         });
 
         v_flex()
             .id(SharedString::from(format!("{}/menu", self.spec.key)))
             .track_focus(&self.focus)
-            .w(px(slider::WIDTH + 32.))
+            .w(px(slider::WIDTH + 26.))
             .p_1()
             .popover_style(cx)
             .text_color(palette.text)
@@ -430,7 +420,6 @@ impl Render for ModelMenu {
                     .w_full()
                     .max_h(px(LIST_HEIGHT))
                     .overflow_y_scroll()
-                    .gap_0p5()
                     .children(list),
             )
             .children(effort)

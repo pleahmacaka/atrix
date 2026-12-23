@@ -71,9 +71,11 @@ impl Query {
             (self.tags.iter()).all(|tag| doc.tags.iter().any(|own| own.to_lowercase() == *tag));
         let vault = top(&doc.key).to_lowercase();
         let placed = self.vaults.is_empty() || self.vaults.contains(&vault);
-        let title = doc.title.to_lowercase();
-        let body = doc.body.to_lowercase();
-        let found = (self.words.iter()).all(|word| title.contains(word) || body.contains(word));
+        let found = self.words.is_empty() || {
+            let title = doc.title.to_lowercase();
+            let body = doc.body.to_lowercase();
+            (self.words.iter()).all(|word| title.contains(word) || body.contains(word))
+        };
 
         tagged && placed && found
     }

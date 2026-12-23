@@ -12,7 +12,7 @@ use crate::pop::{Close, Pop};
 use crate::style::Palette;
 use crate::{motion, smooth};
 
-const ROW: f32 = 32.;
+const ROW: f32 = 28.;
 
 const SHOWN: usize = 5;
 
@@ -34,7 +34,6 @@ pub struct Choice {
 struct Menu {
     choices: Vec<Choice>,
     current: String,
-    hint: Option<SharedString>,
     pick: Pick,
 }
 
@@ -81,15 +80,9 @@ impl Picker {
             menu: Menu {
                 choices,
                 current,
-                hint: None,
                 pick,
             },
         }
-    }
-
-    pub fn hint(mut self, hint: Option<&'static str>) -> Self {
-        self.menu.hint = hint.map(SharedString::from);
-        self
     }
 }
 
@@ -246,15 +239,5 @@ fn render_wheel(
         .text_sm()
         .text_color(cx.theme().popover_foreground)
         .child(list)
-        .children(menu.hint.clone().map(|hint| {
-            div()
-                .px(px(INDENT))
-                .pt_1()
-                .pb_0p5()
-                .text_xs()
-                .italic()
-                .text_color(palette.muted)
-                .child(hint)
-        }))
         .into_any_element()
 }

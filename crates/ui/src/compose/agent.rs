@@ -1,15 +1,18 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable, Icon};
+use gpui_kit::component::{Disableable, Icon, Size};
 use gpui_kit::prelude::*;
 use gpui_kit::{Anchor, Context, SharedString, Window, px};
 
 use super::{Compose, Harnesses};
 use crate::agents;
-use crate::menu::Dropdown;
+use crate::menu::{self, Dropdown};
 use crate::motion;
+use crate::options::{self, Offered};
+use crate::settings::Settings;
 use crate::style::Palette;
 
 #[derive(Clone, PartialEq)]
@@ -19,7 +22,48 @@ enum Glyph {
     Named(IconName),
 }
 
+pub(super) struct Offer {
+    harness: String,
+    chosen: BTreeMap<(String, String), String>,
+    options: Offered,
+}
+
 impl Compose {
+    pub(super) fn options(&self, cx: &Context<Self>) -> Offered {
+        let Some(harness) = &self.harness else {
+            return Offered::default();
+        };
+        let mut offer = self.offer.borrow_mut();
+        if let Some(offer) = offer
+            .as_ref()
+            .filter(|offer| offer.harness == *harness && offer.chosen == self.chosen)
+        {
+            return offer.options.clone();
+        }
+
+        let mut options = Settings::get(cx)
+            .options
+            .get(harness)
+            .cloned()
+            .unwrap_or_default();
+        for (option, value) in Settings::defaults(harness, cx) {
+            options::choose(&mut options, &option, &value);
+        }
+        for ((owner, option), value) in &self.chosen {
+            if owner == harness {
+                options::choose(&mut options, option, value);
+            }
+        }
+        let options = Arc::new(options);
+        *offer = Some(Offer {
+            harness: harness.clone(),
+            chosen: self.chosen.clone(),
+            options: options.clone(),
+        });
+
+        options
+    }
+
     pub(super) fn agent_picker(
         &self,
         window: &mut Window,
@@ -52,8 +96,8 @@ impl Compose {
             .rounded_full()
             .size_8()
             .p_0()
-            .child(motion::slot(shown, move |glyph| match glyph {
-                Glyph::Loading => Spinner::new().color(muted).into_any_element(),
+            .child(motion::slot(shown, |glyph| match glyph {
+                Glyph::Loading => motion::spinner(Size::Medium, muted, window),
                 Glyph::Logo(path) => Icon::empty().path(path.clone()).size_4().into_any_element(),
                 Glyph::Named(icon) => Icon::new(*icon).size_4().into_any_element(),
             }))
@@ -65,7 +109,7 @@ impl Compose {
                 for harness in &list {
                     let view = view.clone();
                     let picked = harness.clone();
-                    let item = PopupMenuItem::new(agents::name(harness))
+                    let item = menu::item(agents::name(harness))
                         .checked(current.as_ref() == Some(harness))
                         .on_click(move |_, _, cx| {
                             let picked = picked.clone();

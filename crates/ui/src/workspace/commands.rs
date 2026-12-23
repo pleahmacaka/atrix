@@ -1,14 +1,20 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use atrix_client::SessionEntry;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt, ThemeStyled, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, Global, SharedString, Subscription,
-    Window, anchored, deferred, div, hsla, point, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, Global, ListSizingBehavior, Pixels,
+    SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, anchored, deferred,
+    div, hsla, point, px,
 };
 
-use super::devices::Listing;
+use super::devices::{Listing, Listings};
+use super::roll::roll;
 use super::sessions::{key_text, live_icon};
 use super::{Page, Section, Workspace};
 use crate::smooth::{self, Smooth};
@@ -51,6 +57,19 @@ pub(super) struct Commands {
     active: usize,
     query: String,
     wide: bool,
+    lines: RefCell<Option<(LinesKey, Lines)>>,
+    list: UniformListScrollHandle,
+}
+
+type Lines = Rc<Vec<(SharedString, Line)>>;
+
+#[derive(PartialEq)]
+struct LinesKey {
+    query: String,
+    wide: bool,
+    seen: u64,
+    devices: Listings,
+    channels: Rc<HashSet<String>>,
 }
 
 impl Commands {
@@ -68,9 +87,25 @@ impl Commands {
             active: 0,
             query: String::new(),
             wide: true,
+            lines: RefCell::new(None),
+            list: UniformListScrollHandle::new(),
         };
 
         (commands, subscription)
+    }
+
+    fn view(&self) -> (Pixels, Pixels) {
+        let list = self.list.0.borrow();
+
+        (
+            -list.base_handle.offset().y,
+            list.base_handle.bounds().size.height,
+        )
+    }
+
+    // Smooth owns another handle that stays at 0 for this list, so its glide takes a distance
+    fn glide(&self, top: Pixels, scroll: &Smooth) {
+        scroll.glide(top - self.view().0);
     }
 }
 
@@ -83,34 +118,28 @@ pub(crate) fn searching(window: &Window, cx: &App) -> bool {
         .is_some_and(|searching| searching.0.contains_focused(window, cx))
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-enum Key {
-    Quick(usize),
-    Device(usize),
-    Session(usize, String, String),
-}
-
-impl Key {
-    fn id(&self, prefix: &str) -> SharedString {
-        match self {
-            Self::Quick(index) => format!("{prefix}/quick/{index}"),
-            Self::Device(index) => format!("{prefix}/device/{index}"),
-            Self::Session(device, harness, id) => format!("{prefix}/{device}/{harness}/{id}"),
-        }
-        .into()
-    }
-}
-
 #[derive(Clone)]
 enum Target {
     Quick(usize),
     Session(usize, SessionEntry),
 }
 
-#[derive(Clone)]
 enum Line {
     Label(SharedString),
-    Row(usize, Target),
+    Row {
+        row: usize,
+        target: Target,
+        unread: bool,
+    },
+}
+
+impl Line {
+    fn height(&self) -> f32 {
+        match self {
+            Self::Label(_) => LABEL,
+            Self::Row { .. } => ROW,
+        }
+    }
 }
 
 impl Workspace {
@@ -145,20 +174,42 @@ impl Workspace {
         cx.notify();
     }
 
-    fn lines(&self, cx: &App) -> Vec<(Key, Line)> {
+    fn lines(&self, cx: &App) -> Lines {
         let query = self.commands.input.read(cx).value().trim().to_lowercase();
-        let hit = |texts: &[&str]| {
-            texts
-                .iter()
-                .any(|text| text.to_lowercase().contains(&query))
+        let key = LinesKey {
+            query: query.clone(),
+            wide: self.commands.wide,
+            seen: self.seen.revision(),
+            devices: self.listings(),
+            channels: super::channels::known(cx),
         };
+        let mut cache = self.commands.lines.borrow_mut();
+        if let Some((known, lines)) = cache.as_ref()
+            && *known == key
+        {
+            return lines.clone();
+        }
+
+        let lines = Rc::new(self.build_lines(&query, cx));
+        *cache = Some((key, lines.clone()));
+
+        lines
+    }
+
+    fn build_lines(&self, query: &str, cx: &App) -> Vec<(SharedString, Line)> {
+        let hit = |texts: &[&str]| texts.iter().any(|text| text.to_lowercase().contains(query));
         let mut lines = Vec::new();
         let mut row = 0;
 
         for (index, (icon, label)) in QUICK_ACTIONS.iter().enumerate() {
             let shown = self.commands.wide || *icon != IconName::PanelLeft;
             if shown && hit(&[label]) {
-                lines.push((Key::Quick(index), Line::Row(row, Target::Quick(index))));
+                let line = Line::Row {
+                    row,
+                    target: Target::Quick(index),
+                    unread: false,
+                };
+                lines.push((format!("quick/{index}").into(), line));
                 row += 1;
             }
         }
@@ -178,6 +229,7 @@ impl Workspace {
 
         for (index, device, sessions) in listed {
             let name = device.remote.name.as_str();
+            let id = device.remote.id.to_string();
             let found: Vec<_> = sessions
                 .iter()
                 .filter(|entry| {
@@ -186,11 +238,17 @@ impl Workspace {
                 })
                 .collect();
             if named && !found.is_empty() {
-                lines.push((Key::Device(index), Line::Label(name.to_owned().into())));
+                let label = Line::Label(name.to_owned().into());
+                lines.push((format!("device/{id}").into(), label));
             }
             for entry in found {
-                let key = Key::Session(index, entry.harness.clone(), entry.id.clone());
-                lines.push((key, Line::Row(row, Target::Session(index, entry.clone()))));
+                let key = key_text(&(id.clone(), entry.harness.clone(), entry.id.clone()));
+                let line = Line::Row {
+                    row,
+                    target: Target::Session(index, entry.clone()),
+                    unread: self.seen.unread(&key, entry.updated_at.as_deref()),
+                };
+                lines.push((key.into(), line));
                 row += 1;
             }
         }
@@ -198,10 +256,10 @@ impl Workspace {
         lines
     }
 
-    fn row_count(lines: &[(Key, Line)]) -> usize {
+    fn row_count(lines: &[(SharedString, Line)]) -> usize {
         lines
             .iter()
-            .filter(|(_, line)| matches!(line, Line::Row(..)))
+            .filter(|(_, line)| matches!(line, Line::Row { .. }))
             .count()
     }
 
@@ -220,27 +278,30 @@ impl Workspace {
         self.commands.active = active;
 
         let (mut head, mut top) = (0., 0.);
-        for (_, line) in &lines {
+        for (_, line) in lines.iter() {
             match line {
                 Line::Label(_) => {
                     head = top;
                     top += LABEL;
                 }
-                Line::Row(row, _) if *row == active => break,
-                Line::Row(..) => {
+                Line::Row { row, .. } if *row == active => break,
+                Line::Row { .. } => {
                     top += ROW;
                     head = top;
                 }
             }
         }
-        scroll.reveal(px(head), px(top + ROW));
+
+        let (seen, view) = self.commands.view();
+        let target = seen.max(px(top + ROW) - view).min(px(head));
+        self.commands.glide(target, scroll);
         cx.notify();
     }
 
     fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.commands.active;
-        let target = self.lines(cx).into_iter().find_map(|(_, line)| match line {
-            Line::Row(row, target) if row == active => Some(target),
+        let target = self.lines(cx).iter().find_map(|(_, line)| match line {
+            Line::Row { row, target, .. } if *row == active => Some(target.clone()),
             _ => None,
         });
         if let Some(target) = target {
@@ -264,10 +325,7 @@ impl Workspace {
                 self.section_open = false;
                 self.show(Page::Settings(Section::General), cx);
             }
-            _ => {
-                self.sidebar = !self.sidebar;
-                cx.notify();
-            }
+            _ => self.toggle_sidebar(cx),
         }
     }
 
@@ -289,26 +347,43 @@ impl Workspace {
         if query != self.commands.query {
             self.commands.query = query;
             self.commands.active = 0;
-            scroll.glide(px(0.));
+            self.commands.glide(px(0.), &scroll);
         }
         let lines = self.lines(cx);
         let count = Self::row_count(&lines);
         self.commands.active = self.commands.active.min(count.saturating_sub(1));
 
-        let rows: Vec<AnyElement> = motion::presence_list("commands-lines", lines, window, cx)
-            .iter()
-            .map(|line| {
-                let body = self.render_line(&line.value, line.leaving, &palette, window, cx);
-                motion::edge(div().child(motion::row(line, body))).into_any_element()
-            })
+        let items = (lines.iter().enumerate())
+            .map(|(at, (key, _))| (key.clone(), (lines.clone(), at)))
             .collect();
+        let rows = motion::presence_list("commands-lines", items, window, cx);
+        let active = self.commands.active;
+        let view = cx.entity().downgrade();
         let empty = motion::presence("commands-empty", (count == 0).then_some(()), window, cx);
-        let list = v_flex()
-            .id("commands-list")
-            .max_h(px(room.clamp(ROW, LIST)))
-            .overflow_y_scroll()
-            .children(rows);
-        let list = smooth::region(SCROLL, list, window, cx).surface(cx.theme().popover);
+        let list = roll(
+            "commands-list",
+            rows,
+            px(0.),
+            |(lines, at)| px(lines.get(*at).map_or(0., |(_, line)| line.height())),
+            window,
+            move |phase, _, _| {
+                let (lines, at) = phase.value.clone();
+                let row = CommandLine {
+                    lines,
+                    at,
+                    active: (!phase.leaving).then_some(active),
+                    view: view.clone(),
+                };
+
+                row.into_any_element()
+            },
+        )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .track_scroll(&self.commands.list)
+        .w_full()
+        .max_h(px(room.clamp(ROW, LIST)));
+        let handle = self.commands.list.0.borrow().base_handle.clone();
+        let list = smooth::scroll(SCROLL, handle, list, window, cx).surface(cx.theme().popover);
 
         let field = h_flex()
             .h(px(FIELD))
@@ -378,16 +453,23 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+}
 
-    fn render_line(
-        &self,
-        line: &Line,
-        leaving: bool,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (row, target) = match line {
+#[derive(IntoElement)]
+struct CommandLine {
+    lines: Lines,
+    at: usize,
+    active: Option<usize>,
+    view: WeakEntity<Workspace>,
+}
+
+impl RenderOnce for CommandLine {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let Some((key, line)) = self.lines.get(self.at) else {
+            return div().into_any_element();
+        };
+        let (row, target, unread) = match line {
             Line::Label(name) => {
                 return h_flex()
                     .h(px(LABEL))
@@ -399,18 +481,19 @@ impl Workspace {
                     .child(name.clone())
                     .into_any_element();
             }
-            Line::Row(row, target) => (*row, target.clone()),
+            Line::Row {
+                row,
+                target,
+                unread,
+            } => (*row, target, *unread),
         };
-        let key = match &target {
-            Target::Quick(index) => Key::Quick(*index),
-            Target::Session(device, entry) => {
-                Key::Session(*device, entry.harness.clone(), entry.id.clone())
-            }
-        };
-        let on = !leaving && self.commands.active == row;
+        let id = |part: &str| SharedString::from(format!("{part}/{key}"));
+        let on = self.active == Some(row);
+        let (hovering, clicked) = (self.view.clone(), self.view);
+        let chosen = target.clone();
 
         let base = h_flex()
-            .id(key.id("command"))
+            .id(id("command"))
             .relative()
             .flex_none()
             .h(px(ROW))
@@ -419,41 +502,44 @@ impl Workspace {
             .items_center()
             .rounded_lg()
             .cursor_pointer()
-            .child(motion::highlight(key.id("command-hot"), on, palette.hover))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered && this.commands.active != row {
-                    this.commands.active = row;
-                    cx.notify();
+            .child(motion::highlight(id("command-hot"), on, palette.hover))
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered {
+                    return;
                 }
-            }))
-            .on_click({
-                let target = target.clone();
-                cx.listener(move |this, _, window, cx| this.run_target(target.clone(), window, cx))
+                let _ = hovering.update(cx, |this, cx| {
+                    if this.commands.active != row {
+                        this.commands.active = row;
+                        cx.notify();
+                    }
+                });
+            })
+            .on_click(move |_, window, cx| {
+                let chosen = chosen.clone();
+                let _ = clicked.update(cx, |this, cx| this.run_target(chosen, window, cx));
             });
 
         match target {
             Target::Quick(index) => {
-                let Some((icon, label)) = QUICK_ACTIONS.get(index).copied() else {
+                let Some((icon, label)) = QUICK_ACTIONS.get(*index).copied() else {
                     return base.into_any_element();
                 };
-                base.child(Icon::new(icon).relative().text_color(palette.muted))
+                let mark = h_flex()
+                    .relative()
+                    .flex_none()
+                    .size_5()
+                    .justify_center()
+                    .child(Icon::new(icon).text_color(palette.muted));
+
+                base.child(mark)
                     .child(div().relative().child(label))
                     .into_any_element()
             }
-            Target::Session(device, entry) => {
-                let Some(known) = self.devices.get(device) else {
-                    return base.into_any_element();
-                };
-                let text = key_text(&(
-                    known.remote.id.to_string(),
-                    entry.harness.clone(),
-                    entry.id.clone(),
-                ));
-                let unread = self.seen.unread(&text, entry.updated_at.as_deref());
+            Target::Session(_, entry) => {
                 let bright = unread || entry.open || entry.live;
 
                 base.when(!bright, |row| row.text_color(palette.muted))
-                    .child(live_icon(&text, &entry, palette, window, cx))
+                    .child(live_icon(key, entry, &palette, window, cx))
                     .child(
                         div()
                             .relative()

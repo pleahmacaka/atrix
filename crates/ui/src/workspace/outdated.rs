@@ -3,7 +3,6 @@ use std::rc::Rc;
 use atrix_client::{Agent, Remote};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Context, SharedString, WeakEntity, Window, div, px};
@@ -12,6 +11,7 @@ use super::{MOBILE, Workspace};
 use crate::inbox::{Inbox, Item, Kind, Progress, State};
 use crate::settings::Settings;
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{agents, motion, spawn};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -145,6 +145,7 @@ pub(super) fn icon(id: SharedString, name: IconName, tip: &'static str) -> Butto
     Button::new(id)
         .ghost()
         .xsmall()
+        .reach()
         .icon(Icon::new(name))
         .tooltip(tip)
         .cursor_pointer()
@@ -252,14 +253,15 @@ pub(super) fn side(
 
     Some(
         motion::slot(phases, move |offer| match offer {
-            Offer::Busy(busy) => div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(ShimmerText::new(match busy {
+            Offer::Busy(busy) => {
+                let text = match busy {
                     Upkeep::Restarting => "Restarting",
                     _ => "Updating",
-                }))
-                .into_any_element(),
+                };
+                let line = div().text_xs().text_color(palette.muted).child(text);
+
+                motion::pulse(id("busy"), line, window)
+            }
             Offer::Update => {
                 let harness = harness.clone();
                 let version = update.clone().unwrap_or_default();

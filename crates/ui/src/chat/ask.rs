@@ -3,19 +3,20 @@ use std::collections::{BTreeMap, HashMap};
 use acp_room::event::Event;
 use agent_client_protocol::v1::schema::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
-    RequestPermissionOutcome, SelectedPermissionOutcome,
+    PermissionOption, RequestPermissionOutcome, SelectedPermissionOutcome,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Window, div};
+use gpui_kit::{AnyElement, Context, Div, Entity, SharedString, Window, div, relative, rems};
 
 use super::Chat;
 use crate::style::Palette;
+use crate::touch::{MOBILE, Touch};
 use crate::transcript::{Field, Item};
-use crate::{menu, motion};
+use crate::{menu, motion, smooth};
 
 type Slot = (String, String);
 
@@ -27,18 +28,7 @@ pub struct Answers {
 
 impl Chat {
     pub(super) fn pending(&self) -> Option<usize> {
-        self.transcript.items.iter().rposition(|item| {
-            matches!(
-                item,
-                Item::Permission {
-                    answered: false,
-                    ..
-                } | Item::Question {
-                    answered: false,
-                    ..
-                }
-            )
-        })
+        self.transcript.pending()
     }
 
     fn answer(&mut self, id: String, option: String, cx: &mut Context<Self>) {
@@ -108,7 +98,7 @@ impl Chat {
     }
 
     pub(super) fn ensure_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for item in &self.transcript.items {
+        for item in self.transcript.unanswered() {
             let Item::Question { id, fields, .. } = item else {
                 continue;
             };
@@ -131,182 +121,181 @@ impl Chat {
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        match item {
+    ) -> AnyElement {
+        let (body, actions) = match item {
             Item::Permission {
-                id,
-                title,
-                options,
-                answered,
-            } => {
-                Some(
-                    v_flex()
-                        .gap_3()
-                        .p_4()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.raised)
-                        .child(div().font_semibold().child("Permission requested"))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.muted)
-                                .child(SharedString::from(title.clone())),
-                        )
-                        .child(h_flex().gap_2().flex_wrap().children(
-                            options.iter().enumerate().map(|(n, option)| {
-                                let id = id.clone();
-                                let picked = option.option_id.0.to_string();
-                                Button::new(("permission", index * 16 + n))
-                                    .small()
-                                    .when(n == 0, |button| button.primary())
-                                    .when(n > 0, |button| button.outline())
-                                    .label(SharedString::from(option.name.clone()))
-                                    .disabled(*answered)
-                                    .when(!*answered, |button| button.cursor_pointer())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.answer(id.clone(), picked.clone(), cx)
-                                    }))
-                            }),
-                        ))
-                        .into_any_element(),
-                )
-            }
+                id, title, options, ..
+            } => (
+                permission(title, palette),
+                self.render_options(index, id, options, false, cx),
+            ),
             Item::Question {
                 id,
                 message,
                 fields,
-                answered,
-            } => Some(
+                ..
+            } => (
                 v_flex()
-                    .p_4()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.raised)
-                    .child(
+                    .gap_3()
+                    .children((!message.is_empty()).then(|| heading(message)))
+                    .children(self.render_fields(id, fields, palette, window, cx)),
+                self.render_submit(id, fields, cx),
+            ),
+            _ => return div().into_any_element(),
+        };
+        let body = div()
+            .id(("ask", index))
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .child(body);
+
+        card(palette)
+            .max_h(rems(26.))
+            .shadow_md()
+            .child(smooth::region(("ask-scroll", index), body, window, cx).surface(palette.raised))
+            .child(actions.flex_none().px_4().pt_3())
+            .into_any_element()
+    }
+
+    pub(super) fn render_answered(
+        &self,
+        index: usize,
+        item: &Item,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match item {
+            Item::Permission {
+                id, title, options, ..
+            } => card(palette)
+                .px_4()
+                .gap_3()
+                .child(permission(title, palette))
+                .child(self.render_options(index, id, options, true, cx))
+                .into_any_element(),
+            Item::Question {
+                message, replies, ..
+            } => {
+                let muted = palette.muted;
+
+                card(palette)
+                    .px_4()
+                    .gap_2()
+                    .children((!message.is_empty()).then(|| heading(message)))
+                    .children(replies.iter().map(|reply| {
                         h_flex()
                             .items_start()
-                            .gap_2()
-                            .font_semibold()
-                            .child(
-                                Icon::new(IconName::CircleQuestionMark)
-                                    .size_4()
+                            .gap_3()
+                            .text_sm()
+                            .children(reply.title.clone().map(|title| {
+                                div()
                                     .flex_none()
-                                    .mt_0p5(),
-                            )
+                                    .max_w(relative(0.4))
+                                    .text_color(muted)
+                                    .child(SharedString::from(title))
+                            }))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(SharedString::from(message.clone())),
-                            ),
-                    )
-                    .children(self.render_question(id, fields, *answered, palette, window, cx))
-                    .into_any_element(),
-            ),
-            _ => None,
+                                    .child(SharedString::from(reply.text.clone())),
+                            )
+                    }))
+                    .when(replies.is_empty(), |card| {
+                        card.child(div().text_sm().text_color(muted).child("Skipped"))
+                    })
+                    .into_any_element()
+            }
+            _ => div().into_any_element(),
         }
     }
 
-    fn render_question(
+    fn render_options(
         &self,
+        index: usize,
         id: &str,
-        fields: &[Field],
+        options: &[PermissionOption],
         answered: bool,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let done = motion::presence(
-            SharedString::from(format!("{id}/answered")),
-            answered.then_some(()),
-            window,
-            cx,
-        );
-        let form = motion::presence(
-            SharedString::from(format!("{id}/form")),
-            (!answered).then_some(()),
-            window,
-            cx,
-        );
-
-        done.iter()
-            .map(|phase| {
-                motion::row(
-                    phase,
-                    div()
-                        .pt_4()
-                        .text_sm()
-                        .text_color(palette.muted)
-                        .child("Answered"),
-                )
-            })
-            .chain(
-                form.iter().map(|phase| {
-                    motion::row(phase, self.render_form(id, fields, palette, window, cx))
-                }),
-            )
-            .collect()
-    }
-
-    fn render_form(
-        &self,
-        id: &str,
-        fields: &[Field],
-        palette: &Palette,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut form = v_flex().gap_4().pt_4();
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children(options.iter().enumerate().map(|(n, option)| {
+                let id = id.to_owned();
+                let picked = option.option_id.0.to_string();
 
-        for field in fields {
-            let slot = (id.to_owned(), field.key.clone());
+                Button::new(("permission", index * 16 + n))
+                    .small()
+                    .press()
+                    .when(n == 0, |button| button.primary())
+                    .when(n > 0, |button| button.outline())
+                    .label(SharedString::from(option.name.clone()))
+                    .disabled(answered)
+                    .when(!answered, |button| button.cursor_pointer())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.answer(id.clone(), picked.clone(), cx)
+                    }))
+            }))
+    }
 
-            if field.choices.is_empty() {
-                if let Some(note) = self.answers.notes.get(&slot) {
-                    form = form.child(menu::editable(note).child(menu::input(
-                        note,
-                        window,
-                        cx,
-                        |input| input.small(),
-                    )));
-                }
-                continue;
-            }
-
-            form = form.child(self.render_choices(id, field, palette, window, cx));
-        }
-
+    fn render_submit(&self, id: &str, fields: &[Field], cx: &mut Context<Self>) -> Div {
         let submit_fields = fields.to_vec();
         let submit_id = id.to_owned();
         let skip_id = id.to_owned();
 
-        form.child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new(SharedString::from(format!("{id}/submit")))
-                        .small()
-                        .primary()
-                        .label("Submit")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reply(&submit_id, &submit_fields, true, cx)
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("{id}/skip")))
-                        .small()
-                        .ghost()
-                        .label("Skip")
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.reply(&skip_id, &[], false, cx)),
-                        ),
-                ),
-        )
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new(SharedString::from(format!("{id}/submit")))
+                    .small()
+                    .press()
+                    .primary()
+                    .label("Submit")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reply(&submit_id, &submit_fields, true, cx)
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id}/skip")))
+                    .small()
+                    .press()
+                    .ghost()
+                    .label("Skip")
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.reply(&skip_id, &[], false, cx)),
+                    ),
+            )
+    }
+
+    fn render_fields(
+        &self,
+        id: &str,
+        fields: &[Field],
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        fields
+            .iter()
+            .filter_map(|field| {
+                if !field.choices.is_empty() {
+                    let choices = self.render_choices(id, field, palette, window, cx);
+                    return Some(choices.into_any_element());
+                }
+                let slot = (id.to_owned(), field.key.clone());
+                let note = self.answers.notes.get(&slot)?;
+
+                let input = menu::input(note, window, cx, |input| {
+                    if MOBILE { input.large() } else { input.small() }
+                });
+
+                Some(menu::editable(note).child(input).into_any_element())
+            })
+            .collect()
     }
 
     fn render_choices(
@@ -362,9 +351,9 @@ impl Chat {
             let row = h_flex()
                 .id(key.clone())
                 .relative()
-                .gap_3()
-                .px_3()
-                .py_2()
+                .gap_2p5()
+                .px_2p5()
+                .py_1p5()
                 .rounded_lg()
                 .border_1()
                 .border_color(palette.border)
@@ -394,6 +383,49 @@ impl Chat {
             motion::hovered(key, row, window, cx, move |row, t| row.bg(hover.opacity(t)))
         });
 
-        v_flex().gap_2().child(heading).children(rows)
+        v_flex()
+            .gap_2()
+            .child(heading)
+            .child(v_flex().gap_1().children(rows))
     }
+}
+
+fn card(palette: &Palette) -> Div {
+    v_flex()
+        .py_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.raised)
+}
+
+fn permission(title: &str, palette: &Palette) -> Div {
+    v_flex()
+        .gap_3()
+        .child(div().font_semibold().child("Permission requested"))
+        .child(
+            div()
+                .text_sm()
+                .text_color(palette.muted)
+                .child(SharedString::from(title.to_owned())),
+        )
+}
+
+fn heading(message: &str) -> Div {
+    h_flex()
+        .items_start()
+        .gap_2()
+        .font_semibold()
+        .child(
+            Icon::new(IconName::CircleQuestionMark)
+                .size_4()
+                .flex_none()
+                .mt_0p5(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(SharedString::from(message.to_owned())),
+        )
 }

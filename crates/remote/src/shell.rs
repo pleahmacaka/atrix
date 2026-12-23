@@ -88,8 +88,8 @@ pub fn output(link: &Link, args: args::BashOutput) -> Result<String, String> {
         )
     })?;
     let mut job = lock(&job);
-    let fresh = String::from_utf8_lossy(&job.output[job.shown..]).into_owned();
-    job.shown = job.output.len();
+    let fresh = std::mem::take(&mut job.output);
+    let fresh = String::from_utf8_lossy(&fresh);
     let status = match (job.done, &job.signal, job.code) {
         (false, _, _) => "running".to_owned(),
         (true, Some(signal), _) => format!("stopped by signal {signal}"),
@@ -233,11 +233,17 @@ pub async fn glob(link: &Link, args: args::Glob) -> Result<String, String> {
         .compile_matcher();
 
     let root = quote(&path);
+    let name = args.pattern.rsplit('/').next().unwrap_or_default();
+    let name = if name.is_empty() || name.contains(['{', '}', '[', ']', '\\']) {
+        String::new()
+    } else {
+        format!("-name {} ", quote(name))
+    };
     // BSD find has no -printf, so macOS hosts fall back to stat -f
     let script = format!(
         "if find / -maxdepth 0 -printf '' 2>/dev/null; then \
-         find {root} -name .git -prune -o -type f -printf '%T@\\t%p\\n' 2>/dev/null; \
-         else find {root} -name .git -prune -o -type f -exec stat -f '%m%t%N' {{}} + 2>/dev/null; \
+         find {root} -name .git -prune -o -type f {name}-printf '%T@\\t%p\\n' 2>/dev/null; \
+         else find {root} -name .git -prune -o -type f {name}-exec stat -f '%m%t%N' {{}} + 2>/dev/null; \
          fi | head -n 100000"
     );
     let output = link.run(&script, SEARCH_TIMEOUT).await.map_err(failed)?;

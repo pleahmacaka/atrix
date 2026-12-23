@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClipboardEntry, ClipboardItem, Context, Div, ExternalPaths, Image, ImageFormat,
-    ObjectFit, PathPromptOptions, SharedString, Window, div, img, rems,
+    PathPromptOptions, SharedString, Window, div, rems,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,14 +27,22 @@ const ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024;
 
 const THUMB: f32 = 4.;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Attachment {
     id: usize,
     tag: String,
     name: String,
-    pub block: ContentBlock,
-    #[serde(skip)]
+    pub block: Arc<ContentBlock>,
+    pub(super) file: String,
     preview: Option<Arc<Image>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Saved<'a> {
+    id: usize,
+    tag: Cow<'a, str>,
+    name: Cow<'a, str>,
+    block: Cow<'a, ContentBlock>,
 }
 
 impl Attachment {
@@ -43,7 +52,8 @@ impl Attachment {
             id,
             tag,
             name,
-            block,
+            block: Arc::new(block),
+            file: format!("{}.json", ulid::Ulid::generate()),
             preview,
         }
     }
@@ -52,8 +62,22 @@ impl Attachment {
         &self.name
     }
 
-    pub(super) fn revive(self) -> Self {
-        Self::new(self.id, self.tag, self.name, self.block)
+    pub(super) fn saved(&self) -> Saved<'_> {
+        Saved {
+            id: self.id,
+            tag: Cow::Borrowed(&self.tag),
+            name: Cow::Borrowed(&self.name),
+            block: Cow::Borrowed(&self.block),
+        }
+    }
+
+    pub(super) fn revive(saved: Saved<'_>) -> Self {
+        Self::new(
+            saved.id,
+            saved.tag.into_owned(),
+            saved.name.into_owned(),
+            saved.block.into_owned(),
+        )
     }
 }
 
@@ -216,8 +240,8 @@ impl Chat {
             })
             .collect();
 
-        compose::chips("chips", items, window, cx, |item, cx| {
-            chip(item, palette, cx)
+        compose::chips("chips", items, window, cx, |item, window, cx| {
+            self.render_chip(item, palette, window, cx)
         })
     }
 }
@@ -230,27 +254,40 @@ struct Chip {
     harness: Option<String>,
 }
 
-fn chip(chip: &Chip, palette: &Palette, cx: &Context<Chat>) -> Div {
-    let id = chip.id;
-    let close = Button::new(("detach", id)).on_click(cx.listener(move |this, _, window, cx| {
-        cx.stop_propagation();
-        this.detach(id, window, cx);
-    }));
+impl Chat {
+    fn render_chip(
+        &self,
+        chip: &Chip,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = chip.id;
+        let close =
+            Button::new(("detach", id)).on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.detach(id, window, cx);
+            }));
 
-    match (&chip.harness, &chip.preview) {
-        (Some(harness), _) => compose::chip(
-            mention::chip(harness, chip.name.clone(), palette).pl_1(),
-            close,
-            palette,
-        ),
-        (None, Some(image)) => thumb(id, image.clone(), close, palette, cx),
-        (None, None) => compose::chip(file_chip(chip, palette).pl_1(), close, palette),
+        match (&chip.harness, &chip.preview) {
+            (Some(harness), _) => compose::chip(
+                mention::chip(harness, chip.name.clone(), palette).pl_1(),
+                close,
+                palette,
+            ),
+            (None, Some(image)) => {
+                let picture = self.thumb(image, window, cx);
+                thumb(id, image.clone(), picture, close, palette, cx)
+            }
+            (None, None) => compose::chip(file_chip(chip, palette).pl_1(), close, palette),
+        }
     }
 }
 
 fn thumb(
     id: usize,
     image: Arc<Image>,
+    preview: AnyElement,
     close: Button,
     palette: &Palette,
     cx: &Context<Chat>,
@@ -265,7 +302,7 @@ fn thumb(
         .border_color(palette.border)
         .bg(palette.bubble)
         .cursor_pointer()
-        .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+        .child(preview)
         .child(
             div()
                 .absolute()

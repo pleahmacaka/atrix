@@ -17,13 +17,15 @@ mod toc;
 mod trash;
 mod tree;
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, EventEmitter, Global, SharedString, Subscription, Task,
@@ -32,10 +34,12 @@ use gpui_kit::{
 
 use self::history::History;
 use self::page::Page;
-use self::store::{Doc, Trashed, Vault};
+use self::store::{Doc, Edit, Trashed, Vault};
+use self::sync::Theirs;
 use self::tree::Naming;
 use crate::style::Palette;
 use crate::touch::{MOBILE, Touch};
+use crate::workspace::{back_button, page_title};
 use crate::{Profile, motion};
 
 #[derive(Default)]
@@ -62,7 +66,10 @@ pub struct Knowledge {
     search: Option<Entity<InputState>>,
     hint: usize,
     holders: borrow::Holders,
-    lent: std::collections::BTreeMap<String, String>,
+    lent: borrow::Texts,
+    sending: HashSet<String>,
+    unsent: BTreeMap<String, (Doc, Edit)>,
+    asked: Option<Instant>,
     note: Option<SharedString>,
     graph: graph::Layout,
     followed: u64,
@@ -73,11 +80,17 @@ pub struct Knowledge {
     armed: Option<(String, Task<()>)>,
     naming: Option<Naming>,
     failure: Option<SharedString>,
-    conflict: Option<Doc>,
+    conflict: Option<Theirs>,
     history: Option<History>,
+    still: Option<doc::Still>,
+    backlinks: RefCell<doc::Backlinks>,
+    markdown: RefCell<(u64, HashMap<u64, SharedString>)>,
+    tree: Option<nav::Tree>,
     cleared: bool,
     remote: Option<atrix_client::Remote>,
     serial: u64,
+    pulse: u64,
+    hidden: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,6 +127,9 @@ impl Knowledge {
             hint: 0,
             holders: Default::default(),
             lent: Default::default(),
+            sending: HashSet::new(),
+            unsent: BTreeMap::new(),
+            asked: None,
             note: None,
             graph: graph::Layout::default(),
             followed,
@@ -126,9 +142,15 @@ impl Knowledge {
             failure: None,
             conflict: None,
             history: None,
+            still: None,
+            backlinks: RefCell::default(),
+            markdown: RefCell::default(),
+            tree: None,
             cleared: false,
             remote: None,
             serial: 0,
+            pulse: 0,
+            hidden: false,
             _subscriptions: vec![following],
         };
         knowledge.reload(cx);
@@ -142,28 +164,22 @@ impl Knowledge {
             self.loaded = true;
             return;
         };
+        self.asked = None;
         self.flush(cx);
-        let opened = self.current().map(|doc| doc.id.clone());
+        let serial = self.serial;
 
         let loading = cx
             .background_executor()
-            .spawn(async move { (store::load(&root), store::trashed(&root)) });
+            .spawn(async move { store::read(&root) });
         cx.spawn(async move |this, cx| {
-            let (mut vault, trash) = loading.await;
+            let disk = loading.await;
             let _ = this.update(cx, |this, cx| {
-                this.lend_into(&mut vault);
-                this.vault = vault;
-                this.serial += 1;
-                this.trash = trash;
-                this.loaded = true;
-                this.page = None;
-                this.note = None;
-                this.conflict = None;
-                this.history = None;
-                if let Some(doc) = opened.and_then(|id| this.doc(&id)) {
-                    this.open = Some(doc.key.clone());
+                if this.serial != serial {
+                    this.reload(cx);
+                    return;
                 }
-                this.graph.sync(&this.vault.docs);
+                this.loaded = true;
+                this.merge(disk, cx);
                 cx.notify();
             });
         })
@@ -175,6 +191,7 @@ impl Knowledge {
         self.flush(cx);
         self.naming = None;
         self.cleared = true;
+        self.hidden = true;
         cx.notify();
     }
 
@@ -206,14 +223,15 @@ impl Knowledge {
         }
         self.note = None;
         self.flush(cx);
-        if self.note.is_some() {
+        let kept = (self.current()).is_some_and(|doc| self.unsent.contains_key(&doc.id));
+        if self.conflict.is_some() || (self.note.is_some() && !kept) {
             cx.notify();
             return;
         }
+        self.keep_still(cx);
         self.open = Some(key);
         self.page = None;
         self.note = None;
-        self.conflict = None;
         self.history = None;
         cx.notify();
     }
@@ -224,6 +242,7 @@ impl Knowledge {
 
     pub fn set_remote(&mut self, remote: Option<atrix_client::Remote>) {
         self.remote = remote;
+        self.hidden = false;
     }
 
     pub fn set_back(&mut self, back: bool) {
@@ -383,23 +402,14 @@ impl Render for Knowledge {
         let title = h_flex()
             .gap_2()
             .when(self.back, |row| {
-                row.child(
-                    Button::new("kg-back")
-                        .ghost()
-                        .small()
-                        .touch()
-                        .icon(Icon::new(IconName::ArrowLeft))
-                        .occlude()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.step_back(cx) {
-                                cx.emit(Leave);
-                            }
-                        })),
-                )
+                row.child(back_button().on_click(cx.listener(|this, _, _, cx| {
+                    if !this.step_back(cx) {
+                        cx.emit(Leave);
+                    }
+                })))
             })
             .min_w_0()
-            .child(div().truncate().font_semibold().child("Knowledge"));
+            .child(page_title("Knowledge"));
         let header =
             crate::workspace::header(
                 h_flex()
@@ -433,9 +443,7 @@ impl Render for Knowledge {
                             ),
                     ),
                 cx,
-            )
-            .border_b_1()
-            .border_color(palette.border);
+            );
 
         let body = if self.back {
             let shown = motion::presence("kg-narrow", Some(self.listing()), window, cx);

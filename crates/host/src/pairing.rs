@@ -1,52 +1,89 @@
 use std::sync::Arc;
+use std::time::Instant;
 
-use anyhow::Context;
-use atrix_client::{DENIED, Member, Remote};
+use atrix_client::{DENIED, INVITE_LIFETIME, Member, Remote};
 use iroh::EndpointId;
 
 use crate::{Caller, Host, lock};
 
 impl Host {
-    pub(crate) fn pair(self: &Arc<Self>, link: &str) -> anyhow::Result<()> {
-        let device = Remote::parse(link).context("not a device link")?;
+    pub(crate) async fn pair(self: &Arc<Self>, link: &str) -> anyhow::Result<()> {
+        let device = Remote::resolve(link).await?;
         if device.id == self.me.id {
             return Ok(());
         }
 
-        let added = {
-            let mut roster = lock(&self.roster);
-            let added = roster.add(&device);
-            if added {
-                roster.save();
-            }
-            added
+        let offer = {
+            let mut offer = lock(&self.roster).clone();
+            offer.add(&device);
+            offer.all()
         };
-
-        if added {
-            let host = self.clone();
-            tokio::spawn(async move {
-                let roster = lock(&host.roster).all();
-                match device.join(&roster).await {
-                    Ok(theirs) => host.absorb(device.id, &theirs),
-                    Err(error) => log::warn!("cannot pair with {}: {error:#}", device.name),
-                }
-                host.spread();
-            });
+        let theirs = device.join(&offer).await?;
+        {
+            let mut roster = lock(&self.roster);
+            roster.add(&device);
+            roster.save();
         }
+        self.absorb(device.id, &theirs);
+        self.spread();
 
         Ok(())
     }
 
-    pub(crate) fn join(self: &Arc<Self>, incoming: &[Member]) -> Vec<Member> {
+    pub(crate) fn join(
+        self: &Arc<Self>,
+        caller: Caller,
+        incoming: &[Member],
+    ) -> Option<Vec<Member>> {
+        let from = self.caller_id(caller);
+        let invited = (lock(&self.admitted).remove(&from))
+            .is_some_and(|since| since.elapsed() < INVITE_LIFETIME);
+        if !invited && !self.privileged(caller) {
+            return None;
+        }
+
         let roster = {
             let mut roster = lock(&self.roster);
-            roster.adopt(incoming);
+            roster.adopt(from, incoming);
             roster.save();
             roster.all()
         };
         self.spread();
 
-        roster
+        Some(roster)
+    }
+
+    pub(crate) fn redeem(
+        self: &Arc<Self>,
+        caller: Caller,
+        code: &str,
+        guest: Option<&str>,
+    ) -> String {
+        let born = lock(&self.invites).remove(code);
+        if born.is_none_or(|born| born.elapsed() >= INVITE_LIFETIME) {
+            return DENIED.to_owned();
+        }
+        lock(&self.redeemed).insert(code.to_owned());
+
+        if let Caller::Peer(id) = caller {
+            match guest {
+                Some(name) => {
+                    {
+                        let mut roster = lock(&self.roster);
+                        roster.add(&Remote::guest(id, name));
+                        roster.save();
+                    }
+                    self.spread();
+                }
+                None => {
+                    let mut admitted = lock(&self.admitted);
+                    admitted.retain(|_, since| since.elapsed() < INVITE_LIFETIME);
+                    admitted.insert(id, Instant::now());
+                }
+            }
+        }
+
+        self.me().link()
     }
 
     pub(crate) fn sync(
@@ -68,7 +105,7 @@ impl Host {
         let changed = {
             let mut roster = lock(&self.roster);
             let trusted = roster.trusted(from);
-            let changed = roster.merge(incoming, trusted);
+            let changed = roster.merge(from, incoming, trusted);
             if changed {
                 roster.save();
             }
@@ -103,7 +140,8 @@ impl Host {
     pub(crate) fn unpair(self: &Arc<Self>, caller: Caller, id: EndpointId) -> String {
         let removed = {
             let mut roster = lock(&self.roster);
-            if id == self.me.id || !roster.trusted(self.caller_id(caller)) {
+            let from = self.caller_id(caller);
+            if id == self.me.id || (from != id && !roster.trusted(from)) {
                 return DENIED.to_owned();
             }
             let removed = roster.unpair(id);
@@ -111,17 +149,22 @@ impl Host {
             removed
         };
 
-        if let Some(device) = removed {
-            self.send(device);
+        if let Some(member) = removed {
+            if let Some(device) = member.remote() {
+                self.send(device);
+            }
             self.spread();
         }
 
         "ok".to_owned()
     }
 
-    pub(crate) fn rename(self: &Arc<Self>, id: EndpointId, name: &str) {
+    pub(crate) fn rename(self: &Arc<Self>, caller: Caller, id: EndpointId, name: &str) -> String {
         let changed = {
             let mut roster = lock(&self.roster);
+            if matches!(caller, Caller::Peer(from) if from != id && !roster.trusted(from)) {
+                return DENIED.to_owned();
+            }
             let changed = roster.rename(id, name);
             if changed {
                 roster.save();
@@ -132,6 +175,8 @@ impl Host {
         if changed {
             self.spread();
         }
+
+        "ok".to_owned()
     }
 
     pub(crate) fn spread(self: &Arc<Self>) {

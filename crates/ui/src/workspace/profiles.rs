@@ -4,8 +4,6 @@ use atrix_client::{Agent, Profile, Profiles, Remote};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -13,17 +11,17 @@ use gpui_kit::{
     Anchor, AnyElement, App, Context, Entity, Global, SharedString, WeakEntity, Window, div,
 };
 
-use super::preferences::{failure, reveal};
+use super::preferences::{card, failure, reveal, row as setting};
 use super::{Workspace, outdated};
 use crate::inbox::{Inbox, Item, Kind, Progress, State};
 use crate::menu::{self, Dropdown};
-use crate::style::Palette;
+use crate::style::{self, Palette};
+use crate::touch::Touch;
 use crate::{agents, motion, spawn};
 
 #[derive(Default)]
 struct Book {
     lists: Vec<(Remote, Profiles)>,
-    loading: bool,
     generation: u64,
     busy: HashSet<String>,
     form: Option<Form>,
@@ -87,69 +85,59 @@ fn answered<T, E>(result: Result<anyhow::Result<T>, E>) -> anyhow::Result<T> {
 
 impl Workspace {
     pub(super) fn ensure_profiles(&self, cx: &mut Context<Self>) {
-        let stale =
-            book(cx).is_none_or(|book| !book.loading && book.lists.len() != self.devices.len());
+        let wanted = self.devices.iter().map(|device| device.remote.id);
+        let stale = book(cx).is_none_or(|book| {
+            let listed = book.lists.iter().map(|(remote, _)| remote.id);
+            listed.ne(wanted)
+        });
         if stale {
             self.load_profiles(cx);
         }
     }
 
     fn load_profiles(&self, cx: &mut Context<Self>) {
-        if book(cx).is_some_and(|book| book.loading) {
-            return;
-        }
+        let remotes = self.remotes();
         let mut generation = 0;
         edit(cx, |book| {
-            book.loading = true;
             book.generation += 1;
             generation = book.generation;
+            let mut known = std::mem::take(&mut book.lists);
+            book.lists = remotes
+                .iter()
+                .map(|remote| {
+                    let at = known.iter().position(|(known, _)| known.id == remote.id);
+                    let listed = at.map(|at| known.swap_remove(at).1);
+
+                    (remote.clone(), listed.unwrap_or_default())
+                })
+                .collect();
         });
-        let remotes: Vec<Remote> = (self.devices.iter())
-            .map(|device| device.remote.clone())
-            .collect();
-        let listed = spawn(
-            cx,
-            futures::future::join_all(remotes.clone().into_iter().map(|remote| async move {
-                let profiles = remote.profiles().await.unwrap_or_default();
 
-                (remote, profiles)
-            })),
-        );
-        let refreshed = spawn(
-            cx,
-            futures::future::join_all(
-                remotes
-                    .into_iter()
-                    .map(|remote| async move { remote.refresh_profiles().await.ok() }),
-            ),
-        );
-
-        cx.spawn(async move |this, cx| {
-            let lists = listed.await.unwrap_or_default();
-            let _ = this.update(cx, |_, cx| {
-                edit(cx, |book| {
-                    book.lists = lists;
-                    book.loading = false;
-                });
-                cx.notify();
-            });
-
-            let fresh = refreshed.await.unwrap_or_default();
-            let _ = this.update(cx, |_, cx| {
-                edit(cx, |book| {
-                    if book.generation != generation {
-                        return;
-                    }
-                    for (slot, fresh) in book.lists.iter_mut().zip(fresh) {
-                        if let Some(fresh) = fresh {
-                            slot.1 = fresh;
-                        }
-                    }
-                });
-                cx.notify();
-            });
-        })
-        .detach();
+        for (slot, remote) in remotes.into_iter().enumerate() {
+            let asked = remote.clone();
+            let answers = [
+                spawn(cx, async move { asked.profiles().await.ok() }),
+                spawn(cx, async move { remote.refresh_profiles().await.ok() }),
+            ];
+            cx.spawn(async move |this, cx| {
+                for answer in answers {
+                    let Ok(Some(profiles)) = answer.await else {
+                        continue;
+                    };
+                    let _ = this.update(cx, |_, cx| {
+                        edit(cx, |book| {
+                            if book.generation == generation
+                                && let Some((_, listed)) = book.lists.get_mut(slot)
+                            {
+                                *listed = profiles;
+                            }
+                        });
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     pub(super) fn profile_harnesses(&self, cx: &App) -> Vec<Agent> {
@@ -361,13 +349,14 @@ pub(super) fn rows(
 }
 
 pub(super) fn add(view: &View, window: &mut Window, cx: &mut App) -> AnyElement {
+    let palette = Palette::of(cx);
     let form = book(cx).and_then(|book| book.form.clone());
     let opener = view.clone();
     let toggle = Button::new("profile-add")
         .small()
+        .reach()
         .ghost()
         .icon(IconName::Plus)
-        .label("Add profile")
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             let open = book(cx).is_some_and(|book| book.form.is_some());
@@ -386,10 +375,12 @@ pub(super) fn add(view: &View, window: &mut Window, cx: &mut App) -> AnyElement 
     let shown = motion::presence_by("profile-form", form.map(|form| ((), form)), window, cx);
 
     v_flex()
-        .gap_2()
-        .child(h_flex().child(toggle))
+        .child(card(&palette, setting("Add profile").child(toggle)))
         .child(motion::band(shown, |form| {
-            form_body(form, view, window, cx)
+            div()
+                .pt_2()
+                .child(form_body(form, view, window, cx))
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -420,6 +411,7 @@ fn form_body(form: &Form, view: &View, window: &mut Window, cx: &mut App) -> Any
         let (view, current) = (view.clone(), form.harness.clone());
         Button::new("profile-harness")
             .small()
+            .press()
             .outline()
             .label(
                 current
@@ -432,7 +424,7 @@ fn form_body(form: &Form, view: &View, window: &mut Window, cx: &mut App) -> Any
                 isolated.iter().fold(menu, |menu, harness| {
                     let (view, picked) = (view.clone(), harness.clone());
                     menu.item(
-                        PopupMenuItem::new(agents::name(harness))
+                        menu::item(agents::name(harness))
                             .checked(current.as_ref() == Some(harness))
                             .on_click(move |_, _, cx| {
                                 let picked = picked.clone();
@@ -447,6 +439,7 @@ fn form_body(form: &Form, view: &View, window: &mut Window, cx: &mut App) -> Any
         let names: Vec<String> = lists.iter().map(|(name, _)| name.clone()).collect();
         Button::new("profile-device")
             .small()
+            .press()
             .outline()
             .label(names.get(current).cloned().unwrap_or_default())
             .dropdown_caret(true)
@@ -454,16 +447,14 @@ fn form_body(form: &Form, view: &View, window: &mut Window, cx: &mut App) -> Any
             .dropdown(Anchor::TopLeft, move |menu, _, _| {
                 names.iter().enumerate().fold(menu, |menu, (index, name)| {
                     let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(index == current)
-                            .on_click(move |_, _, cx| {
-                                edit_form(&view, cx, |form| {
-                                    form.device = index;
-                                    form.harness = None;
-                                });
-                            }),
-                    )
+                    menu.item(menu::item(name.clone()).checked(index == current).on_click(
+                        move |_, _, cx| {
+                            edit_form(&view, cx, |form| {
+                                form.device = index;
+                                form.harness = None;
+                            });
+                        },
+                    ))
                 })
             })
     });
@@ -481,6 +472,7 @@ fn form_body(form: &Form, view: &View, window: &mut Window, cx: &mut App) -> Any
         let view = view.clone();
         Button::new("profile-create")
             .small()
+            .press()
             .primary()
             .label("Create")
             .disabled(form.sending)
@@ -490,13 +482,11 @@ fn form_body(form: &Form, view: &View, window: &mut Window, cx: &mut App) -> Any
             })
     };
 
-    v_flex()
+    style::card(&palette)
+        .flex()
+        .flex_col()
         .gap_2()
-        .p_3()
-        .rounded_xl()
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.raised)
+        .py_3()
         .child(
             h_flex()
                 .gap_2()
@@ -563,7 +553,7 @@ fn row(
     let state = motion::presence(id("state"), Some((shown.busy, text)), window, cx);
     let state = motion::slot(state, |(busy, text)| {
         if *busy {
-            ShimmerText::new("Working").into_any_element()
+            motion::pulse(id("busy"), div().child("Working"), window)
         } else {
             div()
                 .child(SharedString::from(text.clone()))
@@ -598,12 +588,10 @@ fn row(
             Anchor::TopRight,
             move |menu, _, _| {
                 let (view, name) = (view.clone(), name.clone());
-                menu.item(
-                    PopupMenuItem::new("Remove profile").on_click(move |_, _, cx| {
-                        let name = name.clone();
-                        let _ = view.update(cx, |this, cx| this.remove_profile(device, name, cx));
-                    }),
-                )
+                menu.item(menu::item("Remove profile").on_click(move |_, _, cx| {
+                    let name = name.clone();
+                    let _ = view.update(cx, |this, cx| this.remove_profile(device, name, cx));
+                }))
             },
         )
     });

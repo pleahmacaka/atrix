@@ -6,13 +6,14 @@ use gpui_kit::component::input::{
     Backspace, Enter, InputEvent, InputState, MoveDown, MoveUp, TextareaState,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, Context, Entity, Pixels, Subscription, Window};
+use gpui_kit::{Bounds, Context, Entity, Pixels, SharedString, Subscription, Window};
 
 use super::Knowledge;
 use super::blocks::{self, Body, ITEM};
 use super::live::Live;
 use super::store::{self, Actor, Doc, Edit, Link};
 use super::suggest::Suggest;
+use super::sync::Theirs;
 use crate::menu;
 
 const AUTOSAVE: Duration = Duration::from_millis(600);
@@ -31,6 +32,21 @@ const BREAKS: [char; 2] = ['\n', '\r'];
 pub(super) enum Stamp {
     Created,
     Updated,
+}
+
+struct Origin {
+    shown: SharedString,
+    value: String,
+}
+
+impl Origin {
+    fn read(&self, typed: &SharedString) -> String {
+        if *typed == self.shown {
+            self.value.clone()
+        } else {
+            typed.trim().to_owned()
+        }
+    }
 }
 
 pub(super) struct Page {
@@ -53,6 +69,7 @@ pub(super) struct Page {
     pub view: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub suggest: Option<Suggest>,
     pub lead: String,
+    origins: [Origin; 3],
     edits: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -116,6 +133,21 @@ impl Page {
             }),
         ];
 
+        let origins = [
+            Origin {
+                shown: title.read(cx).value(),
+                value: doc.title.clone(),
+            },
+            Origin {
+                shown: description.read(cx).value(),
+                value: doc.description.clone(),
+            },
+            Origin {
+                shown: scope.read(cx).value(),
+                value: doc.scope.clone(),
+            },
+        ];
+
         Self {
             key: doc.key.clone(),
             title,
@@ -136,6 +168,7 @@ impl Page {
             view: Rc::default(),
             suggest: None,
             lead: String::new(),
+            origins,
             edits: 0,
             _subscriptions: subscriptions,
         }
@@ -151,9 +184,9 @@ impl Page {
 
     pub(super) fn collect(&mut self, doc: &Doc, cx: &mut Context<Knowledge>) -> Edit {
         self.settle(cx);
-        let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_owned();
-        let scope = text(&self.scope);
-        let title = self.title.read(cx).value().trim().to_owned();
+        let [title, description, scope] = &self.origins;
+        let typed = self.scope.read(cx).value();
+        let title = title.read(&self.title.read(cx).value());
 
         Edit {
             title: if title.is_empty() {
@@ -161,12 +194,12 @@ impl Page {
             } else {
                 title
             },
-            description: text(&self.description),
+            description: description.read(&self.description.read(cx).value()),
             tags: self.tags.clone(),
-            scope: if scope.is_empty() {
+            scope: if typed.trim().is_empty() && typed != scope.shown {
                 "network".to_owned()
             } else {
-                scope
+                scope.read(&typed)
             },
             links: self.links.clone(),
             created: doc.created.clone(),
@@ -199,15 +232,27 @@ fn field_events(
 
 impl Knowledge {
     pub(super) fn ensure_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.current().cloned() else {
+        let Some(doc) = self.current() else {
             self.page = None;
             return;
         };
         if self.page.as_ref().is_some_and(|page| page.key == doc.key) {
             return;
         }
+        let doc = doc.clone();
+        let Some((base, edit)) = self.unsent.get(&doc.id).cloned() else {
+            self.page = Some(Page::new(&doc, window, cx));
+            return;
+        };
 
-        self.page = Some(Page::new(&doc, window, cx));
+        self.page = Some(Page::new(&doc.edited(edit.clone()), window, cx));
+        if base.raw() != doc.raw() {
+            self.conflict = Some(Theirs::Changed(Box::new(doc)));
+        } else if self.lent(&doc.key) {
+            self.send_lent(doc, edit, None, cx);
+        } else {
+            self.touch(cx);
+        }
     }
 
     pub(super) fn actor(&self) -> Actor {
@@ -256,32 +301,39 @@ impl Knowledge {
             return;
         }
         if self.lent(&doc.key) {
-            self.save_lent(doc, edit, cx);
+            self.send_lent(doc, edit, None, cx);
             return;
         }
 
         match store::save(&root, &doc, edit, &actor) {
             Ok(saved) => {
                 self.note = None;
-                if let Some(page) = self.page.as_mut() {
-                    page.saved = Some(Instant::now());
-                }
+                self.unsent.remove(&doc.id);
+                self.mark_saved(cx);
                 self.replace(saved, cx);
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(SAVED_FOR).await;
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(page) = this.page.as_mut()
-                            && page.saved.is_some_and(|at| at.elapsed() >= SAVED_FOR)
-                        {
-                            page.saved = None;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
             }
             Err(error) => self.failed(error, cx),
         }
+    }
+
+    pub(super) fn mark_saved(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        page.saved = Some(Instant::now());
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(page) = this.page.as_mut()
+                    && page.saved.is_some_and(|at| at.elapsed() >= SAVED_FOR)
+                {
+                    page.saved = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn title_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,7 +504,7 @@ impl Knowledge {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((index, text, cursor, _)) = self.caret(cx) else {
+        let Some((index, text, _, _)) = self.caret(cx) else {
             return;
         };
         if self.suggest_enter(window, cx) {
@@ -466,7 +518,14 @@ impl Knowledge {
         let Some(page) = self.page.as_mut() else {
             return;
         };
-        let (before, after) = text.split_at(cursor.min(text.len()));
+        let selected = page.editor.read(cx).selected_range();
+        let (start, end) = (
+            page.lead.len() + selected.start,
+            page.lead.len() + selected.end,
+        );
+        let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
+            return;
+        };
         page.active = None;
 
         match blocks::marker(&text) {

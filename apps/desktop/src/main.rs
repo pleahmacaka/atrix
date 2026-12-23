@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use atrix_client::{PORT, Remote};
+use atrix_client::{PORT, Remote, disk};
 use atrix_ui::Profile;
 use gpui_kit::{Bounds, px, size};
 
@@ -17,6 +17,8 @@ mod instance;
 #[path = "linux.rs"]
 mod instance;
 mod mcp;
+#[cfg(windows)]
+mod snapshot;
 #[cfg(any(windows, target_os = "linux"))]
 mod tray;
 
@@ -29,6 +31,8 @@ const QUIT: &str = "quit";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HOST_WAIT: Duration = Duration::from_secs(20);
+
+const LOG_MAX: u64 = 4 << 20;
 
 const HOST_WATCH: Duration = Duration::from_secs(3);
 
@@ -122,7 +126,10 @@ fn main() -> anyhow::Result<()> {
                 },
             );
             #[cfg(windows)]
-            cx.set_global(atrix_ui::Topmost(instance::topmost));
+            {
+                cx.set_global(atrix_ui::Topmost(instance::topmost));
+                cx.set_global(atrix_ui::Snapshot(snapshot::take));
+            }
             #[cfg(target_os = "linux")]
             {
                 instance::listen(cx);
@@ -204,24 +211,26 @@ async fn connect(dir: &Path, token: &str) -> anyhow::Result<Remote> {
         if version == build() {
             return Ok(host);
         }
-        let busy = host
-            .sessions()
-            .await
-            .is_ok_and(|sessions| sessions.iter().any(|session| session.open));
-        if busy {
+        if host.attached().await.is_ok_and(|open| !open.is_empty()) {
             return Ok(host);
         }
 
         if let Err(error) = host.quit().await {
             log::info!("the old host refused to stop: {error:#}");
         }
-        wait(|| async { atrix_client::local(port(), token).await.is_err() }).await?;
+        wait(|| async { (atrix_client::local(port(), token).await.is_err()).then_some(()) })
+            .await?;
     }
 
     launch(dir)?;
-    wait(|| async { atrix_client::local(port(), token).await.is_ok() }).await?;
 
-    Ok(atrix_client::local(port(), token).await?.0)
+    wait(|| host(token)).await
+}
+
+async fn host(token: &str) -> Option<Remote> {
+    let (host, _) = atrix_client::local(port(), token).await.ok()?;
+
+    Some(host)
 }
 
 fn stop_host(runtime: &tokio::runtime::Handle, host: &Remote) {
@@ -249,10 +258,12 @@ fn build() -> String {
 }
 
 async fn keep_host(dir: PathBuf, token: String, stopping: Arc<AtomicBool>) {
-    let up = || async { atrix_client::local(port(), &token).await.is_ok() };
     loop {
         tokio::time::sleep(HOST_WATCH).await;
-        if stopping.load(Ordering::Relaxed) || up().await || stopping.load(Ordering::Relaxed) {
+        if stopping.load(Ordering::Relaxed)
+            || host(&token).await.is_some()
+            || stopping.load(Ordering::Relaxed)
+        {
             continue;
         }
         if dir.join(QUIT).exists() {
@@ -264,31 +275,38 @@ async fn keep_host(dir: PathBuf, token: String, stopping: Arc<AtomicBool>) {
             log::warn!("cannot start the local host: {error:#}");
             continue;
         }
-        if let Err(error) = wait(up).await {
+        if let Err(error) = wait(|| host(&token)).await {
             log::warn!("{error:#}");
         }
     }
 }
 
-async fn wait<F: Future<Output = bool>>(done: impl Fn() -> F) -> anyhow::Result<()> {
+async fn wait<T, F: Future<Output = Option<T>>>(ready: impl Fn() -> F) -> anyhow::Result<T> {
     let start = Instant::now();
-    while !done().await {
+    loop {
+        if let Some(found) = ready().await {
+            return Ok(found);
+        }
         anyhow::ensure!(
             start.elapsed() < HOST_WAIT,
-            "the background host did not start"
+            "the background host did not answer in time"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-
-    Ok(())
 }
 
 fn launch(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let log = dir.join("host.log");
+    if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > LOG_MAX)
+        && let Err(error) = std::fs::rename(&log, dir.join("host.log.old"))
+    {
+        log::warn!("cannot rotate the host log: {error}");
+    }
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("host.log"))?;
+        .open(log)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(HOST_FLAG)
@@ -341,8 +359,7 @@ fn outside() -> Option<PathBuf> {
 }
 
 async fn wake(dir: &Path, token: &str) {
-    let up = || async { atrix_client::local(port(), token).await.is_ok() };
-    if up().await {
+    if host(token).await.is_some() {
         return;
     }
 
@@ -350,7 +367,7 @@ async fn wake(dir: &Path, token: &str) {
         log::warn!("cannot start the local host: {error:#}");
         return;
     }
-    if let Err(error) = wait(up).await {
+    if let Err(error) = wait(|| host(token)).await {
         log::warn!("{error:#}");
     }
 }
@@ -374,12 +391,15 @@ fn token(dir: &Path) -> anyhow::Result<String> {
     if let Ok(token) = std::fs::read_to_string(&path)
         && !token.trim().is_empty()
     {
+        if let Err(error) = disk::guard(&path) {
+            log::warn!("cannot hide the token from other users: {error}");
+        }
+
         return Ok(token.trim().to_owned());
     }
 
     let token = uuid::Uuid::new_v4().simple().to_string();
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(&path, &token)?;
+    disk::persist(&path, token.as_bytes())?;
 
     Ok(token)
 }

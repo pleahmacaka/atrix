@@ -3,11 +3,11 @@ use std::sync::Arc;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, Image, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, Pixels, Point, ScrollEvent, Size, Window, anchored, deferred, div, img, point, px,
-    size,
+    ObjectFit, Pixels, Point, ScrollEvent, Size, Window, anchored, deferred, div, point, px, size,
 };
 
 use super::Chat;
+use super::pictures::{self, Picture};
 use crate::motion;
 
 const FILL: f32 = 0.9;
@@ -18,8 +18,10 @@ const WHEEL: f32 = 240.;
 
 #[derive(Clone)]
 pub struct Viewer {
-    id: usize,
-    image: Arc<Image>,
+    pub(super) id: usize,
+    pub(super) full: Option<Picture>,
+    thumb: Option<Picture>,
+    natural: Option<(u32, u32)>,
     scale: f32,
     offset: Point<Pixels>,
     grab: Option<Point<Pixels>>,
@@ -27,9 +29,15 @@ pub struct Viewer {
 
 impl Chat {
     pub(super) fn view(&mut self, id: usize, image: Arc<Image>, cx: &mut Context<Self>) {
+        self.close_view(cx);
+        let thumb = self.pictures.known(&image);
+        let natural = pictures::extent(&image);
+        self.enlarge(id, image, cx);
         self.viewer = Some(Viewer {
             id,
-            image,
+            full: None,
+            thumb,
+            natural,
             scale: 1.,
             offset: Point::default(),
             grab: None,
@@ -38,10 +46,15 @@ impl Chat {
     }
 
     pub(super) fn close_view(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = self.viewer.take().is_some();
+        let Some(viewer) = self.viewer.take() else {
+            return false;
+        };
+        if let Some(full) = viewer.full {
+            self.shrink(full, cx);
+        }
         cx.notify();
 
-        open
+        true
     }
 
     fn zoom(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
@@ -104,7 +117,7 @@ impl Chat {
             .map(|phase| {
                 let viewer = &phase.value;
                 let viewport = window.viewport_size();
-                let shown = fitted(viewer, viewport, window, cx);
+                let shown = fitted(viewer, viewport, window);
 
                 let origin = point(
                     viewport.width / 2. + viewer.offset.x - shown.width / 2.,
@@ -127,11 +140,10 @@ impl Chat {
                         MouseButton::Left,
                         cx.listener(|this, event, _, cx| this.grab(event, cx)),
                     )
-                    .child(
-                        img(viewer.image.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    );
+                    .children(viewer.pictures().map(|picture| {
+                        let picture = picture.render(ObjectFit::Contain, window, cx);
+                        div().absolute().inset_0().child(picture)
+                    }));
 
                 let layer = div()
                     .id(("viewer", viewer.id))
@@ -169,23 +181,29 @@ impl Chat {
     }
 }
 
-fn fitted(
-    viewer: &Viewer,
-    viewport: Size<Pixels>,
-    window: &mut Window,
-    cx: &mut Context<Chat>,
-) -> Size<Pixels> {
+impl Viewer {
+    fn pictures(&self) -> impl Iterator<Item = &Picture> {
+        let covered = self.full.as_ref().is_some_and(Picture::settled);
+
+        (self.thumb.iter().filter(move |_| !covered)).chain(&self.full)
+    }
+
+    fn natural(&self) -> Option<(u32, u32)> {
+        let full = self.full.as_ref().map(|full| full.image.size(0));
+
+        full.map_or(self.natural, |full| {
+            let width = u32::try_from(i32::from(full.width)).ok()?;
+            Some((width, u32::try_from(i32::from(full.height)).ok()?))
+        })
+    }
+}
+
+fn fitted(viewer: &Viewer, viewport: Size<Pixels>, window: &Window) -> Size<Pixels> {
     let natural = viewer
-        .image
-        .clone()
-        .use_render_image(window, cx)
-        .map(|image| {
-            let pixels = image.size(0);
+        .natural()
+        .map(|(width, height)| {
             let ratio = window.scale_factor();
-            size(
-                px(i32::from(pixels.width) as f32 / ratio),
-                px(i32::from(pixels.height) as f32 / ratio),
-            )
+            size(px(width as f32 / ratio), px(height as f32 / ratio))
         })
         .filter(|natural| natural.width > px(0.) && natural.height > px(0.))
         .unwrap_or_else(|| {

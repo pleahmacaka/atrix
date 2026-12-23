@@ -135,7 +135,7 @@ impl Atrix {
 
         json(&serde_json::json!({
             "id": saved.id,
-            "version": saved.version(),
+            "version": hash(saved.raw()),
             "updated": saved.updated,
         }))
     }
@@ -200,7 +200,7 @@ async fn write_lent(
                 .find(|doc| &doc.id == id)
                 .context("The note left its vault; call list_notes again.")?
                 .clone();
-            if args.version.as_deref() != Some(doc.version().as_str()) {
+            if args.version.as_deref() != Some(hash(doc.raw()).as_str()) {
                 bail!("The note changed since it was read; read it again and retry.");
             }
             doc
@@ -238,7 +238,7 @@ async fn write_lent(
 fn describe(doc: &Doc) -> serde_json::Value {
     serde_json::json!({
         "id": doc.id,
-        "version": doc.version(),
+        "version": hash(doc.raw()),
         "folder": doc.folder(),
         "title": doc.title,
         "description": doc.description,
@@ -270,7 +270,7 @@ fn write(root: &Path, args: WriteArgs, actor: &Actor) -> anyhow::Result<Doc> {
                 .with_context(|| {
                     format!("No note has the id {id}; call list_notes for the ids.")
                 })?;
-            if args.version.as_deref() != Some(doc.version().as_str()) {
+            if args.version.as_deref() != Some(hash(doc.raw()).as_str()) {
                 bail!("The note changed since it was read; read it again and retry.");
             }
             doc

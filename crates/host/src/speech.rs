@@ -46,22 +46,27 @@ pub struct Speech {
     recognizer: Option<Arc<dyn Recognizer>>,
     gate: Semaphore,
     queue: AtomicUsize,
-    system: Mutex<Option<sysinfo::System>>,
+    system: Arc<Mutex<Option<sysinfo::System>>>,
     settings: PathBuf,
 }
 
 impl Speech {
     pub fn new(recognizer: Option<Arc<dyn Recognizer>>, dir: &Path) -> Self {
-        let system = sysinfo::System::new().ok().map(|mut system| {
-            system.refresh_cpu_usage();
-            system
+        let system = Arc::new(Mutex::new(None));
+        let measured = system.clone();
+        // the first processor reading takes half a second on Windows
+        std::thread::spawn(move || {
+            if let Ok(mut found) = sysinfo::System::new() {
+                found.refresh_cpu_usage();
+                *lock(&measured) = Some(found);
+            }
         });
 
         Self {
             recognizer,
             gate: Semaphore::new(1),
             queue: AtomicUsize::new(0),
-            system: Mutex::new(system),
+            system,
             settings: dir.join("settings.json"),
         }
     }

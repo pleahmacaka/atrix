@@ -1,18 +1,27 @@
 use atrix_client::replica::top;
 use atrix_client::vaults::META;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::prelude::*;
+use gpui_kit::component::Icon;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{Context, WeakEntity, Window};
 
 use super::Knowledge;
 use super::tree::Target;
-use crate::style::Palette;
+use crate::menu;
+use crate::menu::danger;
 
 impl Knowledge {
+    fn homes(&self) -> Vec<String> {
+        (self.vault.folders.iter())
+            .filter(|folder| {
+                let inside = format!("{folder}/");
+                top(&inside) != META && !self.archived(&inside)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn doc_menu(
-        &self,
         key: String,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -21,15 +30,13 @@ impl Knowledge {
             .rsplit_once('/')
             .map_or("", |(folder, _)| folder)
             .to_owned();
-        let locked = self.archived(&key);
-        let folders: Vec<String> = (self.vault.folders.iter())
-            .filter(|folder| {
-                top(&format!("{folder}/")) != META && !self.archived(&format!("{folder}/"))
-            })
-            .cloned()
-            .collect();
 
         move |popup, window, cx| {
+            let Ok((locked, folders)) =
+                view.read_with(cx, |this, _| (this.archived(&key), this.homes()))
+            else {
+                return popup;
+            };
             if locked {
                 return popup;
             }
@@ -37,12 +44,11 @@ impl Knowledge {
             let (renamed, deleted) = (key.clone(), key.clone());
             let moving = view.clone();
             let moved = key.clone();
-            let folders = folders.clone();
             let here = here.clone();
 
             popup
                 .item(
-                    PopupMenuItem::new("Rename")
+                    menu::item("Rename")
                         .icon(IconName::Pencil)
                         .on_click(move |_, window, cx| {
                             let target = Target::RenameDoc(renamed.clone());
@@ -61,20 +67,20 @@ impl Knowledge {
                             let (view, key, folder) =
                                 (moving.clone(), moved.clone(), folder.clone());
                             menu = menu.item(
-                                PopupMenuItem::new(folder.clone())
-                                    .checked(folder == here)
-                                    .on_click(move |_, _, cx| {
+                                menu::item(folder.clone()).checked(folder == here).on_click(
+                                    move |_, _, cx| {
                                         let _ = view.update(cx, |this, cx| {
                                             this.move_to(&key, &folder, cx);
                                         });
-                                    }),
+                                    },
+                                ),
                             );
                         }
                         menu
                     },
                 )
                 .separator()
-                .item(danger("Delete").on_click(move |_, _, cx| {
+                .item(danger("Delete", IconName::Trash).on_click(move |_, _, cx| {
                     let _ = delete.update(cx, |this, cx| this.delete_doc(&deleted, cx));
                 }))
         }
@@ -85,7 +91,7 @@ pub(super) fn area_menu(popup: PopupMenu, view: &WeakEntity<Knowledge>) -> Popup
     let view = view.clone();
 
     popup.item(
-        PopupMenuItem::new("New vault")
+        menu::item("New vault")
             .icon(IconName::Vault)
             .on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| this.start_naming(Target::Vault, window, cx));
@@ -99,7 +105,7 @@ fn creation(popup: PopupMenu, view: &WeakEntity<Knowledge>, folder: String) -> P
 
     popup
         .item(
-            PopupMenuItem::new("New note")
+            menu::item("New note")
                 .icon(IconName::FilePlus)
                 .on_click(move |_, window, cx| {
                     let folder = folder.clone();
@@ -107,7 +113,7 @@ fn creation(popup: PopupMenu, view: &WeakEntity<Knowledge>, folder: String) -> P
                 }),
         )
         .item(
-            PopupMenuItem::new("New folder")
+            menu::item("New folder")
                 .icon(IconName::FolderPlus)
                 .on_click(move |_, window, cx| {
                     let target = Target::Folder(parent.clone());
@@ -131,7 +137,7 @@ pub(super) fn folder_menu(
     creation(popup, view, path.to_owned())
         .separator()
         .item(
-            PopupMenuItem::new("Rename")
+            menu::item("Rename")
                 .icon(IconName::Pencil)
                 .on_click(move |_, window, cx| {
                     let target = Target::RenameFolder(renamed.clone());
@@ -139,7 +145,7 @@ pub(super) fn folder_menu(
                 }),
         )
         .separator()
-        .item(danger("Delete").on_click(move |_, _, cx| {
+        .item(danger("Delete", IconName::Trash).on_click(move |_, _, cx| {
             let _ = delete.update(cx, |this, cx| this.delete_folder(&deleted, cx));
         }))
 }
@@ -163,11 +169,9 @@ pub(super) fn vault_menu(
                icon: IconName,
                run: fn(&mut Knowledge, &str, &mut Window, &mut Context<Knowledge>)| {
         let (view, name) = (view.clone(), name.to_owned());
-        PopupMenuItem::new(label)
-            .icon(icon)
-            .on_click(move |_, window, cx| {
-                let _ = view.update(cx, |this, cx| run(this, &name, window, cx));
-            })
+        menu::item(label).icon(icon).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| run(this, &name, window, cx));
+        })
     };
 
     popup
@@ -189,7 +193,7 @@ pub(super) fn vault_menu(
         .separator()
         .item({
             let (view, name) = (view.clone(), name.to_owned());
-            PopupMenuItem::new("Keep on this device")
+            menu::item("Keep on this device")
                 .checked(!remote)
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| this.set_storage(&name, false, cx));
@@ -197,7 +201,7 @@ pub(super) fn vault_menu(
         })
         .item({
             let (view, name) = (view.clone(), name.to_owned());
-            PopupMenuItem::new("On demand")
+            menu::item("On demand")
                 .checked(remote)
                 .on_click(move |_, _, cx| {
                     if !remote {
@@ -217,19 +221,8 @@ pub(super) fn vault_menu(
         .separator()
         .item({
             let (view, name) = (view.clone(), name.to_owned());
-            danger("Delete").on_click(move |_, _, cx| {
+            danger("Delete", IconName::Trash).on_click(move |_, _, cx| {
                 let _ = view.update(cx, |this, cx| this.delete_vault(&name, cx));
             })
         })
-}
-
-pub(super) fn danger(label: &'static str) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, _| {
-        let danger = Palette::new(None).danger;
-        h_flex()
-            .gap_2()
-            .text_color(danger)
-            .child(Icon::new(IconName::Trash).size_4().text_color(danger))
-            .child(label)
-    })
 }

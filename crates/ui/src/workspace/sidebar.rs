@@ -6,11 +6,11 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex}
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnimationExt, AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString,
-    SpringAnimationElement, Stateful, Window, div, px,
+    SpringAnimationElement, Stateful, Window, div, px, rems,
 };
 
 use super::sessions::Cells;
-use super::{MOBILE, Page, Section, Workspace};
+use super::{MOBILE, Page, Section, Workspace, line};
 use crate::menu::Dropdown;
 use crate::style::Palette;
 use crate::touch::Touch;
@@ -63,7 +63,7 @@ impl Workspace {
                 .child(self.render_list(false, content_surface, cells, window, cx))
                 .into_any_element()
         });
-        let middle = motion::stage(modes, |mode| match mode {
+        let middle = motion::swap(modes, content_surface, |mode| match mode {
             Mode::Search => self.render_facets(&palette, window, cx).into_any_element(),
             Mode::Knowledge => match self.knowledge.clone() {
                 Some(knowledge) => {
@@ -74,7 +74,7 @@ impl Workspace {
             Mode::Chat => self.render_channels(window, cx).into_any_element(),
             Mode::Sessions => sessions.take().unwrap_or_else(|| div().into_any_element()),
         });
-        let new = self.quiet_nav(
+        let new = self.nav(
             IconName::Plus,
             "New session",
             matches!(self.page, Page::New(_) | Page::Home),
@@ -82,7 +82,7 @@ impl Workspace {
             cx,
             |this, window, cx| this.new_session(window, cx),
         );
-        let search = self.quiet_nav(
+        let search = self.nav(
             IconName::Search,
             "Search",
             matches!(self.page, Page::Search),
@@ -109,7 +109,7 @@ impl Workspace {
             cx,
         );
         let knowledge = motion::band(knowledge, |_| {
-            self.quiet_nav(
+            self.nav(
                 IconName::Library,
                 "Knowledge",
                 matches!(self.page, Page::Knowledge(_)),
@@ -122,7 +122,7 @@ impl Workspace {
         let mut navs_content = Some(
             v_flex()
                 .px_2()
-                .gap_0p5()
+                .gap(line::margin(cx) * 2.)
                 .child(new)
                 .child(search)
                 .child(knowledge)
@@ -150,7 +150,7 @@ impl Workspace {
         let views = motion::presence_by("sidebar-view", Some((key, view)), window, cx);
         let mut main = Some(main);
         let back_to = return_page.read(cx).clone();
-        let content = motion::stage(views, |view| match view {
+        let content = motion::swap(views, content_surface, |view| match view {
             SidebarView::Main => main.take().unwrap_or_else(|| div().into_any_element()),
             SidebarView::Settings(section) => {
                 let target = back_to.clone();
@@ -171,7 +171,7 @@ impl Workspace {
                 v_flex()
                     .size_full()
                     .when(!headed, |view| view.child(back))
-                    .child(self.render_settings_nav(*section, &palette, window, cx))
+                    .child(self.render_settings_nav(*section, window, cx))
                     .into_any_element()
             }
         });
@@ -237,16 +237,14 @@ impl Workspace {
                 .into_any_element(),
         });
 
-        chrome::drag(
-            h_flex()
-                .flex_none()
-                .h(px(chrome::ROW))
-                .pl(px(34.))
-                .pr_2()
-                .items_center(),
-        )
-        .child(content.flex_1())
-        .into_any_element()
+        h_flex()
+            .flex_none()
+            .h(px(chrome::ROW))
+            .pl(px(34.))
+            .pr_2()
+            .items_center()
+            .child(content.flex_1())
+            .into_any_element()
     }
 
     fn render_home(
@@ -270,7 +268,7 @@ impl Workspace {
                 .into_any_element()
         });
         let modes = motion::presence("home-mode", Some(self.chatting(cx)), window, cx);
-        let body = motion::stage(modes, |chatting| {
+        let body = motion::swap(modes, surface, |chatting| {
             if *chatting {
                 return self.render_channels(window, cx).px_2().into_any_element();
             }
@@ -381,11 +379,11 @@ impl Workspace {
             .child(Icon::new(IconName::Search).size_4())
             .child("Search sessions")
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx)))
     }
 
     fn render_home_new(&self, cx: &mut Context<Self>) -> Div {
-        div().absolute().bottom_4().right_4().child(
+        div().occlude().absolute().bottom_4().right_4().child(
             Button::new("new")
                 .primary()
                 .large()
@@ -420,47 +418,6 @@ impl Workspace {
             window,
             cx,
             click,
-        )
-    }
-
-    fn quiet_nav(
-        &self,
-        icon: IconName,
-        label: &'static str,
-        active: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> SpringAnimationElement<Stateful<Div>> {
-        let palette = Palette::of(cx);
-        let click = cx.listener(move |this, _, window, cx| click(this, window, cx));
-        let row = h_flex()
-            .id(label)
-            .relative()
-            .gap_2p5()
-            .px_3()
-            .h_9()
-            .when(MOBILE, |row| row.h_12().gap_3().text_base())
-            .rounded_lg()
-            .text_sm()
-            .text_color(palette.text)
-            .child(motion::highlight(
-                SharedString::from(format!("quiet-active/{label}")),
-                active,
-                palette.selected,
-            ))
-            .child(Icon::new(icon).size_4().text_color(palette.muted))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .cursor_pointer()
-            .on_click(click);
-        let hover = palette.hover;
-
-        motion::hovered(
-            SharedString::from(format!("quiet-hover/{label}")),
-            row,
-            window,
-            cx,
-            move |row, t| row.bg(hover.opacity(t)),
         )
     }
 
@@ -528,23 +485,21 @@ impl Workspace {
         let settings = matches!(self.page, Page::Settings(_));
         let (hovered, track) = motion::hovering("device-hover", window, cx);
         let agents = self.agents.clone();
-        let profile = h_flex()
-            .w_full()
-            .gap_2p5()
-            .child(
-                div()
-                    .flex_none()
-                    .size_6()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(accent.opacity(0.85))
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().primary_foreground)
-                    .child(SharedString::from(initial)),
-            )
+        let avatar = div()
+            .flex_none()
+            .size(rems(line::SLOT))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(accent.opacity(0.85))
+            .text_xs()
+            .font_semibold()
+            .text_color(cx.theme().primary_foreground)
+            .child(SharedString::from(initial));
+        let height = line::height(cx);
+        let profile = line::columns(h_flex().w_full())
+            .child(line::icon(avatar))
             .child(
                 div()
                     .flex_1()
@@ -561,8 +516,8 @@ impl Workspace {
             .relative()
             .w_full()
             .min_w_0()
-            .h_9()
-            .px_2()
+            .h(height)
+            .px_0()
             .rounded_lg()
             .cursor_pointer()
             .on_hover(track)
@@ -576,7 +531,7 @@ impl Workspace {
             .id("open-settings")
             .relative()
             .flex_none()
-            .size_9()
+            .size(height)
             .justify_center()
             .rounded_lg()
             .text_color(palette.muted)
@@ -597,9 +552,7 @@ impl Workspace {
         v_flex()
             .flex_none()
             .px_2()
-            .pb_2()
-            .pt_1()
-            .gap_2()
+            .py_1()
             .children(self.render_upgrade(window, cx))
             .child(
                 h_flex()
@@ -644,12 +597,13 @@ impl Workspace {
             return;
         }
         if hovered {
+            self.peek_grace = None;
             self.peek = true;
             cx.notify();
             return;
         }
 
-        cx.spawn(async move |this, cx| {
+        self.peek_grace = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PEEK_GRACE).await;
             let _ = this.update(cx, |this, cx| {
                 if !this.peek_inside {
@@ -657,8 +611,7 @@ impl Workspace {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 }
 
@@ -767,18 +720,15 @@ pub(super) fn nav_entry(
 ) -> SpringAnimationElement<Stateful<Div>> {
     let palette = Palette::of(cx);
     let key = key.into();
-    let row = h_flex()
-        .id(key.clone())
-        .gap_2p5()
-        .px_2()
-        .h_8()
+    let row = line::columns(h_flex().id(key.clone()))
+        .h(line::height(cx))
         .relative()
         .rounded_lg()
         .text_sm()
-        .when(MOBILE, |row| row.h_12().gap_3().text_base())
+        .when(MOBILE, Styled::text_base)
         .text_color(palette.text)
         .child(motion::highlight("selection", active, palette.selected))
-        .child(icon)
+        .child(line::icon(icon))
         .child(label)
         .cursor_pointer()
         .on_click(click);

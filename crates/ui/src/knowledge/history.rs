@@ -204,9 +204,7 @@ impl Knowledge {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name = version.name.clone();
-        let markdown = store::linked_markdown(&version.doc.body, |target| {
-            self.resolve(target, top(&version.doc.key))
-        });
+        let markdown = self.markdown(&version.doc.body, top(&version.doc.key));
 
         v_flex()
             .w_full()

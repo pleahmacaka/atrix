@@ -15,6 +15,7 @@ use super::attach::Attachment;
 use super::subagents::relayed;
 use crate::motion;
 use crate::style::Palette;
+use crate::touch::Touch;
 
 const FEW: usize = 3;
 
@@ -73,6 +74,7 @@ pub struct Outbox {
     shown: bool,
     armed: Option<Instant>,
     timer: Option<Task<()>>,
+    steered: Vec<Outgoing>,
 }
 
 impl Outbox {
@@ -83,6 +85,18 @@ impl Outbox {
 
     pub fn defer(&mut self, text: String, attachments: Vec<Attachment>) {
         self.insert(0, text, attachments);
+    }
+
+    pub fn steer(&mut self, text: String, attachments: Vec<Attachment>) {
+        self.steered.push(Outgoing {
+            id: 0,
+            text,
+            attachments,
+        });
+    }
+
+    pub fn settle(&mut self) {
+        self.steered.clear();
     }
 
     fn insert(&mut self, at: usize, text: String, attachments: Vec<Attachment>) {
@@ -125,7 +139,7 @@ impl Outbox {
 
 impl Chat {
     pub(super) fn flush(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.holds() || self.room.is_none() {
+        if self.transcript.holds() || self.room.is_none() || self.partial {
             return;
         }
         let Some(next) = self.outbox.items.first().map(|item| item.id) else {
@@ -139,10 +153,22 @@ impl Chat {
     }
 
     fn unqueue(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.outbox.take(id) else {
-            return;
-        };
+        if let Some(item) = self.outbox.take(id) {
+            self.recall(item, window, cx);
+        }
+    }
 
+    pub(super) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel(cx);
+
+        let mut steered = std::mem::take(&mut self.outbox.steered);
+        let read = steered.len().saturating_sub(self.transcript.unread());
+        for item in steered.drain(read..) {
+            self.recall(item, window, cx);
+        }
+    }
+
+    fn recall(&mut self, item: Outgoing, window: &mut Window, cx: &mut Context<Self>) {
         let typed = item.typed().to_owned();
         self.attachments.extend(item.attachments);
         self.input.update(cx, |input, cx| {
@@ -274,7 +300,6 @@ impl Chat {
             window,
             cx,
         );
-        let raised = raised.iter().map(|phase| phase.level).fold(0., f32::max);
         let muted = palette.muted;
 
         let queue = v_flex()
@@ -285,7 +310,6 @@ impl Chat {
             .border_1()
             .border_color(palette.border)
             .bg(palette.raised)
-            .opacity(raised)
             .children(rows.iter().map(|phase| {
                 let row = self.render_queued(&phase.value, stacked, palette, window, cx);
                 motion::row(phase, div().pb_1().child(row))
@@ -329,13 +353,10 @@ impl Chat {
                     )
                     .into_any_element()
             }))
-            .when(raised > 0., |outbox| {
-                outbox.child(motion::sink(
-                    "outbox-sink",
-                    raised,
-                    div().w_full().pb_1p5().child(queue),
-                ))
-            })
+            .children(
+                (raised.first())
+                    .map(|phase| motion::sink(phase, div().w_full().pb_1p5().child(queue))),
+            )
             .into_any_element()
     }
 
@@ -429,6 +450,7 @@ impl Chat {
                 Button::new(("rush", id))
                     .ghost()
                     .xsmall()
+                    .reach()
                     .icon(Icon::new(IconName::ArrowRight))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.rush(id, cx))),
@@ -437,6 +459,7 @@ impl Chat {
                 Button::new(("unqueue", id))
                     .ghost()
                     .xsmall()
+                    .reach()
                     .icon(Icon::new(IconName::X))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.unqueue(id, window, cx))),

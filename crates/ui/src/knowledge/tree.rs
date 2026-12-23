@@ -12,7 +12,7 @@ use atrix_client::vaults::{self, META};
 
 const DISARM: Duration = Duration::from_secs(4);
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Hash)]
 pub(super) enum Target {
     Vault,
     RenameVault(String),
@@ -123,17 +123,28 @@ impl Knowledge {
             Target::RenameFolder(path) => {
                 store::rename_folder(&root, &path, &name, &self.actor()).map(|_| self.reload(cx))
             }
-            Target::RenameDoc(key) => match self.vault.docs.iter().find(|doc| doc.key == key) {
-                Some(doc) if self.lent(&key) => {
-                    self.rename_lent(doc.clone(), &name, cx);
-                    Ok(())
+            Target::RenameDoc(key) => {
+                if self.open.as_ref() == Some(&key) && !self.lent(&key) {
+                    self.flush(cx);
                 }
-                Some(doc) => store::rename_doc(&root, doc, &name, &self.actor()).map(|renamed| {
-                    self.rekey(&key, renamed, cx);
-                    self.reload(cx);
-                }),
-                None => Ok(()),
-            },
+                match self.vault.docs.iter().find(|doc| doc.key == key).cloned() {
+                    Some(doc) if doc.title == name => Ok(()),
+                    Some(doc) if self.lent(&key) => {
+                        self.rename_lent(doc, &name, cx);
+                        return;
+                    }
+                    Some(doc) => {
+                        store::rename_doc(&root, &doc, &name, &self.actor()).map(|renamed| {
+                            if self.open.as_ref() == Some(&key) && self.conflict.is_none() {
+                                self.page = None;
+                            }
+                            self.rekey(&key, renamed, cx);
+                            self.reload(cx);
+                        })
+                    }
+                    None => Ok(()),
+                }
+            }
         };
         self.report(done, cx);
     }
@@ -155,9 +166,10 @@ impl Knowledge {
         self.replace(doc, cx);
     }
 
-    fn forget(&mut self, keys: &[String], cx: &mut Context<Self>) {
+    pub(super) fn forget(&mut self, keys: &[String], cx: &mut Context<Self>) {
         self.serial += 1;
         if self.open.as_ref().is_some_and(|open| keys.contains(open)) {
+            self.keep_still(cx);
             self.open = None;
             self.page = None;
             self.history = None;
@@ -172,7 +184,7 @@ impl Knowledge {
         let Some(root) = self.root.clone() else {
             return;
         };
-        if self.open.as_deref() == Some(key) {
+        if self.open.as_deref() == Some(key) && !self.lent(key) {
             self.commit(cx);
             self.flush(cx);
         }
@@ -205,7 +217,7 @@ impl Knowledge {
         let Some(root) = self.root.clone() else {
             return;
         };
-        if self.open.as_deref() == Some(key) {
+        if self.open.as_deref() == Some(key) && !self.lent(key) {
             self.flush(cx);
         }
         let Some(doc) = self.vault.docs.iter().find(|doc| doc.key == key).cloned() else {

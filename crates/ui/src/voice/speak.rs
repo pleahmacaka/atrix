@@ -115,8 +115,12 @@ pub struct Speaker;
 
 #[cfg(not(windows))]
 impl Speaker {
-    pub fn start() -> Option<Self> {
-        None
+    pub fn start() -> Self {
+        Self
+    }
+
+    pub fn voiceless(&self) -> bool {
+        true
     }
 
     pub fn say(&self, _: String) {}
@@ -152,27 +156,28 @@ mod native {
         commands: Sender<Command>,
         speaking: Arc<AtomicBool>,
         queued: Arc<AtomicUsize>,
+        voiceless: Arc<AtomicBool>,
     }
 
     impl Speaker {
-        pub fn start() -> Option<Self> {
+        pub fn start() -> Self {
             let (commands, inbox) = mpsc::channel();
-            let (ready, started) = mpsc::channel();
             let speaking = Arc::new(AtomicBool::new(false));
             let queued = Arc::new(AtomicUsize::new(0));
-            let (flag, waiting) = (speaking.clone(), queued.clone());
+            let voiceless = Arc::new(AtomicBool::new(false));
+            let (flag, waiting, none) = (speaking.clone(), queued.clone(), voiceless.clone());
 
             std::thread::spawn(move || {
                 let mut tts = match Tts::default() {
                     Ok(tts) => tts,
                     Err(error) => {
                         log::warn!("cannot start text to speech: {error}");
-                        let _ = ready.send(false);
+                        none.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
                 let voices = tts.voices().unwrap_or_default();
-                let _ = ready.send(!voices.is_empty());
+                none.store(voices.is_empty(), Ordering::Relaxed);
 
                 loop {
                     match inbox.recv_timeout(POLL) {
@@ -193,11 +198,16 @@ mod native {
                 }
             });
 
-            started.recv().ok()?.then_some(Self {
+            Self {
                 commands,
                 speaking,
                 queued,
-            })
+                voiceless,
+            }
+        }
+
+        pub fn voiceless(&self) -> bool {
+            self.voiceless.load(Ordering::Relaxed)
         }
 
         pub fn say(&self, text: String) {

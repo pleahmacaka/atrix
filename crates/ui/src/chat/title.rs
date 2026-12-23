@@ -1,12 +1,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, Div, Entity, Focusable, SharedString, Subscription, Window, div,
-    px, rems,
+    Anchor, AnyElement, Context, Div, Entity, Focusable, Rems, SharedString, Subscription, Window,
+    div, px, rems,
 };
 
 use super::{Chat, ChatEvent, Place};
@@ -14,6 +13,8 @@ use crate::menu::{self, Dropdown};
 use crate::style::Palette;
 use crate::workspace::MOBILE;
 use crate::{chrome, motion, spawn};
+
+const CLOSE: Rems = rems(2.25);
 
 pub struct Naming {
     input: Entity<InputState>,
@@ -114,21 +115,22 @@ impl Chat {
             Place::Window => false,
         };
         let inset = if cornered { corner.inset } else { px(0.) };
+        let close = match self.shared {
+            true => CLOSE.to_pixels(window.rem_size()),
+            false => px(0.),
+        };
         let row = h_flex()
             .flex_none()
             .h_9()
             .px_5()
             .gap_2()
             .items_center()
-            .when(self.shared, |row| row.pr_9())
+            .when(self.shared, |row| row.pr(close))
             .child(self.render_title(palette, window, cx))
-            .child(self.render_more("chat-more", cx));
+            // on the button itself, occlude() would block the menu, which listens on the button's parent
+            .child(div().occlude().child(self.render_more("chat-more", cx)));
 
-        if inset > px(0.) {
-            chrome::drag(row.pr(inset))
-        } else {
-            row
-        }
+        row.when(inset > px(0.), |row| row.pr(inset + close))
     }
 
     pub(super) fn render_chrome(
@@ -252,6 +254,7 @@ impl Chat {
             .min_w_0()
             .gap_2()
             .items_center()
+            .ml(rems(-0.4375))
             .child(self.render_name(palette, window, cx))
             .child(
                 motion::slot(failed, |text| {
@@ -280,7 +283,6 @@ impl Chat {
 
         Button::new(id)
             .ghost()
-            .occlude()
             .small()
             .rounded_full()
             .size(px(if MOBILE { 48. } else { 36. }))
@@ -293,15 +295,13 @@ impl Chat {
                 }
                 menu = menu.separator();
                 let rename = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("Rename")
-                        .icon(IconName::SquarePen)
-                        .on_click(move |_, window, cx| {
-                            let _ = rename.update(cx, |this, cx| this.edit_title(window, cx));
-                        }),
-                );
+                menu = menu.item(menu::item("Rename").icon(IconName::SquarePen).on_click(
+                    move |_, window, cx| {
+                        let _ = rename.update(cx, |this, cx| this.edit_title(window, cx));
+                    },
+                ));
                 let find = view.clone();
-                menu = menu.item(PopupMenuItem::new("Find").icon(IconName::Search).on_click(
+                menu = menu.item(menu::item("Find").icon(IconName::Search).on_click(
                     move |_, window, cx| {
                         let _ = find.update(cx, |this, cx| this.open_find(window, cx));
                     },
@@ -309,7 +309,7 @@ impl Chat {
                 if pop {
                     let out = view.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Pop out")
+                        menu::item("Pop out")
                             .icon(IconName::PictureInPicture2)
                             .on_click(move |_, _, cx| {
                                 let _ = out.update(cx, |_, cx| cx.emit(ChatEvent::PopOut));

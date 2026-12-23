@@ -15,6 +15,7 @@ use super::preferences::{failure, group};
 use super::shelf::{self, Draft, Editor, Entry, Shelf, area, field, input};
 use crate::menu;
 use crate::style::Palette;
+use crate::touch::Touch;
 
 const FENCE: &str = "---\n";
 
@@ -273,9 +274,9 @@ impl Render for SkillsSettings {
             .child(
                 Button::new("skill-new")
                     .small()
+                    .reach()
                     .ghost()
                     .icon(Icon::new(IconName::Plus))
-                    .label("New")
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| this.edit(None, window, cx))),
             )

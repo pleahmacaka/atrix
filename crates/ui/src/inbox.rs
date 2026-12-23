@@ -1,20 +1,15 @@
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, Div, Global, SharedString, Window, div, px, relative,
-    rems,
+    AnimationExt, AnyElement, App, Div, Global, SharedString, Window, div, px, relative, rems,
 };
 
 use crate::style::Palette;
 use crate::{agents, motion};
-
-const SWEEP: Duration = Duration::from_millis(1400);
 
 #[derive(Clone, PartialEq)]
 pub enum Kind {
@@ -110,6 +105,22 @@ impl Item {
         self.dismissible = true;
         self
     }
+
+    fn shows(&self, other: &Self) -> bool {
+        let actions = |item: &Self| {
+            let ids = item.actions.iter().map(|action| action.id);
+            ids.collect::<Vec<_>>()
+        };
+
+        self.id == other.id
+            && self.kind == other.kind
+            && self.title == other.title
+            && self.detail == other.detail
+            && self.progress == other.progress
+            && self.state == other.state
+            && self.dismissible == other.dismissible
+            && actions(self) == actions(other)
+    }
 }
 
 #[derive(Default)]
@@ -140,6 +151,10 @@ impl Inbox {
     }
 
     pub fn sync(prefix: &str, items: Vec<Item>, cx: &mut App) {
+        if Self::settled(prefix, &items, cx) {
+            return;
+        }
+
         cx.update_default_global::<Self, _>(|inbox, _| {
             inbox.items.retain(|item| {
                 !item.id.starts_with(prefix) || items.iter().any(|kept| kept.id == item.id)
@@ -156,6 +171,22 @@ impl Inbox {
                 item.read = true;
             }
         });
+    }
+
+    fn settled(prefix: &str, items: &[Item], cx: &App) -> bool {
+        let known: Vec<&Item> = cx
+            .try_global::<Self>()
+            .map(|inbox| {
+                let known = inbox.items.iter();
+                known.filter(|item| item.id.starts_with(prefix)).collect()
+            })
+            .unwrap_or_default();
+
+        // a failed item keeps its id while the job inside its retry closure changes
+        known.len() == items.len()
+            && items.iter().all(|item| {
+                item.state != State::Failed && known.iter().any(|known| known.shows(item))
+            })
     }
 
     fn upsert(&mut self, mut item: Item) {
@@ -235,22 +266,22 @@ fn entry(
             window,
             cx,
         ),
-        move |text| {
+        |text| {
             let line = div()
                 .text_xs()
                 .text_color(tone)
                 .when(!failed, |line| line.truncate());
+            let line = line.child(text.clone());
             if running {
-                line.child(ShimmerText::new(text.clone()))
-                    .into_any_element()
+                motion::pulse(key("busy"), line, window)
             } else {
-                line.child(text.clone()).into_any_element()
+                line.into_any_element()
             }
         },
     );
     let bar = motion::band(
         motion::presence(key("progress"), item.progress.map(|_| ()), window, cx),
-        |_| progress(key("bar"), item.progress, palette, cx),
+        |_| progress(key("bar"), item.progress, palette, window, cx),
     );
 
     h_flex()
@@ -299,6 +330,7 @@ fn progress(
     id: SharedString,
     progress: Option<Progress>,
     palette: &Palette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let fill = div().h_full().rounded_full().bg(cx.theme().primary);
@@ -309,13 +341,7 @@ fn progress(
             })
             .into_any_element(),
         _ if cx.reduce_motion() => fill.w(relative(0.3)).into_any_element(),
-        _ => fill
-            .absolute()
-            .w(relative(0.3))
-            .with_animation(id, Animation::new(SWEEP).repeat(), |bar, t| {
-                bar.left(relative(1.3 * t - 0.3))
-            })
-            .into_any_element(),
+        _ => motion::sweep(fill.absolute().w(relative(0.3)), window),
     };
 
     div()

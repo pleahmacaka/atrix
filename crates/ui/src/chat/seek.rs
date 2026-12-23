@@ -4,6 +4,10 @@ use gpui_kit::{FollowMode, ListOffset, ListState, Window, px};
 
 use crate::smooth;
 
+const LEAD: f32 = 48.;
+
+pub const SLACK: f32 = 2.;
+
 #[derive(Clone, Copy)]
 pub enum Target {
     Item(usize),
@@ -29,14 +33,16 @@ pub struct Seek {
     pub target: Target,
     left: ListOffset,
     last: Option<Instant>,
+    instant: bool,
 }
 
 impl Seek {
-    pub fn new(target: Target, list: &ListState) -> Self {
+    pub fn new(target: Target, list: &ListState, instant: bool) -> Self {
         Self {
             target,
             left: list.logical_scroll_top(),
             last: None,
+            instant,
         }
     }
 
@@ -52,7 +58,16 @@ impl Seek {
         let goal = match self.target {
             Target::End => max,
             Target::Item(ix) => match list.bounds_for_item(ix) {
-                Some(bounds) => offset + bounds.top() - viewport.top(),
+                Some(bounds) => offset + bounds.top() - viewport.top() - px(LEAD),
+                None if self.instant => {
+                    list.scroll_to(self.target.top(list));
+                    window.request_animation_frame();
+
+                    return Some(Self {
+                        left: list.logical_scroll_top(),
+                        ..self
+                    });
+                }
                 None if ix < self.left.item_ix => offset - far,
                 None => offset + far,
             },
@@ -60,10 +75,13 @@ impl Seek {
         let remaining = goal.clamp(px(0.), max) - offset;
 
         if remaining.abs() < px(1.) {
-            match self.target {
-                Target::End => list.set_follow_mode(FollowMode::Tail),
-                Target::Item(_) => list.scroll_to(self.target.top(list)),
+            if matches!(self.target, Target::End) {
+                list.set_follow_mode(FollowMode::Tail);
             }
+            return None;
+        }
+        if self.instant {
+            list.scroll_by(remaining);
             return None;
         }
 
@@ -80,6 +98,21 @@ impl Seek {
             ..self
         })
     }
+}
+
+pub fn reading(list: &ListState) -> ListOffset {
+    let mut top = list.logical_scroll_top();
+    let line = list.viewport_bounds().top() + px(LEAD + SLACK / 2.);
+
+    while let Some(bounds) = list.bounds_for_item(top.item_ix) {
+        if bounds.bottom() > line {
+            top.offset_in_item = (line - bounds.top()).max(px(0.));
+            break;
+        }
+        top.item_ix += 1;
+    }
+
+    top
 }
 
 // gpui re-engages a paused tail while unmeasured items below count as zero height, yanking the view down

@@ -1,31 +1,40 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use atrix_client::{SessionEntry, find_all};
+use futures::future::{AbortHandle, abortable};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText,
-    Subscription, Window, div, hsla, px, rems,
+    Anchor, AnyElement, App, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, div, hsla, px, rems,
 };
 
-use super::devices::Listing;
-use super::sessions::live_icon;
+use super::devices::{Listing, Listings};
+use super::page_title;
+use super::roll::roll;
+use super::sessions::{key_text, live_icon, recency};
 use super::sidebar::nav_item;
-use super::{Page, Workspace, header};
+use super::{Page, Workspace, back_button, header, line};
 use crate::menu::Dropdown;
 use crate::style::Palette;
-use crate::touch::Touch;
 use crate::{agents, menu, motion, smooth};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
 const SHOWN: usize = 200;
+
+const ROW: f32 = 2.75;
+
+const TEXT: f32 = 1.25;
+
+const LEAD: f32 = 0.25;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Since {
@@ -66,17 +75,23 @@ impl Since {
     }
 }
 
-type HitKey = (usize, String, String);
+pub(super) type Picked = (Option<usize>, Option<String>, Since);
+
+type Cached<K, T> = RefCell<Option<(K, Rc<Vec<T>>)>>;
 
 pub(super) struct Finder {
     input: Entity<InputState>,
-    device: Option<usize>,
+    pub(super) device: Option<usize>,
     harness: Option<String>,
     since: Since,
     query: String,
-    hits: HashMap<HitKey, SharedString>,
+    hits: HashMap<String, HashMap<String, SharedString>>,
+    searches: Vec<AbortHandle>,
     pending: usize,
     serial: usize,
+    landed: usize,
+    found: Cached<(String, usize, Picked, Listings), Found>,
+    scroll: UniformListScrollHandle,
 }
 
 impl Finder {
@@ -94,16 +109,24 @@ impl Finder {
             since: Since::Any,
             query: String::new(),
             hits: HashMap::new(),
+            searches: Vec::new(),
             pending: 0,
             serial: 0,
+            landed: 0,
+            found: RefCell::new(None),
+            scroll: UniformListScrollHandle::new(),
         };
 
         (finder, subscription)
     }
+
+    pub(super) fn picked(&self) -> Picked {
+        (self.device, self.harness.clone(), self.since)
+    }
 }
 
-#[derive(Clone)]
 struct Found {
+    key: SharedString,
     device: usize,
     entry: SessionEntry,
     snippet: Option<SharedString>,
@@ -126,10 +149,13 @@ impl Workspace {
 
         self.finder.query.clone_from(&query);
         self.finder.serial += 1;
-        self.finder.hits.clear();
         self.finder.pending = 0;
+        for search in self.finder.searches.drain(..) {
+            search.abort();
+        }
         cx.notify();
         if query.is_empty() {
+            self.finder.hits.clear();
             return;
         }
 
@@ -146,14 +172,21 @@ impl Workspace {
     }
 
     fn search_devices(&mut self, query: &str, serial: usize, cx: &mut Context<Self>) {
+        let mut stale = std::mem::take(&mut self.finder.hits);
         for (index, device) in self.devices.iter().enumerate() {
             if !matches!(device.listing, Listing::Ready(_)) || !self.visible(index) {
                 continue;
             }
 
             let remote = device.remote.clone();
+            let id = remote.id.to_string();
+            if let Some(hits) = stale.remove(&id) {
+                self.finder.hits.insert(id.clone(), hits);
+            }
             let query = query.to_owned();
-            let found = crate::spawn(cx, async move { remote.search(&query).await });
+            let (search, running) = abortable(async move { remote.search(&query).await });
+            let found = crate::spawn(cx, search);
+            self.finder.searches.push(running);
             self.finder.pending += 1;
             cx.spawn(async move |this, cx| {
                 let hits = found.await;
@@ -162,16 +195,18 @@ impl Workspace {
                         return;
                     }
                     this.finder.pending = this.finder.pending.saturating_sub(1);
+                    this.finder.landed += 1;
+                    this.finder.hits.remove(&id);
                     match hits {
-                        Ok(Ok(hits)) => {
-                            for hit in hits {
-                                this.finder
-                                    .hits
-                                    .insert((index, hit.harness, hit.id), hit.snippet.into());
-                            }
+                        Ok(Ok(Ok(hits))) => {
+                            let hits = hits.into_iter().map(|hit| {
+                                let key = key_text(&(id.clone(), hit.harness, hit.id));
+                                (key, hit.snippet.into())
+                            });
+                            this.finder.hits.insert(id.clone(), hits.collect());
                         }
-                        Ok(Err(error)) => log::warn!("cannot search a device: {error:#}"),
-                        Err(_) => {}
+                        Ok(Ok(Err(error))) => log::warn!("cannot search a device: {error:#}"),
+                        Ok(Err(_)) | Err(_) => {}
                     }
                     cx.notify();
                 });
@@ -180,8 +215,21 @@ impl Workspace {
         }
     }
 
-    fn found(&self) -> Vec<Found> {
+    fn found(&self) -> Rc<Vec<Found>> {
         let finder = &self.finder;
+        let key = (
+            finder.query.clone(),
+            finder.serial + finder.landed,
+            finder.picked(),
+            self.listings(),
+        );
+        let mut cache = finder.found.borrow_mut();
+        if let Some((known, found)) = cache.as_ref()
+            && *known == key
+        {
+            return found.clone();
+        }
+
         let now = jiff::Timestamp::now();
         let mut found = Vec::new();
 
@@ -193,6 +241,8 @@ impl Workspace {
                 continue;
             }
 
+            let id = device.remote.id.to_string();
+            let hits = finder.hits.get(&id);
             for entry in sessions.iter() {
                 if finder
                     .harness
@@ -212,13 +262,12 @@ impl Workspace {
                     }
                 }
 
-                let snippet = finder
-                    .hits
-                    .get(&(index, entry.harness.clone(), entry.id.clone()))
-                    .cloned();
+                let text = key_text(&(id.clone(), entry.harness.clone(), entry.id.clone()));
+                let snippet = hits.and_then(|hits| hits.get(&text)).cloned();
                 let titled = !find_all(&entry.label(), &finder.query).is_empty();
                 if finder.query.is_empty() || titled || snippet.is_some() {
                     found.push(Found {
+                        key: text.into(),
                         device: index,
                         entry: entry.clone(),
                         snippet,
@@ -227,8 +276,10 @@ impl Workspace {
             }
         }
 
-        found.sort_by(|a, b| b.entry.updated_at.cmp(&a.entry.updated_at));
+        found.sort_by_cached_key(|found| recency(&found.entry));
         found.truncate(SHOWN);
+        let found = Rc::new(found);
+        *cache = Some((key, found.clone()));
 
         found
     }
@@ -241,7 +292,6 @@ impl Workspace {
     ) -> AnyElement {
         let palette = Palette::of(cx);
         let found = self.found();
-        let query = self.finder.query.clone();
         let searching = self.finder.pending > 0;
 
         let status = if searching {
@@ -262,34 +312,7 @@ impl Workspace {
             .text_color(palette.muted)
             .child(status);
 
-        let items = found
-            .into_iter()
-            .map(|found| {
-                let key = (
-                    found.device,
-                    found.entry.harness.clone(),
-                    found.entry.id.clone(),
-                );
-                (key, found)
-            })
-            .collect();
-        let rows: Vec<AnyElement> = motion::presence_list("found", items, window, cx)
-            .iter()
-            .map(|phase| {
-                let row = self.render_found(&phase.value, &query, window, cx);
-                motion::edge(div().child(motion::row(phase, row))).into_any_element()
-            })
-            .collect();
-        let found = div()
-            .id("found-list")
-            .flex_1()
-            .min_h_0()
-            .mt_3()
-            .px_2()
-            .pb_3()
-            .overflow_y_scroll()
-            .children(rows);
-        let found = smooth::region("found-scroll", found, window, cx);
+        let found = self.render_results(found, window, cx);
 
         v_flex()
             .size_full()
@@ -301,130 +324,98 @@ impl Workspace {
                         h_flex()
                             .gap_2()
                             .when(back, |row| {
-                                row.child(
-                                    Button::new("back")
-                                        .ghost()
-                                        .small()
-                                        .touch()
-                                        .icon(Icon::new(IconName::ArrowLeft))
-                                        .occlude()
-                                        .cursor_pointer()
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.show(Page::Home, cx)),
-                                        ),
-                                )
+                                row.child(back_button().on_click(
+                                    cx.listener(|this, _, _, cx| this.show(Page::Home, cx)),
+                                ))
                             })
-                            .child(div().font_semibold().child("Search")),
+                            .child(page_title("Search")),
                     )
-                    .when(back, |row| row.child(self.facets_menu(cx))),
+                    .when(back, |row| {
+                        row.child(div().occlude().child(self.facets_menu(cx)))
+                    }),
                 cx,
             ))
             .child(
                 v_flex()
                     .px_5()
                     .gap_3()
-                    .child(menu::input(&self.finder.input, window, cx, |input| {
-                        input
-                            .prefix(Icon::new(IconName::Search).text_color(palette.muted))
-                            .cleanable(true)
-                    }))
+                    .child(menu::search(&self.finder.input, window, cx))
                     .child(status),
             )
             .child(found)
             .into_any_element()
     }
 
-    fn render_found(
+    fn render_results(
         &self,
-        found: &Found,
-        query: &str,
+        found: Rc<Vec<Found>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = Palette::of(cx);
+        let items = (found.iter().enumerate())
+            .map(|(at, row)| (row.key.clone(), (found.clone(), at)))
+            .collect();
+        let phases = motion::presence_list("found", items, window, cx);
+        let texts = found
+            .iter()
+            .filter_map(|row| Some((row.key.clone(), (row.key.clone(), row.snippet.clone()?))))
+            .collect();
+        let snippets: HashMap<SharedString, (SharedString, f32)> =
+            motion::presence_list("found-snippets", texts, window, cx)
+                .into_iter()
+                .map(|phase| {
+                    let (key, text) = phase.value;
+                    (key, (text, phase.level))
+                })
+                .collect();
+        let snippets = Rc::new(snippets);
+
         let wide = window.viewport_size().width >= px(super::WIDE);
-        let device = found.device;
-        let entry = found.entry.clone();
-        let key = format!("{device}/{}/{}", entry.harness, entry.id);
-        let place = self
-            .devices
-            .get(device)
-            .map(|known| known.remote.name.clone())
-            .unwrap_or_default();
-        let date = entry
-            .updated_at
-            .as_deref()
-            .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-            .map(|at| {
-                at.to_zoned_datetime(jiff::tz::TimeZone::system())
-                    .strftime("%b %-d")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        let snippets = motion::presence(
-            SharedString::from(format!("snippet/{key}")),
-            found.snippet.clone(),
-            window,
-            cx,
-        );
-        let line = h_flex()
-            .gap_2p5()
-            .child(live_icon(&key, &entry, &palette, window, cx))
-            .child(div().flex_1().min_w_0().truncate().child(marked(
-                &entry.label(),
-                query,
-                &palette,
-            )))
-            .children(
-                atrix_client::split(&entry.harness)
-                    .1
-                    .map(|profile| agents::plan(profile.to_owned(), &palette, cx)),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_3()
-                    .text_xs()
-                    .text_color(palette.muted)
-                    .child(SharedString::from(entry.folder()))
-                    .when(wide, |meta| meta.child(SharedString::from(place)))
-                    .child(SharedString::from(date)),
-            );
+        let lines = if wide { 1 } else { 2 };
+        let rem = window.rem_size();
+        let levels = snippets.clone();
+        let places: Vec<SharedString> = (self.devices.iter())
+            .map(|device| device.remote.name.clone().into())
+            .collect();
+        let query = SharedString::from(self.finder.query.clone());
+        let view = cx.entity().downgrade();
+        let list = roll(
+            "found-list",
+            phases,
+            rems(0.75).to_pixels(rem),
+            move |(found, at)| {
+                let snippet = found.get(*at).and_then(|row| levels.get(&row.key));
+                let level = snippet.map_or(0., |(_, level)| *level);
 
-        let row = v_flex()
-            .id(SharedString::from(format!("found/{key}")))
-            .w_full()
-            .px_3()
-            .py_2p5()
-            .gap_1()
-            .rounded_lg()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select(device, entry.clone(), window, cx);
-            }))
-            .child(line)
-            .when(!snippets.is_empty(), |row| {
-                row.child(motion::band(snippets, |snippet| {
-                    div()
-                        .pl_8()
-                        .text_sm()
-                        .text_color(palette.muted)
-                        .line_clamp(2)
-                        .text_ellipsis()
-                        .child(marked(snippet, query, &palette))
-                        .into_any_element()
-                }))
-            });
-        let hover = palette.hover;
-
-        motion::hovered(
-            SharedString::from(format!("found-hover/{key}")),
-            row,
+                rems(ROW + depth(lines) * level).to_pixels(rem)
+            },
             window,
-            cx,
-            move |row, t| row.bg(hover.opacity(t)),
+            move |phase, _, _| {
+                let (found, at) = &phase.value;
+                let Some(row) = found.get(*at) else {
+                    return div().into_any_element();
+                };
+                let row = FoundRow {
+                    found: found.clone(),
+                    at: *at,
+                    snippet: snippets.get(&row.key).cloned(),
+                    lines,
+                    place: places.get(row.device).filter(|_| wide).cloned(),
+                    query: query.clone(),
+                    view: view.clone(),
+                };
+
+                row.into_any_element()
+            },
         )
-        .into_any_element()
+        .track_scroll(&self.finder.scroll)
+        .flex_1()
+        .min_h_0()
+        .mt_3()
+        .px_2();
+        let handle = self.finder.scroll.0.borrow().base_handle.clone();
+
+        smooth::scroll("found-scroll", handle, list, window, cx).into_any_element()
     }
 
     fn facet_items(&self) -> Vec<Item> {
@@ -497,7 +488,6 @@ impl Workspace {
 
         Button::new("facets")
             .ghost()
-            .occlude()
             .small()
             .icon(Icon::new(IconName::ListFilter))
             .selected(filtered)
@@ -509,7 +499,7 @@ impl Workspace {
                         Item::Group(_) => menu.label(label.clone()),
                         Item::Facet(facet) => {
                             let (view, facet) = (view.clone(), facet.clone());
-                            menu.item(PopupMenuItem::new(label.clone()).checked(*active).on_click(
+                            menu.item(menu::item(label.clone()).checked(*active).on_click(
                                 move |_, _, cx| {
                                     let facet = facet.clone();
                                     let _ = view.update(cx, |this, cx| this.pick_facet(facet, cx));
@@ -535,13 +525,9 @@ impl Workspace {
             .iter()
             .map(|phase| {
                 let row = match &phase.value {
-                    Item::Group(title) => div()
-                        .px_2()
+                    Item::Group(title) => line::heading(*title, palette)
                         .pt_3()
                         .pb_1()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(*title)
                         .into_any_element(),
                     Item::Facet(facet) => self.render_facet(facet, palette, window, cx),
                 };
@@ -578,7 +564,7 @@ impl Workspace {
             Facet::Harness(None) => ("harness".to_owned(), glyph(IconName::Bot)),
             Facet::Harness(Some(harness)) => (
                 format!("harness/{harness}"),
-                agents::avatar(harness, rems(1.), palette).into_any_element(),
+                agents::mark(harness, palette).into_any_element(),
             ),
             Facet::Since(since) => (format!("since/{}", since.label()), glyph(since.icon())),
         };
@@ -613,6 +599,111 @@ impl Workspace {
         harnesses.sort();
 
         harnesses
+    }
+}
+
+const fn depth(lines: usize) -> f32 {
+    LEAD + TEXT * lines as f32
+}
+
+#[derive(IntoElement)]
+struct FoundRow {
+    found: Rc<Vec<Found>>,
+    at: usize,
+    snippet: Option<(SharedString, f32)>,
+    lines: usize,
+    place: Option<SharedString>,
+    query: SharedString,
+    view: WeakEntity<Workspace>,
+}
+
+impl RenderOnce for FoundRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(Found {
+            key, device, entry, ..
+        }) = self.found.get(self.at)
+        else {
+            return div().into_any_element();
+        };
+        let palette = Palette::of(cx);
+        let (lines, query) = (self.lines, self.query);
+        let date = entry
+            .updated_at
+            .as_deref()
+            .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+            .map(|at| {
+                at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%b %-d")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let line = h_flex()
+            .h(rems(1.5))
+            .line_height(rems(1.5))
+            .gap_2p5()
+            .child(live_icon(key, entry, &palette, window, cx))
+            .child(div().flex_1().min_w_0().truncate().child(marked(
+                &entry.label(),
+                &query,
+                &palette,
+            )))
+            .children(
+                atrix_client::split(&entry.harness)
+                    .1
+                    .map(|profile| agents::plan(profile.to_owned(), &palette, cx)),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(SharedString::from(entry.folder()))
+                    .children(self.place)
+                    .child(SharedString::from(date)),
+            );
+        let snippet = self.snippet.map(|(text, level)| {
+            div()
+                .h(rems(depth(lines) * level))
+                .overflow_hidden()
+                .opacity(level)
+                .child(
+                    div()
+                        .mt_1()
+                        .pl_8()
+                        .text_sm()
+                        .line_height(rems(TEXT))
+                        .text_color(palette.muted)
+                        .line_clamp(lines)
+                        .text_ellipsis()
+                        .child(marked(&text, &query, &palette)),
+                )
+        });
+
+        let (view, device, picked) = (self.view, *device, entry.clone());
+        let row = v_flex()
+            .id(SharedString::from(format!("found/{key}")))
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .rounded_lg()
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                let picked = picked.clone();
+                let _ = view.update(cx, |this, cx| this.select(device, picked, window, cx));
+            })
+            .child(line)
+            .children(snippet);
+        let hover = palette.hover;
+
+        motion::hovered(
+            SharedString::from(format!("found-hover/{key}")),
+            row,
+            window,
+            cx,
+            move |row, t| row.bg(hover.opacity(t)),
+        )
+        .into_any_element()
     }
 }
 

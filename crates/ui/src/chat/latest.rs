@@ -49,6 +49,7 @@ impl Chat {
             .justify_center()
             .child(motion::slot(phases, |_| {
                 div()
+                    .occlude()
                     .rounded_full()
                     .bg(surface)
                     .border_1()

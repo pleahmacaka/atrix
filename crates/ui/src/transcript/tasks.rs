@@ -34,7 +34,7 @@ struct Update {
 }
 
 impl Tasks {
-    pub fn apply(&mut self, value: &Value) {
+    pub fn apply(&mut self, value: &Value, since: Instant) {
         let Ok(update) = Update::deserialize(value) else {
             return;
         };
@@ -54,7 +54,7 @@ impl Tasks {
                         title,
                         tool: update.tool_call_id,
                         output: update.output_file_path,
-                        since: Instant::now(),
+                        since,
                     },
                 );
             }

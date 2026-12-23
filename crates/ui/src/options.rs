@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionConfigValueId,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Sizable, h_flex};
@@ -18,64 +19,61 @@ use crate::style::Palette;
 mod models;
 mod slider;
 
-const SHOWN: [SessionConfigOptionCategory; 2] = [
-    SessionConfigOptionCategory::Model,
-    SessionConfigOptionCategory::ThoughtLevel,
-];
-
 const AGENT_DEFAULT: &str = "default";
 
-const HINT: &str = "Ctrl + Click to set as default";
+pub type Offered = Arc<Vec<SessionConfigOption>>;
 
 pub type Pick = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
 
-struct Setting {
-    id: String,
-    current: String,
-    label: String,
-    choices: Vec<SessionConfigSelectOption>,
+struct Setting<'a> {
+    id: &'a str,
+    select: &'a SessionConfigSelect,
+}
+
+impl Setting<'_> {
+    fn current(&self) -> &str {
+        &self.select.current_value.0
+    }
+
+    fn label(&self) -> &str {
+        flat(&self.select.options)
+            .into_iter()
+            .find(|choice| choice.value == self.select.current_value)
+            .map_or_else(|| self.current(), |choice| &choice.name)
+    }
+
+    fn choices(&self) -> Vec<SessionConfigSelectOption> {
+        flat(&self.select.options)
+            .into_iter()
+            .filter(|choice| &*choice.value.0 != AGENT_DEFAULT)
+            .cloned()
+            .collect()
+    }
+}
+
+fn setting(
+    options: &[SessionConfigOption],
     category: SessionConfigOptionCategory,
-}
-
-fn pickers(options: &[SessionConfigOption]) -> Vec<Setting> {
-    SHOWN
+) -> Option<Setting<'_>> {
+    let option = options
         .iter()
-        .filter_map(|category| {
-            let option = options
-                .iter()
-                .find(|option| option.category.as_ref() == Some(category))?;
-            let SessionConfigKind::Select(select) = &option.kind else {
-                return None;
-            };
-            let all = flat(&select.options);
-            let current = select.current_value.0.to_string();
-            let label = all
-                .iter()
-                .find(|choice| choice.value == select.current_value)
-                .map_or_else(|| current.clone(), |choice| choice.name.clone());
-            let choices = all
-                .into_iter()
-                .filter(|choice| &*choice.value.0 != AGENT_DEFAULT)
-                .collect();
+        .find(|option| option.category.as_ref() == Some(&category))?;
 
-            Some(Setting {
-                id: option.id.0.to_string(),
-                current,
-                label,
-                choices,
-                category: (*category).clone(),
-            })
-        })
-        .collect()
+    match &option.kind {
+        SessionConfigKind::Select(select) => Some(Setting {
+            id: &option.id.0,
+            select,
+        }),
+        _ => None,
+    }
 }
 
-fn flat(options: &SessionConfigSelectOptions) -> Vec<SessionConfigSelectOption> {
+fn flat(options: &SessionConfigSelectOptions) -> Vec<&SessionConfigSelectOption> {
     match options {
-        SessionConfigSelectOptions::Ungrouped(options) => options.clone(),
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|group| group.options.iter().cloned())
-            .collect(),
+        SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -136,148 +134,171 @@ pub fn choose(options: &mut [SessionConfigOption], id: &str, value: &str) {
 }
 
 pub fn chosen(options: &[SessionConfigOption]) -> Vec<(String, String)> {
-    pickers(options)
-        .into_iter()
-        .map(|picker| (picker.id, picker.current))
-        .collect()
+    [
+        SessionConfigOptionCategory::Model,
+        SessionConfigOptionCategory::ThoughtLevel,
+    ]
+    .into_iter()
+    .filter_map(|category| setting(options, category))
+    .map(|setting| (setting.id.to_owned(), setting.current().to_owned()))
+    .collect()
 }
 
 struct View<'a> {
     key: SharedString,
+    options: &'a Offered,
     defaults: &'a BTreeMap<String, String>,
     pick: &'a Pick,
     palette: &'a Palette,
 }
 
 impl View<'_> {
-    fn picker(&self, picker: Setting, window: &mut Window, cx: &mut App) -> AnyElement {
-        let id = SharedString::from(format!("{}/{}", self.key, picker.id));
-        let label = motion::presence(id.clone(), Some(picker.label.clone()), window, cx);
-        let choices = if picker.category == SessionConfigOptionCategory::Model {
-            let (latest, older) = split_latest(picker.choices);
-            latest.into_iter().chain(older).collect()
-        } else {
-            picker.choices
-        };
-        let default = self.defaults.get(&picker.id).cloned();
-        let choice = |option: SessionConfigSelectOption| {
-            let value = option.value.0.to_string();
-            Choice {
-                tag: (default.as_deref() == Some(value.as_str())).then(|| "default".into()),
-                label: option.name.into(),
-                value,
-            }
-        };
-        let choices = choices.into_iter().map(choice).collect();
-        let option = picker.id;
-        let pick = self.pick.clone();
-        let trigger = Button::new(id.clone())
+    fn trigger(
+        &self,
+        id: SharedString,
+        label: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Button {
+        let label = motion::presence(id.clone(), Some(label), window, cx);
+
+        Button::new(id)
             .ghost()
             .xsmall()
-            .child(motion::slot(label, |label| {
+            .child(motion::inline(label, |label| {
                 SharedString::from(label.clone()).into_any_element()
             }))
-            .when(
-                picker.category != SessionConfigOptionCategory::Model,
-                |button| button.text_color(self.palette.muted),
-            )
-            .cursor_pointer();
+            .cursor_pointer()
+    }
+
+    fn effort(&self, effort: Setting<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+        let id = SharedString::from(format!("{}/{}", self.key, effort.id));
+        let default = self.defaults.get(effort.id);
+        let choices = effort
+            .choices()
+            .into_iter()
+            .map(|option| {
+                let value = option.value.0.to_string();
+                Choice {
+                    tag: (default == Some(&value)).then(|| "default".into()),
+                    label: option.name.into(),
+                    value,
+                }
+            })
+            .collect();
+        let trigger = self
+            .trigger(id.clone(), effort.label().to_owned(), window, cx)
+            .text_color(self.palette.muted);
+        let option = effort.id.to_owned();
+        let pick = self.pick.clone();
 
         picker::Picker::new(
             id,
             trigger,
             choices,
-            picker.current,
+            effort.current().to_owned(),
             Rc::new(move |value, default, window, cx| {
                 pick(option.clone(), value, default, window, cx)
             }),
         )
-        .hint((!crate::workspace::MOBILE).then_some(HINT))
         .into_any_element()
     }
 
     fn merged(
         &self,
-        model: Setting,
-        effort: Option<Setting>,
+        model: Setting<'_>,
+        effort: Option<Setting<'_>>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let id = SharedString::from(format!("{}/{}", self.key, model.id));
-        let title = match &effort {
-            Some(effort) if !effort.label.is_empty() => format!("{} {}", model.label, effort.label),
-            _ => model.label.clone(),
+        let title = match effort.as_ref().map(Setting::label) {
+            Some(effort) if !effort.is_empty() => format!("{} {effort}", model.label()),
+            _ => model.label().to_owned(),
         };
-        let label = motion::presence(id.clone(), Some(title), window, cx);
-        let trigger = Button::new(id)
-            .ghost()
-            .xsmall()
-            .child(motion::slot(label, |label| {
-                SharedString::from(label.clone()).into_any_element()
-            }))
-            .cursor_pointer();
-
-        let (latest, older) = split_latest(model.choices);
-        let entry = |option: SessionConfigSelectOption| models::Entry {
-            value: option.value.0.to_string(),
-            name: option.name.into(),
-            detail: option.description.map(SharedString::from),
-        };
-        let effort = effort.and_then(|effort| {
-            let current = effort.current;
-            let option = effort.id;
-            let stops: Vec<slider::Stop> = effort
-                .choices
-                .into_iter()
-                .map(|choice| slider::Stop {
-                    value: choice.value.0.to_string(),
-                    label: choice.name,
-                })
-                .collect();
-            if stops.is_empty() {
-                return None;
-            }
-            let index = stops
-                .iter()
-                .position(|stop| stop.value == current)
-                .unwrap_or(0);
-            let slider_id = SharedString::from(format!("{}/{}", self.key, option));
-            let option_id = option.clone();
-            let pick = self.pick.clone();
-            let pick: slider::Pick = Rc::new(move |value, default, window, cx| {
-                pick(option_id.clone(), value, default, window, cx)
-            });
-
-            Some(slider::Effort {
-                id: slider_id,
-                stops,
-                current: index,
-                pick,
-            })
-        });
-        let spec = Rc::new(models::Spec {
-            key: self.key.clone(),
-            default: self.defaults.get(&model.id).cloned(),
-            option: model.id,
-            current: model.current,
-            latest: latest.into_iter().map(entry).collect(),
-            older: older.into_iter().map(entry).collect(),
-            pick: self.pick.clone(),
-            effort,
-        });
+        let trigger = self.trigger(id, title, window, cx);
+        let options = self.options.clone();
+        let key = self.key.clone();
+        let default = self.defaults.get(model.id).cloned();
+        let pick = self.pick.clone();
 
         trigger
-            .panel(Anchor::BottomLeft, move |window, cx| {
-                let spec = spec.clone();
+            .panel(Anchor::BottomRight, move |window, cx| {
+                let spec = Rc::new(spec(&options, &key, default.clone(), &pick));
                 cx.new(|cx| models::ModelMenu::new(spec, window, cx))
             })
             .into_any_element()
     }
 }
 
+fn spec(
+    options: &[SessionConfigOption],
+    key: &SharedString,
+    default: Option<String>,
+    pick: &Pick,
+) -> models::Spec {
+    let model = setting(options, SessionConfigOptionCategory::Model);
+    let (option, current, choices) = model
+        .map(|model| {
+            (
+                model.id.to_owned(),
+                model.current().to_owned(),
+                model.choices(),
+            )
+        })
+        .unwrap_or_default();
+    let (latest, older) = split_latest(choices);
+    let entry = |option: SessionConfigSelectOption| models::Entry {
+        value: option.value.0.to_string(),
+        name: option.name.into(),
+    };
+
+    models::Spec {
+        key: key.clone(),
+        option,
+        current,
+        default,
+        latest: latest.into_iter().map(entry).collect(),
+        older: older.into_iter().map(entry).collect(),
+        pick: pick.clone(),
+        effort: setting(options, SessionConfigOptionCategory::ThoughtLevel)
+            .and_then(|effort| stops(effort, key, pick)),
+    }
+}
+
+fn stops(effort: Setting<'_>, key: &SharedString, pick: &Pick) -> Option<slider::Effort> {
+    let stops: Vec<_> = effort
+        .choices()
+        .into_iter()
+        .map(|choice| slider::Stop {
+            value: choice.value.0.to_string(),
+            label: choice.name,
+        })
+        .collect();
+    if stops.is_empty() {
+        return None;
+    }
+
+    let current = stops
+        .iter()
+        .position(|stop| stop.value == effort.current())
+        .unwrap_or(0);
+    let option = effort.id.to_owned();
+    let pick = pick.clone();
+
+    Some(slider::Effort {
+        id: SharedString::from(format!("{key}/{option}")),
+        stops,
+        current,
+        pick: Rc::new(move |value, default, window, cx| {
+            pick(option.clone(), value, default, window, cx)
+        }),
+    })
+}
+
 pub fn render(
     key: impl Into<SharedString>,
-    options: &[SessionConfigOption],
+    options: &Offered,
     defaults: &BTreeMap<String, String>,
     pick: &Pick,
     palette: &Palette,
@@ -286,33 +307,18 @@ pub fn render(
 ) -> impl IntoElement {
     let view = View {
         key: key.into(),
+        options,
         defaults,
         pick,
         palette,
     };
-    let mut model = None;
-    let mut effort = None;
-    let mut others = Vec::new();
+    let model = setting(options, SessionConfigOptionCategory::Model);
+    let effort = setting(options, SessionConfigOptionCategory::ThoughtLevel);
+    let control = match (model, effort) {
+        (Some(model), effort) => Some(view.merged(model, effort, window, cx)),
+        (None, Some(effort)) => Some(view.effort(effort, window, cx)),
+        (None, None) => None,
+    };
 
-    for picker in pickers(options) {
-        if picker.category == SessionConfigOptionCategory::Model && model.is_none() {
-            model = Some(picker);
-        } else if picker.category == SessionConfigOptionCategory::ThoughtLevel && effort.is_none() {
-            effort = Some(picker);
-        } else {
-            others.push(picker);
-        }
-    }
-
-    let mut children = Vec::new();
-    if let Some(model) = model {
-        children.push(view.merged(model, effort, window, cx));
-    } else if let Some(effort) = effort {
-        children.push(view.picker(effort, window, cx));
-    }
-    for picker in others {
-        children.push(view.picker(picker, window, cx));
-    }
-
-    h_flex().gap_0p5().children(children)
+    h_flex().gap_0p5().children(control)
 }

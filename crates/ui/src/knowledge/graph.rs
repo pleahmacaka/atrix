@@ -1,7 +1,8 @@
+mod line;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,12 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, Context, DispatchPhase, HitboxBehavior, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, PinchEvent, Pixels, Point, ScrollEvent,
-    ScrollSource, SharedString, Size, TouchDragEvent, TouchPhase, Window, canvas, div, hsla, point,
-    px, size,
+    AnyElement, Bounds, Context, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent, ScrollSource,
+    SharedString, Size, TouchDragEvent, TouchPhase, Window, canvas, div, point, px, size,
 };
 
+use self::line::{Line, tint};
 use super::Knowledge;
 use super::store::Doc;
 use crate::motion;
@@ -32,12 +33,12 @@ const ALPHA_DECAY: f32 = 0.0228;
 const ALPHA_MIN: f32 = 0.001;
 const TICKS_PER_SECOND: f32 = 180.;
 const GLIDE_PER_SECOND: f32 = 17.26;
+const FOLLOW_PER_SECOND: f32 = 6.;
 const LONGEST_STEP: f32 = 1. / 20.;
 const PAD: f32 = 56.;
 const MAX_FIT: f32 = 1.4;
 const LABEL: f32 = 160.;
 const LABEL_ZOOM: f32 = 1.15;
-const ARROW: f32 = 7.;
 const MENTIONS: &str = "mentions";
 const TAP_SLOP: f64 = 8.;
 const TAP_TIME: Duration = Duration::from_millis(300);
@@ -70,6 +71,33 @@ impl Node {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Fit {
+    frame: Size<Pixels>,
+    scale: f32,
+    x: f32,
+    y: f32,
+}
+
+impl Fit {
+    fn toward(self, target: Self, part: f32) -> Self {
+        let mix = |from: f32, to: f32| from + (to - from) * part;
+
+        Self {
+            frame: target.frame,
+            scale: mix(self.scale, target.scale),
+            x: mix(self.x, target.x),
+            y: mix(self.y, target.y),
+        }
+    }
+
+    fn meets(self, target: Self) -> bool {
+        let shift = (self.x - target.x).hypot(self.y - target.y) * target.scale;
+
+        shift < 0.5 && (self.scale / target.scale - 1.).abs() < 0.001
+    }
+}
+
 pub(super) struct Layout {
     nodes: Vec<Node>,
     links: Vec<(usize, usize)>,
@@ -80,7 +108,12 @@ pub(super) struct Layout {
     zoom: f32,
     glide: f32,
     pan: Point<Pixels>,
+    fit: Option<Fit>,
+    fitted: bool,
+    steered: bool,
     grab: Option<Point<Pixels>>,
+    pressed: Point<Pixels>,
+    dragged: bool,
     touch: Option<(Point<Pixels>, Instant)>,
     hovered: Option<String>,
     previous: Option<String>,
@@ -102,7 +135,12 @@ impl Default for Layout {
             zoom: 1.,
             glide: 0.,
             pan: Point::default(),
+            fit: None,
+            fitted: false,
+            steered: false,
             grab: None,
+            pressed: Point::default(),
+            dragged: false,
             touch: None,
             hovered: None,
             previous: None,
@@ -292,7 +330,9 @@ impl Layout {
             .min(LONGEST_STEP);
         let gliding = self.ease_zoom(reduce, elapsed);
         let leaving = self.prune(reduce);
-        let moving = self.settle(reduce, elapsed) || gliding || leaving;
+        let settling = self.settle(reduce, elapsed);
+        let following = self.follow(settling, reduce, elapsed);
+        let moving = settling || following || gliding || leaving;
         self.stepped = moving.then_some(now);
 
         moving
@@ -341,7 +381,26 @@ impl Layout {
         true
     }
 
-    fn place(&self, frame: Size<Pixels>) -> (f32, impl Fn(f32, f32) -> Point<Pixels> + 'static) {
+    fn follow(&mut self, settling: bool, reduce: bool, elapsed: f32) -> bool {
+        if (self.steered && self.fit.is_some()) || (settling && self.fitted) {
+            return false;
+        }
+        let target = self.target(self.frame.get().size);
+        let Some(fit) = self.fit.filter(|_| !reduce) else {
+            self.fit = Some(target);
+            return false;
+        };
+        if fit.frame != target.frame || fit.meets(target) {
+            self.fit = Some(target);
+            self.fitted |= !settling;
+            return false;
+        }
+        self.fit = Some(fit.toward(target, 1. - (-FOLLOW_PER_SECOND * elapsed).exp()));
+
+        true
+    }
+
+    fn target(&self, frame: Size<Pixels>) -> Fit {
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (0f32, 0f32, 0f32, 0f32);
         for (index, node) in self.nodes.iter().enumerate() {
             if index == 0 {
@@ -356,18 +415,34 @@ impl Layout {
         let fit = MAX_FIT
             .min(width / (max_x - min_x + PAD * 2.))
             .min(height / (max_y - min_y + PAD * 2.));
-        let scale = if fit.is_finite() && fit > 0. { fit } else { 1. } * self.zoom;
-        let (mid_x, mid_y) = ((min_x + max_x) / 2., (min_y + max_y) / 2.);
+
+        Fit {
+            frame,
+            scale: if fit.is_finite() && fit > 0. { fit } else { 1. },
+            x: (min_x + max_x) / 2.,
+            y: (min_y + max_y) / 2.,
+        }
+    }
+
+    fn place(&self, frame: Size<Pixels>) -> (f32, impl Fn(f32, f32) -> Point<Pixels> + 'static) {
+        let fit = self.fit.unwrap_or_else(|| self.target(frame));
+        let (width, height) = (f32::from(frame.width), f32::from(frame.height));
+        let scale = fit.scale * self.zoom;
         let (pan_x, pan_y) = (f32::from(self.pan.x), f32::from(self.pan.y));
 
         let place = move |x, y| {
             point(
-                px(width / 2. + (x - mid_x) * scale + pan_x),
-                px(height / 2. + (y - mid_y) * scale + pan_y),
+                px(width / 2. + (x - fit.x) * scale + pan_x),
+                px(height / 2. + (y - fit.y) * scale + pan_y),
             )
         };
 
         (scale, place)
+    }
+
+    fn pan_by(&mut self, delta: Point<Pixels>) {
+        self.pan += delta;
+        self.steered |= delta != Point::default();
     }
 
     fn zoom_at(&mut self, at: Point<Pixels>, delta: f32) {
@@ -383,6 +458,7 @@ impl Layout {
 
         self.pan = at - frame.origin - center - point(local.x * ratio, local.y * ratio);
         self.zoom = zoom;
+        self.steered = true;
 
         ratio != 1.
     }
@@ -574,7 +650,11 @@ impl Knowledge {
                             this.graph.hover(next, focus.as_ref());
                             cx.notify();
                         }))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.graph.dragged {
+                                this.select(path.clone(), cx);
+                            }
+                        }))
                 })
                 .with_spring(
                     SharedString::from(format!("kg-node-dim/{}", node.id)),
@@ -596,6 +676,8 @@ impl Knowledge {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, _| {
                     this.graph.grab = Some(event.position);
+                    this.graph.pressed = event.position;
+                    this.graph.dragged = false;
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -606,8 +688,9 @@ impl Knowledge {
                     this.graph.grab = None;
                     return;
                 }
-                this.graph.pan += event.position - last;
+                this.graph.pan_by(event.position - last);
                 this.graph.grab = Some(event.position);
+                this.graph.dragged |= (event.position - this.graph.pressed).magnitude() >= TAP_SLOP;
                 cx.notify();
             }))
             .on_mouse_up(
@@ -617,7 +700,7 @@ impl Knowledge {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let delta = event.delta.pixel_delta(window.line_height());
                 match event.source {
-                    ScrollSource::Touch => this.graph.pan += delta,
+                    ScrollSource::Touch => this.graph.pan_by(delta),
                     ScrollSource::Pointer => {
                         this.graph.zoom_at(event.position, -f32::from(delta.y))
                     }
@@ -649,15 +732,16 @@ impl Knowledge {
                 let Some((last, _)) = self.graph.touch.as_mut() else {
                     return;
                 };
-                self.graph.pan += event.position - *last;
+                let delta = event.position - *last;
                 *last = event.position;
+                self.graph.pan_by(delta);
                 cx.notify();
             }
             TouchPhase::Ended => {
                 let Some((last, started)) = self.graph.touch.take() else {
                     return;
                 };
-                self.graph.pan += event.position - last;
+                self.graph.pan_by(event.position - last);
                 let still = (event.position - event.start_position).magnitude() < TAP_SLOP;
                 if still
                     && started.elapsed() < TAP_TIME
@@ -669,62 +753,6 @@ impl Knowledge {
             }
             TouchPhase::Cancelled => self.graph.touch = None,
         }
-    }
-}
-
-struct Line {
-    from: Point<Pixels>,
-    to: Point<Pixels>,
-    color: Hsla,
-    dashed: bool,
-    reach: f32,
-}
-
-impl Line {
-    fn paint(&self, origin: Point<Pixels>, window: &mut Window) {
-        let (from, to) = (origin + self.from, origin + self.to);
-        let mut line = PathBuilder::stroke(px(1.5));
-        if self.dashed {
-            line = line.dash_array(&[px(4.), px(3.)]);
-        }
-        line.move_to(from);
-        line.line_to(to);
-        if let Ok(path) = line.build() {
-            window.paint_path(path, self.color);
-        }
-
-        let (dx, dy) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
-        let length = (dx * dx + dy * dy).sqrt();
-        if length < (self.reach + ARROW) * 2. {
-            return;
-        }
-        let (ux, uy) = (dx / length, dy / length);
-        let at = |back: f32, side: f32| {
-            point(
-                to.x - px(ux * back - uy * side),
-                to.y - px(uy * back + ux * side),
-            )
-        };
-        let mut head = PathBuilder::fill();
-        head.move_to(at(self.reach, 0.));
-        head.line_to(at(self.reach + ARROW, ARROW / 2.));
-        head.line_to(at(self.reach + ARROW, -ARROW / 2.));
-        head.close();
-        if let Ok(path) = head.build() {
-            window.paint_path(path, self.color);
-        }
-    }
-}
-
-fn tint(rel: &str) -> Hsla {
-    let mut hasher = DefaultHasher::new();
-    rel.hash(&mut hasher);
-    let hue = (hasher.finish() % 360) as f32 / 360.;
-
-    if rel == MENTIONS {
-        hsla(hue, 0.06, 0.62, 1.)
-    } else {
-        hsla(hue, 0.42, 0.68, 1.)
     }
 }
 

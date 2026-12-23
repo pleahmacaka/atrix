@@ -7,14 +7,15 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, SharedString, Subscription, Task, WeakEntity, Window, div,
     px, rems,
 };
 
-use super::preferences::{card, reveal, row, search};
+use super::page_title;
+use super::preferences::{card, reveal, row};
 use super::{Section, Workspace, header, outdated};
 use crate::config_tree::{Doc, Kind, Leaf, Node, Step};
 use crate::style::Palette;
@@ -110,6 +111,7 @@ impl AgentConfig {
             });
         })
         .detach();
+        cx.on_release(|this, cx| this.finish(cx)).detach();
         let search = cx.new(|cx| menu::field("Search", window, cx));
         let subscription = cx.subscribe(&search, |_, _, event, cx| {
             if let InputEvent::Change = event {
@@ -203,14 +205,35 @@ impl AgentConfig {
     }
 
     fn flush(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(text) = self
-            .file(index)
-            .and_then(|file| file.doc.as_ref().map(Doc::text))
-        else {
+        let Some(file) = self.file(index) else {
+            return;
+        };
+        file.pending = None;
+        let Some(text) = file.doc.as_ref().map(Doc::text) else {
             return;
         };
 
         self.save(index, text, false, cx);
+    }
+
+    fn finish(&self, cx: &App) {
+        let Some(Ok(files)) = &self.files else {
+            return;
+        };
+
+        for file in files.iter().filter(|file| file.pending.is_some()) {
+            let Some(text) = file.doc.as_ref().map(Doc::text) else {
+                continue;
+            };
+            let (remote, harness) = (self.remote.clone(), self.harness.clone());
+            let (path, base) = (file.path.clone(), file.exists.then(|| file.text.clone()));
+            drop(spawn(cx, async move {
+                let saved = remote.save_config(&harness, &path, base.as_deref(), &text);
+                if let Err(error) = saved.await {
+                    log::warn!("cannot save {path}: {error:#}");
+                }
+            }));
+        }
     }
 
     fn save(&mut self, index: usize, text: String, reload: bool, cx: &mut Context<Self>) {
@@ -303,16 +326,20 @@ impl AgentConfig {
     }
 
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(files)) = &self.files else {
+            return;
+        };
         let mut wanted = Vec::new();
         let mut raws = Vec::new();
+        let known = |key: &str| self.inputs.contains_key(key) || self.areas.contains_key(key);
 
         for index in self.shown() {
-            let Some(file) = self.file(index) else {
+            let Some(file) = files.get(index) else {
                 continue;
             };
             if file.form() {
-                collect(index, &file.nodes, &mut wanted);
-            } else if file.exists {
+                collect(index, &file.nodes, &known, &mut wanted);
+            } else if file.exists && !self.raws.contains_key(&index) {
                 let text = file
                     .doc
                     .as_ref()
@@ -324,9 +351,6 @@ impl AgentConfig {
         for (key, path, leaf, text) in wanted {
             match &leaf {
                 Leaf::List(..) => {
-                    if self.areas.contains_key(&key) {
-                        continue;
-                    }
                     let index = index_of(&key);
                     let area = cx.new(|cx| {
                         TextareaState::new(window, cx)
@@ -343,9 +367,6 @@ impl AgentConfig {
                     self.areas.insert(key, (area, subscription));
                 }
                 _ => {
-                    if self.inputs.contains_key(&key) {
-                        continue;
-                    }
                     let index = index_of(&key);
                     let input = cx.new(|cx| menu::field("", window, cx).default_value(text));
                     let subscription =
@@ -361,13 +382,12 @@ impl AgentConfig {
         }
 
         for (index, text) in raws {
-            self.raws.entry(index).or_insert_with(|| {
-                cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .auto_grow(8, 28)
-                        .default_value(text)
-                })
+            let area = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(8, 28)
+                    .default_value(text)
             });
+            self.raws.insert(index, area);
         }
     }
 
@@ -648,22 +668,26 @@ impl AgentConfig {
     }
 }
 
-fn collect(index: usize, nodes: &[Node], wanted: &mut Vec<(String, Vec<Step>, Leaf, String)>) {
+fn collect(
+    index: usize,
+    nodes: &[Node],
+    known: &dyn Fn(&str) -> bool,
+    wanted: &mut Vec<(String, Vec<Step>, Leaf, String)>,
+) {
     for node in nodes {
         match &node.kind {
-            Kind::Group(children) => collect(index, children, wanted),
+            Kind::Group(children) => collect(index, children, known, wanted),
             Kind::Leaf(leaf) => {
+                let key = format!("{index}/{}", node.id());
+                if known(&key) {
+                    continue;
+                }
                 let text = match leaf {
                     Leaf::Text(text) | Leaf::Number(text, _) => text.clone(),
                     Leaf::List(items, _) => items.join("\n"),
                     Leaf::Bool(_) | Leaf::Fixed(_) => continue,
                 };
-                wanted.push((
-                    format!("{index}/{}", node.id()),
-                    node.path.clone(),
-                    leaf.clone(),
-                    text,
-                ));
+                wanted.push((key, node.path.clone(), leaf.clone(), text));
             }
         }
     }
@@ -795,7 +819,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name = crate::agents::name(config.read(cx).harness());
-        let field = search(config.read(cx).search(), &Palette::of(cx), window, cx);
+        let field = menu::search(config.read(cx).search(), window, cx);
         let field = div()
             .when(back, |row| row.px_4())
             .when(!back, |row| row.px_6())
@@ -832,7 +856,7 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
-                    .child(div().font_semibold().child(name)),
+                    .child(page_title(name)),
                 cx,
             ))
             .child(field)

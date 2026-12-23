@@ -80,24 +80,26 @@ impl Host {
         let answer = match request {
             Request::Read(key, path) => self.read_asset(&key, path).await,
             Request::Accepts(harness) => accepts(&harness).await,
-            Request::Options(harness) => options(&harness).await,
+            Request::Options(harness) => self.harness_options(&harness).await,
         };
 
         Ok(answer.unwrap_or_else(|error| format!("{FAILED}{error:#}")))
     }
 
+    async fn harness_options(&self, harness: &str) -> anyhow::Result<String> {
+        let offered = lock(&self.chosen).options(harness);
+        if let Some(options) = offered {
+            return Ok(serde_json::to_string(&options)?);
+        }
+
+        options(harness).await
+    }
+
     async fn read_asset(&self, key: &Key, path: String) -> anyhow::Result<String> {
-        let known = lock(&self.catalog).get(key).cloned();
-        let mut entry = match known {
-            Some(entry) => entry,
-            None => {
-                self.refresh().await;
-                lock(&self.catalog)
-                    .get(key)
-                    .cloned()
-                    .context("This session is not on this device")?
-            }
-        };
+        let mut entry = self
+            .entry(key)
+            .await
+            .context("This session is not on this device")?;
         crate::bot::claim(&self.dir, &mut entry);
         let home = self.dir.clone();
         let file = tokio::task::spawn_blocking(move || read(&home, &entry, &path)).await??;
@@ -198,7 +200,7 @@ async fn accepts(harness: &str) -> anyhow::Result<String> {
 }
 
 async fn probe(harness: &str) -> anyhow::Result<Accepts> {
-    let transport = attach::spawnable(&crate::profiles::detect(harness)?)?;
+    let transport = attach::spawnable(&crate::agents::find(harness).await?)?;
     let accepted = Client
         .v1()
         .name("atrix")
@@ -240,7 +242,7 @@ async fn options(harness: &str) -> anyhow::Result<String> {
 async fn probe_options(harness: &str) -> anyhow::Result<Vec<SessionConfigOption>> {
     let cwd = std::env::temp_dir().join("atrix-options");
     std::fs::create_dir_all(&cwd)?;
-    let transport = attach::spawnable(&crate::profiles::detect(harness)?)?;
+    let transport = attach::spawnable(&crate::agents::find(harness).await?)?;
     let options = Client
         .v1()
         .name("atrix")

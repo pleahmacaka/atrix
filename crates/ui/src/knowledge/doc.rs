@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use atrix_client::replica::top;
 use gpui_kit::assets::IconName;
@@ -30,10 +32,62 @@ const FOUND: usize = 8;
 // a multi-line input always pads its text by the size inset, 4px at xsmall
 const TITLE_INSET: f32 = 4.;
 
+#[derive(Default)]
+pub(super) struct Backlinks {
+    serial: u64,
+    id: String,
+    links: Rc<Vec<Link>>,
+}
+
 impl Knowledge {
     fn title_of(&self, id: &str) -> String {
         self.doc(id)
             .map_or_else(|| id.to_owned(), |doc| doc.title.clone())
+    }
+
+    pub(super) fn keep_still(&mut self, cx: &App) {
+        if let Some((doc, page)) = self.current().zip(self.page.as_ref()) {
+            self.still = Some(Still::capture(doc, page, cx));
+        }
+    }
+
+    fn backlinks(&self, doc: &Doc) -> Rc<Vec<Link>> {
+        let mut cache = self.backlinks.borrow_mut();
+        if cache.serial == self.serial && cache.id == doc.id {
+            return cache.links.clone();
+        }
+        let links: Vec<Link> = (self.vault.docs.iter())
+            .filter(|other| other.id != doc.id)
+            .filter_map(|other| {
+                let link = other.edges().into_iter().find(|link| link.to == doc.id)?;
+                Some(Link {
+                    to: other.id.clone(),
+                    rel: link.rel,
+                })
+            })
+            .collect();
+        let links = Rc::new(links);
+        *cache = Backlinks {
+            serial: self.serial,
+            id: doc.id.clone(),
+            links: links.clone(),
+        };
+
+        links
+    }
+
+    pub(super) fn markdown(&self, text: &str, here: &str) -> SharedString {
+        let mut cache = self.markdown.borrow_mut();
+        if cache.0 != self.serial {
+            *cache = (self.serial, HashMap::new());
+        }
+
+        (cache.1)
+            .entry(fingerprint((here, text)))
+            .or_insert_with(|| {
+                store::linked_markdown(text, |target| self.resolve(target, here)).into()
+            })
+            .clone()
     }
 
     pub(super) fn render_doc(
@@ -42,26 +96,29 @@ impl Knowledge {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.loaded {
-            return self.render_empty(IconName::Library, "Loading", palette);
-        }
-        let (Some(doc), Some(page)) = (self.current(), self.page.as_ref()) else {
-            let label = if self.vault.docs.is_empty() {
-                "No notes"
-            } else {
-                "No note open"
-            };
-            return self.render_empty(IconName::Library, label, palette);
+        let open = self.current().zip(self.page.as_ref());
+        let shown = match open {
+            Some((doc, _)) => Sheet::Note(doc.id.clone()),
+            None if !self.loaded => Sheet::Empty("Loading"),
+            None if self.vault.docs.is_empty() => Sheet::Empty("No notes"),
+            None => Sheet::Empty("No note open"),
         };
-
-        let still = Still::capture(doc, page, cx);
-        let shown = motion::presence_by("kg-mode", Some((doc.key.clone(), still)), window, cx);
-        let content = motion::stage(shown, |still| {
-            let key = &still.key;
-            let sheet = if *key == doc.key {
-                self.render_page(doc, page, palette, window, cx)
-            } else {
-                self.render_still(still, palette)
+        let shown = motion::presence("kg-mode", Some(shown), window, cx);
+        let content = motion::stage(shown, |shown| {
+            let id = match shown {
+                Sheet::Note(id) => id,
+                Sheet::Empty(label) => {
+                    return self.render_empty(IconName::Library, label, palette);
+                }
+            };
+            let live = open.filter(|(doc, _)| doc.id == *id);
+            let still = self.still.as_ref().filter(|still| still.id == *id);
+            let (key, sheet) = match (live, still) {
+                (Some((doc, page)), _) => {
+                    (&doc.key, self.render_page(doc, page, palette, window, cx))
+                }
+                (None, Some(still)) => (&still.key, self.render_still(still, palette)),
+                (None, None) => return div().into_any_element(),
             };
             let body = v_flex()
                 .id(SharedString::from(format!("kg-doc/{key}")))
@@ -80,7 +137,7 @@ impl Knowledge {
             div()
                 .relative()
                 .size_full()
-                .child(toc::viewport(page))
+                .children(live.map(|(_, page)| toc::viewport(page)))
                 .child(smooth::region(
                     SharedString::from(format!("kg-doc-scroll/{key}")),
                     body,
@@ -149,9 +206,7 @@ impl Knowledge {
                         let shown = if text.trim().is_empty() {
                             div().h(rems(BODY * LINE)).into_any_element()
                         } else {
-                            let markdown = store::linked_markdown(text, |target| {
-                                self.resolve(target, top(&still.key))
-                            });
+                            let markdown = self.markdown(text, top(&still.key));
                             TextView::markdown(
                                 SharedString::from(format!(
                                     "kg-block/{}/{id}/{:x}",
@@ -241,7 +296,7 @@ impl Knowledge {
             .history
             .as_ref()
             .is_some_and(|history| history.key == doc.key);
-        let more = self.doc_menu(doc.key.clone(), cx);
+        let more = Self::doc_menu(doc.key.clone(), cx);
         let lock = motion::presence(
             SharedString::from(format!("kg-lock/{}", doc.key)),
             self.archived(&doc.key).then_some(()),
@@ -314,19 +369,7 @@ impl Knowledge {
             window,
             cx,
         );
-        let backlinks: Vec<Link> = self
-            .vault
-            .docs
-            .iter()
-            .filter(|other| other.id != doc.id)
-            .filter_map(|other| {
-                let link = other.edges().into_iter().find(|link| link.to == doc.id)?;
-                Some(Link {
-                    to: other.id.clone(),
-                    rel: link.rel,
-                })
-            })
-            .collect();
+        let backlinks = self.backlinks(doc);
         let linked = motion::presence(
             SharedString::from(format!("kg-backlinks/{}", doc.key)),
             (!backlinks.is_empty()).then_some(()),
@@ -644,8 +687,14 @@ impl Knowledge {
     }
 }
 
-#[derive(Clone)]
-struct Still {
+#[derive(Clone, PartialEq)]
+enum Sheet {
+    Note(String),
+    Empty(&'static str),
+}
+
+pub(super) struct Still {
+    id: String,
     key: String,
     title: String,
     description: String,
@@ -660,26 +709,20 @@ struct Still {
 impl Still {
     fn capture(doc: &Doc, page: &Page, cx: &App) -> Self {
         let value = |state: &Entity<InputState>| state.read(cx).value().to_string();
-        let editing = page
-            .active
-            .map(|id| (id, page.editor.read(cx).value().to_string()));
         let blocks = page
             .body
             .blocks
             .iter()
             .enumerate()
             .map(|(index, block)| {
-                let text = match &editing {
-                    Some((id, text)) if *id == block.id => text.clone(),
-                    _ => block.text.clone(),
-                };
                 let loose = index > 0 && page.body.blocks[index - 1].gap.contains("\n\n");
-                (block.id, text, loose)
+                (block.id, block.text.clone(), loose)
             })
             .collect();
         let title = page.title.read(cx).value().to_string();
 
         Self {
+            id: doc.id.clone(),
             key: doc.key.clone(),
             title: if title.trim().is_empty() {
                 doc.title.clone()
@@ -697,9 +740,9 @@ impl Still {
     }
 }
 
-pub(super) fn fingerprint(text: &str) -> u64 {
+pub(super) fn fingerprint(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    value.hash(&mut hasher);
 
     hasher.finish()
 }
@@ -746,18 +789,16 @@ fn removable(
 
 pub(super) fn author(actor: &Actor, palette: &Palette) -> Div {
     let mark = match actor {
-        Actor::Human { .. } => div().flex().child(
-            Icon::new(IconName::User)
-                .size_3p5()
-                .text_color(palette.muted),
-        ),
-        Actor::Agent { harness, .. } => agents::avatar(harness, rems(1.), palette),
+        Actor::Human { .. } => Icon::new(IconName::User)
+            .flex_none()
+            .text_color(palette.muted),
+        Actor::Agent { harness, .. } => agents::mark(harness, palette),
     };
 
     h_flex()
         .gap_1p5()
         .text_color(palette.muted)
-        .child(mark)
+        .child(mark.size_3p5())
         .child(SharedString::from(actor.label()))
 }
 

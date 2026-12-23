@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 use atrix_client::{INVITE_LIFETIME, Remote};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, ClipboardItem, Context, EventEmitter, Hsla, Image, ImageFormat, IntoElement,
@@ -16,6 +15,7 @@ use qrcode::QrCode;
 use qrcode::render::svg;
 
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{motion, spawn};
 
 const TICK: Duration = Duration::from_secs(1);
@@ -250,9 +250,11 @@ impl Render for Invite {
                 .rounded_lg();
 
             match picture {
-                Picture::Spinner => frame
-                    .bg(palette.raised)
-                    .child(Spinner::new().color(palette.muted)),
+                Picture::Spinner => frame.bg(palette.raised).child(motion::spinner(
+                    Size::Medium,
+                    palette.muted,
+                    window,
+                )),
                 Picture::Mark(icon, color) => frame
                     .bg(palette.raised)
                     .child(Icon::new(*icon).size_8().text_color(*color)),
@@ -307,6 +309,7 @@ impl Render for Invite {
                         Button::new("invite-copy")
                             .outline()
                             .small()
+                            .press()
                             .icon(Icon::new(IconName::Copy))
                             .accessibility_label(if copied { "Copied" } else { "Copy link" })
                             .child(motion::slot(label, |&copied| {
@@ -320,6 +323,7 @@ impl Render for Invite {
                         Button::new("invite-expire")
                             .outline()
                             .small()
+                            .press()
                             .icon(Icon::new(IconName::TimerOff))
                             .label("Expire now")
                             .cursor_pointer()
@@ -330,6 +334,7 @@ impl Render for Invite {
                     Button::new("invite-new")
                         .outline()
                         .small()
+                        .press()
                         .icon(Icon::new(IconName::RefreshCw))
                         .label("New code")
                         .disabled(!ready)

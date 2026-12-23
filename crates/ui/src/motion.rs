@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::MotionReveal;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -16,12 +15,14 @@ use gpui_kit::{
     Style, StyleRefinement, Window, accesskit, div, ease_out_quint, point, px, size,
 };
 
+mod busy;
 mod fly;
-mod sink;
+mod reveal;
 mod tween;
 
+pub use busy::{pulse, spinner, sweep};
 pub use fly::fly;
-pub use sink::sink;
+use reveal::{Extent, Pin, Reveal, between};
 pub use tween::tween;
 
 pub const ENTER: Duration = Duration::from_millis(220);
@@ -47,16 +48,7 @@ pub fn rise<E: Styled + IntoElement + 'static>(
     element: E,
     id: impl Into<ElementId>,
 ) -> AnimationElement<E> {
-    element.with_animation(
-        id,
-        Animation::new(ENTER).with_easing(ease_out_quint()),
-        |element, delta| {
-            element
-                .opacity(delta)
-                .relative()
-                .top(px(LIFT * (1. - delta)))
-        },
-    )
+    fade(element, id)
 }
 
 pub fn chevron(id: impl Into<ElementId>, open: bool) -> SpringAnimationElement<Icon> {
@@ -77,10 +69,7 @@ pub fn arrive<E: Styled>(element: E, since: Option<Instant>, window: &mut Window
     }
 
     window.request_animation_frame();
-    element
-        .opacity(level)
-        .relative()
-        .top(px(LIFT * (1. - level)))
+    element.opacity(level)
 }
 
 pub fn highlight(id: impl Into<ElementId>, on: bool, color: Hsla) -> impl IntoElement {
@@ -96,8 +85,6 @@ pub fn highlight(id: impl Into<ElementId>, on: bool, color: Hsla) -> impl IntoEl
 
 pub const EXIT: Duration = Duration::from_millis(160);
 
-pub const LIFT: f32 = 4.;
-
 const AXIS: f32 = 30.;
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -107,8 +94,9 @@ pub struct Phase<T> {
     pub level: f32,
     pub leaving: bool,
     overlay: bool,
-    alone: bool,
     serial: usize,
+    extent: Extent,
+    base: Size<Pixels>,
 }
 
 struct Entry<K, T> {
@@ -118,6 +106,8 @@ struct Entry<K, T> {
     from: f32,
     leaving: bool,
     serial: usize,
+    extent: Extent,
+    base: Size<Pixels>,
 }
 
 impl<K, T> Entry<K, T> {
@@ -129,6 +119,8 @@ impl<K, T> Entry<K, T> {
             from,
             leaving: false,
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            extent: Extent::default(),
+            base: Size::default(),
         }
     }
 
@@ -153,6 +145,22 @@ impl<K, T> Entry<K, T> {
             self.from = self.level(now, reduce);
             self.since = now;
             self.leaving = leaving;
+            self.base = Size::default();
+        }
+    }
+
+    fn shown(&self, now: Instant, reduce: bool) -> Size<Pixels> {
+        between(self.base, self.extent.get(), self.level(now, reduce))
+    }
+
+    fn grow_from(&mut self, shown: Size<Pixels>) {
+        let left = 1. - self.from;
+        if left > 0. {
+            let extent = self.extent.get();
+            self.base = size(
+                (shown.width - extent.width * self.from) / left,
+                (shown.height - extent.height * self.from) / left,
+            );
         }
     }
 
@@ -187,7 +195,6 @@ impl<K, T: Clone> Track<K, T> {
     fn phases(&mut self, now: Instant, reduce: bool, crossfade: bool) -> Vec<Phase<T>> {
         self.entries.retain(|entry| !entry.gone(now, reduce));
         let shown = self.entries.iter().any(|entry| !entry.leaving);
-        let leaving = self.entries.iter().any(|entry| entry.leaving);
 
         self.entries
             .iter()
@@ -196,8 +203,9 @@ impl<K, T: Clone> Track<K, T> {
                 level: entry.level(now, reduce),
                 leaving: entry.leaving,
                 overlay: crossfade && entry.leaving && shown,
-                alone: !crossfade || if entry.leaving { !shown } else { !leaving },
                 serial: entry.serial,
+                extent: entry.extent.clone(),
+                base: entry.base,
             })
             .collect()
     }
@@ -211,6 +219,8 @@ pub fn level(since: Instant, leaving: bool, now: Instant, reduce: bool) -> f32 {
         from: if leaving { 1. } else { 0. },
         leaving,
         serial: 0,
+        extent: Extent::default(),
+        base: Size::default(),
     };
 
     entry.level(now, reduce)
@@ -237,14 +247,26 @@ pub fn presence_by<K: PartialEq + 'static, T: Clone + 'static>(
             Some((key, value)) => (Some(key), Some(value)),
             None => (None, None),
         };
+        let before = (track.entries.iter())
+            .find(|entry| !entry.leaving && key.as_ref() != Some(&entry.key))
+            .map(|entry| entry.shown(now, reduce));
         for entry in &mut track.entries {
             let leaving = key.as_ref() != Some(&entry.key);
             entry.turn(leaving, now, reduce);
         }
         if let (Some(key), Some(value)) = (key, value) {
-            match track.entries.iter_mut().find(|entry| entry.key == key) {
-                Some(entry) => entry.value = value,
-                None => track.entries.push(Entry::new(key, value, now, from)),
+            let at = match track.entries.iter().position(|entry| entry.key == key) {
+                Some(at) => {
+                    track.entries[at].value = value;
+                    at
+                }
+                None => {
+                    track.entries.push(Entry::new(key, value, now, from));
+                    track.entries.len() - 1
+                }
+            };
+            if let Some(before) = before {
+                track.entries[at].grow_from(before);
             }
         }
         track.entries.sort_by_key(|entry| !entry.leaving);
@@ -288,8 +310,10 @@ pub fn presence_list<K: Hash + Eq + Clone + 'static, T: Clone + 'static>(
             }
         }
 
+        let mut seen = HashSet::new();
         let mut merged: Vec<_> = items
             .into_iter()
+            .filter(|(key, _)| seen.insert(key.clone()))
             .map(|(key, value)| match known.remove(&key) {
                 Some(mut entry) => {
                     entry.turn(false, now, reduce);
@@ -331,24 +355,20 @@ fn shell<T>(phase: &Phase<T>, element: impl IntoElement, fit: Fit) -> Stateful<D
 
     if phase.overlay {
         shell.absolute().top_0().left_0()
-    } else if phase.leaving {
-        shell
     } else {
-        shell.relative().top(px(LIFT * (1. - phase.level)))
+        shell.relative()
     }
 }
 
-fn unfold<T>(phase: &Phase<T>, shell: Stateful<Div>) -> AnyElement {
-    if phase.alone && phase.level < 1. {
-        MotionReveal::new(
-            ("reveal", phase.serial),
-            phase.level,
-            shell.into_any_element(),
-        )
-        .into_any_element()
-    } else {
-        shell.into_any_element()
+fn unfold<T>(phase: &Phase<T>, pin: Pin, shell: Stateful<Div>) -> AnyElement {
+    Reveal {
+        extent: phase.extent.clone(),
+        base: phase.base,
+        level: if phase.overlay { 1. } else { phase.level },
+        pin,
+        child: shell.into_any_element(),
     }
+    .into_any_element()
 }
 
 pub fn show<T>(phase: &Phase<T>, element: impl IntoElement) -> Stateful<Div> {
@@ -356,7 +376,11 @@ pub fn show<T>(phase: &Phase<T>, element: impl IntoElement) -> Stateful<Div> {
 }
 
 pub fn row<T>(phase: &Phase<T>, element: impl IntoElement) -> AnyElement {
-    unfold(phase, shell(phase, element, Fit::Wide))
+    unfold(phase, Pin::Top, shell(phase, element, Fit::Wide))
+}
+
+pub fn sink<T>(phase: &Phase<T>, element: impl IntoElement) -> AnyElement {
+    unfold(phase, Pin::Bottom, shell(phase, element, Fit::Wide))
 }
 
 pub fn slot<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
@@ -367,12 +391,37 @@ pub fn slot<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) 
     )
 }
 
+pub fn inline<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    div()
+        .relative()
+        .whitespace_nowrap()
+        .children(phases.iter().map(|phase| {
+            unfold(
+                phase,
+                Pin::Left,
+                shell(phase, render(&phase.value), Fit::Inline),
+            )
+        }))
+}
+
 pub fn band<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
-    div().relative().w_full().children(
-        phases
-            .iter()
-            .map(|phase| unfold(phase, shell(phase, render(&phase.value), Fit::Wide))),
-    )
+    div()
+        .relative()
+        .w_full()
+        .children(phases.iter().map(|phase| {
+            let page = unfold(
+                phase,
+                Pin::Top,
+                shell(phase, render(&phase.value), Fit::Wide),
+            );
+
+            if phase.overlay {
+                let clip = div().absolute().inset_0().overflow_hidden();
+                clip.child(page).into_any_element()
+            } else {
+                page
+            }
+        }))
 }
 
 pub fn blend<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) -> Div {
@@ -406,7 +455,7 @@ pub fn dock<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement) 
                 shell
             };
 
-            unfold(phase, shell)
+            unfold(phase, Pin::Top, shell)
         }))
 }
 
@@ -416,6 +465,29 @@ pub fn stage<T>(phases: Vec<Phase<T>>, mut render: impl FnMut(&T) -> AnyElement)
             .iter()
             .map(|phase| shell(phase, render(&phase.value), Fit::Fill)),
     )
+}
+
+pub fn swap<T>(phases: Vec<Phase<T>>, veil: Hsla, mut render: impl FnMut(&T) -> AnyElement) -> Div {
+    let shown = phases.iter().find(|phase| !phase.leaving);
+
+    div()
+        .relative()
+        .size_full()
+        .children(shown.or(phases.first()).map(|phase| {
+            div()
+                .id(("presence", phase.serial))
+                .size_full()
+                .child(render(&phase.value))
+                .when(phase.level < 1., |page| {
+                    page.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(veil)
+                            .opacity(1. - phase.level),
+                    )
+                })
+        }))
 }
 
 pub fn axis<T>(
@@ -450,7 +522,8 @@ pub fn hovering(
     cx: &mut App,
 ) -> (bool, impl Fn(&bool, &mut Window, &mut App) + 'static) {
     let state = window.use_keyed_state(id, cx, |_, _| false);
-    let on = *state.read(cx);
+    // a finger that scrolls stays "over" one spot, and every row that passes there would light up
+    let on = *state.read(cx) && !crate::touch::panning();
     let track = move |hover: &bool, _: &mut Window, cx: &mut App| {
         let hover = *hover;
         state.update(cx, |on, cx| {
@@ -668,7 +741,7 @@ impl IntoElement for Glide {
 }
 
 impl Element for Glide {
-    type RequestLayoutState = ();
+    type RequestLayoutState = bool;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -694,6 +767,9 @@ impl Element for Glide {
                 (state, state)
             })
         });
+        if state.size.is_none() {
+            return (self.child.request_layout(window, cx), false);
+        }
         let style = Style {
             flex_shrink: 0.,
             size: size(
@@ -703,7 +779,7 @@ impl Element for Glide {
             ..Style::default()
         };
 
-        (window.request_layout(style, None, cx), ())
+        (window.request_layout(style, None, cx), true)
     }
 
     fn prepaint(
@@ -711,10 +787,22 @@ impl Element for Glide {
         id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        known: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        if !*known {
+            if let Some(id) = id {
+                window.with_element_state(id, |state: Option<GlideState>, _| {
+                    let mut state = state.unwrap_or(GlideState::new(Instant::now()));
+                    state.from = bounds.size.width;
+                    state.size = Some(bounds.size);
+                    ((), state)
+                });
+            }
+            self.child.prepaint(window, cx);
+            return;
+        }
         let measured = self.child.layout_as_root(
             size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
             window,
@@ -726,17 +814,10 @@ impl Element for Glide {
             window.with_element_state(id, |state: Option<GlideState>, _| {
                 let mut state = state.unwrap_or(GlideState::new(now));
                 let changed = state.size != Some(measured);
-                match state.size {
-                    None => {
-                        state.from = measured.width;
-                        state.size = Some(measured);
-                    }
-                    Some(size) if size != measured => {
-                        state.from = state.width(now, reduce);
-                        state.size = Some(measured);
-                        state.since = now;
-                    }
-                    Some(_) => {}
+                if changed {
+                    state.from = state.width(now, reduce);
+                    state.size = Some(measured);
+                    state.since = now;
                 }
                 (changed || state.width(now, reduce) != measured.width, state)
             })

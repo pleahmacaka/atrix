@@ -12,13 +12,11 @@ use serde::Deserialize;
 use tokio_tungstenite::tungstenite::handshake::server::ErrorResponse;
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
-use crate::{Caller, Host, lock, reject};
+use crate::{Caller, Host, notes, reject};
 
 const LEGACY: &str = "channels.json";
 
 const MIGRATED: &str = "channels.json.migrated";
-
-static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) enum Request {
     List,
@@ -240,6 +238,8 @@ impl Host {
             },
         };
 
+        let held = channel.clone();
+
         if let Some(name) = fields.name {
             channel.name = name;
         }
@@ -260,7 +260,10 @@ impl Host {
         channel.updated = replica::now();
 
         store(&root, &channel)?;
-        self.spread_channels();
+        if channel.session.is_none() {
+            self.release(held);
+        }
+        notes::wake();
 
         Ok(serde_json::to_string(&channel)?)
     }
@@ -272,14 +275,10 @@ impl Host {
         );
         let root = self.bot_root();
         if let Some(channel) = find(&root, id) {
-            if channel.owner == self.me.id.to_string()
-                && let Some(session) = channel.session.clone()
-            {
-                self.close(&(channel.harness.clone(), session));
-            }
+            self.release(channel.clone());
             CHANNELS.trash(&root, &channel.key(), replica::now())?;
             clear(&self.dir, id);
-            self.spread_channels();
+            notes::wake();
         }
 
         Ok("ok".to_owned())
@@ -291,23 +290,26 @@ impl Host {
         if gone.is_empty() {
             return;
         }
-        let me = self.me.id.to_string();
 
         for channel in buried(&root) {
             if !gone.contains_key(&channel.id) || find(&root, &channel.id).is_some() {
                 continue;
             }
-            if channel.owner == me
-                && let Some(session) = channel.session
-            {
-                self.close(&(channel.harness, session));
-            }
             clear(&self.dir, &channel.id);
+            self.release(channel);
+        }
+    }
+
+    fn release(&self, channel: Channel) {
+        if channel.owner == self.me.id.to_string()
+            && let Some(session) = channel.session
+        {
+            self.close(&(channel.harness, session));
         }
     }
 
     async fn open_channel(self: &Arc<Self>, id: &str, fresh: bool) -> anyhow::Result<String> {
-        let _opening = OPENING.lock().await;
+        let _opening = self.gates.enter(format!("channel/{id}")).await;
         let root = self.bot_root();
         let mut channel = find(&root, id)
             .context("This channel was deleted on another device. Pick another channel.")?;
@@ -315,14 +317,15 @@ impl Host {
             channel.owner == self.me.id.to_string(),
             "This channel moved to another device. Open it again to reach that device."
         );
-        let me = self.me.id.to_string();
-        let busy = |session: &str| {
-            let attached =
-                lock(&self.attached).contains_key(&(channel.harness.clone(), session.to_owned()));
-
-            attached || crate::live::live_sessions().contains(session)
-        };
-        if let Err(error) = relocate::one(&self.dir, &me, &channel, busy) {
+        let attached = self.attached();
+        let (dir, moving) = (self.dir.clone(), channel.clone());
+        let moved = tokio::task::spawn_blocking(move || {
+            relocate::one(&dir, &moving.owner, &moving, |session| {
+                attached.iter().any(|(_, id)| id == session)
+                    || crate::live::live_sessions().contains(session)
+            })
+        });
+        if let Err(error) = moved.await? {
             log::warn!("channel {id} keeps its old folder: {error:#}");
         }
         let cwd = bot::folder(&self.dir, &channel.id);
@@ -347,36 +350,16 @@ impl Host {
                     "Cannot start this channel on {name}. Make sure {harness} is installed there."
                 )
             })?;
+        self.release(channel.clone());
         channel.session = Some(created.id.clone());
         channel.updated = replica::now();
         store(&root, &channel)?;
-        self.spread_channels();
+        notes::wake();
 
         Ok(serde_json::to_string(&created)?)
     }
 
     async fn resumable(&self, key: &(String, String)) -> bool {
-        if lock(&self.attached).contains_key(key) || lock(&self.catalog).contains_key(key) {
-            return true;
-        }
-        self.refresh().await;
-
-        lock(&self.catalog).contains_key(key)
-    }
-
-    fn spread_channels(self: &Arc<Self>) {
-        let host = self.clone();
-        tokio::spawn(async move {
-            let root = host.bot_root();
-            let peers = lock(&host.roster).others();
-            for peer in peers {
-                if !lock(&host.roster).trusted(peer.id) {
-                    continue;
-                }
-                if let Err(error) = CHANNELS.sync(&root, &peer).await {
-                    log::debug!("cannot share channels with {}: {error:#}", peer.name);
-                }
-            }
-        });
+        self.attached().contains(key) || self.entry(key).await.is_some()
     }
 }

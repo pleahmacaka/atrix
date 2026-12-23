@@ -1,5 +1,6 @@
 use atrix_client::{Agent, Limit, Spend};
-use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Icon, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, App, Div, ElementId, Hsla, Rems, SharedString, Window, div, px,
@@ -9,7 +10,7 @@ use gpui_kit::{
 use crate::assets::logo;
 use crate::motion;
 use crate::settings::Settings;
-use crate::style::Palette;
+use crate::style::{self, Palette};
 
 const DAY: i64 = 86_400;
 
@@ -55,6 +56,17 @@ pub fn tint(harness: &str, palette: &Palette) -> Hsla {
         .iter()
         .find(|(id, _)| *id == harness)
         .map_or(palette.text, |(_, color)| rgb(*color).into())
+}
+
+pub fn glyph(harness: &str) -> Icon {
+    logo(harness).map_or_else(|| Icon::new(IconName::Bot), |path| Icon::empty().path(path))
+}
+
+pub fn mark(harness: &str, palette: &Palette) -> Icon {
+    glyph(harness)
+        .size_4()
+        .flex_none()
+        .text_color(palette.muted)
 }
 
 pub fn avatar(harness: &str, size: Rems, palette: &Palette) -> Div {
@@ -346,13 +358,10 @@ fn card(agent: &Agent, palette: &Palette, side: Side, window: &mut Window, cx: &
     let account = motion::presence(key("account"), account, window, cx);
     let usage = motion::presence_by(key("limits"), usage, window, cx);
 
-    v_flex()
+    style::card(palette)
+        .v_flex()
         .gap_3()
-        .p_3()
-        .rounded_xl()
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.raised)
+        .py_3()
         .child(
             h_flex()
                 .gap_3()
@@ -361,7 +370,7 @@ fn card(agent: &Agent, palette: &Palette, side: Side, window: &mut Window, cx: &
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().font_semibold().child(name(harness)))
+                        .child(div().font_medium().child(name(harness)))
                         .child(motion::slot(version, |version| {
                             div()
                                 .text_xs()

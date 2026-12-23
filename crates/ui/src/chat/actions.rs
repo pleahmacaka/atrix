@@ -1,24 +1,19 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnimationExt, AnyElement, App, ClipboardItem, Context, Div, ElementId, Hsla,
-    InteractiveElement, Interactivity, RenderOnce, SharedString, Stateful, Window, div,
+    AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, SharedString, Window, div, px,
 };
 
 use super::super::Chat;
-use super::prose;
-use crate::menu::{self, Dropdown};
-use crate::motion;
 use crate::style::Palette;
+use crate::touch::MOBILE;
+use crate::{menu, motion};
 
 const COPIED: Duration = Duration::from_millis(1400);
-
-type Tracker = Box<dyn Fn(&bool, &mut Window, &mut App)>;
 
 #[derive(Default)]
 struct CopyFeedback {
@@ -38,7 +33,8 @@ impl Chat {
     ) -> AnyElement {
         let finished = !live;
         let last = self.last_agent == Some(index);
-        let source = super::super::memo::prose(&ElementId::from(("agent", index)), text)
+        let source = (self.memo)
+            .prose(&ElementId::from(("agent", index)), text)
             .source
             .clone();
         let (hot, track) = motion::hovering(("agent-hover", index), window, cx);
@@ -55,7 +51,7 @@ impl Chat {
                     .context_menu(menu::copy_message(source.clone()))
                     .w_full()
                     .min_w_0()
-                    .child(prose(("agent", index), text, cx)),
+                    .child(self.prose(("agent", index), text, cx)),
             );
 
         if finished {
@@ -107,7 +103,7 @@ impl Chat {
                 .into_any_element()
         });
 
-        let clipboard = text.clone();
+        let clipboard = text;
         let state = feedback.clone();
         let copy = motion::hovered(
             ("reply-copy-hover", index),
@@ -117,6 +113,7 @@ impl Chat {
                 .items_center()
                 .justify_center()
                 .size_6()
+                .when(MOBILE, |button| button.size_10().m(px(-8.)))
                 .rounded_full()
                 .cursor_pointer()
                 .child(copy_glyph)
@@ -151,130 +148,6 @@ impl Chat {
             },
         );
 
-        let shared = text.clone();
-        let share = motion::hovered(
-            ("reply-share-hover", index),
-            div()
-                .id(("reply-share", index))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_6()
-                .rounded_full()
-                .cursor_pointer()
-                .child(Icon::new(IconName::Share).size_3p5())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(shared.to_string()));
-                })),
-            window,
-            cx,
-            move |button, level| {
-                button
-                    .text_color(motion::mix(muted, ink, level))
-                    .bg(hover.opacity(level))
-            },
-        );
-
-        let (hot, track) = motion::hovering(("reply-more-hover", index), window, cx);
-        let trigger = MenuTrigger {
-            base: div().id(("reply-more", index)),
-            selected: false,
-            open: false,
-            hot,
-            track: Box::new(track),
-            muted,
-            ink,
-            hover,
-            index,
-        };
-        let quoted = text;
-        let more = trigger.dropdown(Anchor::TopRight, move |menu, _, _| {
-            menu.item(menu::copy("Copy", IconName::Copy, quoted.clone()))
-        });
-
-        h_flex()
-            .items_center()
-            .gap_0p5()
-            .pt_1()
-            .child(copy)
-            .child(share)
-            .child(more)
-    }
-}
-
-#[derive(IntoElement)]
-struct MenuTrigger {
-    base: Stateful<Div>,
-    selected: bool,
-    open: bool,
-    hot: bool,
-    track: Tracker,
-    muted: Hsla,
-    ink: Hsla,
-    hover: Hsla,
-    index: usize,
-}
-
-impl Selectable for MenuTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-
-    fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    fn is_open(&self) -> bool {
-        self.open
-    }
-}
-
-impl InteractiveElement for MenuTrigger {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.base.interactivity()
-    }
-}
-
-impl Dropdown for MenuTrigger {}
-
-impl RenderOnce for MenuTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let Self {
-            base,
-            selected: _,
-            open,
-            hot,
-            track,
-            muted,
-            ink,
-            hover,
-            index,
-        } = self;
-        let active = hot || open;
-        let icon = Icon::new(IconName::Ellipsis).size_3p5().with_spring(
-            ("reply-more-icon", index),
-            motion::spring(active),
-            move |icon, phase| icon.text_color(motion::mix(muted, ink, phase.0.clamp(0., 1.))),
-        );
-
-        base.flex()
-            .items_center()
-            .justify_center()
-            .size_6()
-            .rounded_full()
-            .cursor_pointer()
-            .on_hover(move |hovered, window, cx| track(hovered, window, cx))
-            .child(icon)
-            .with_spring(
-                ("reply-more-bg", index),
-                motion::spring(active),
-                move |button, phase| button.bg(hover.opacity(phase.0.clamp(0., 1.))),
-            )
+        h_flex().items_center().pt_1().child(copy)
     }
 }

@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, bail};
+use futures_util::future::ready;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use crate::{FAILED, Remote, post, soon};
@@ -20,9 +23,15 @@ const CONFLICT: &str = "conflict\n";
 
 const REACH: Duration = Duration::from_secs(4);
 
+const FETCHES: usize = 8;
+
+const JUNK: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
+
 type Stamp = (u64, Option<SystemTime>);
 
 type Remembered = HashMap<PathBuf, (Stamp, Option<Entry>)>;
+
+static MOURNING: Mutex<()> = Mutex::new(());
 
 static ENTRIES: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
@@ -57,7 +66,7 @@ pub fn shelf(name: &str) -> Option<&'static Shelf> {
     SHELVES.iter().copied().find(|shelf| shelf.name == name)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Manifest {
     pub items: Vec<Entry>,
     pub gone: BTreeMap<String, i64>,
@@ -65,12 +74,23 @@ pub struct Manifest {
     pub remote: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Manifest {
+    fn holds(&self, folder: &str) -> bool {
+        !self.remote.iter().any(|known| known == folder)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Entry {
     pub key: String,
     pub hash: String,
     pub id: String,
     pub updated: i64,
+}
+
+pub struct Synced {
+    pub changed: usize,
+    pub refused: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +110,9 @@ pub fn remote_folders(root: &Path) -> Vec<String> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
+    if stored.is_empty() {
+        return stored;
+    }
     let vaults = crate::vaults::list(root);
 
     stored
@@ -119,9 +142,8 @@ pub fn set_remote_folders(root: &Path, folders: &[String]) -> anyhow::Result<()>
 }
 
 impl Shelf {
-    fn remembered(&self, root: &Path, key: String) -> Option<Entry> {
+    fn remembered(&self, root: &Path, key: String, meta: &Metadata) -> Option<Entry> {
         let path = root.join(&key);
-        let meta = std::fs::metadata(&path).ok()?;
         let stamp = (meta.len(), meta.modified().ok());
         let known = ENTRIES
             .lock()
@@ -164,7 +186,7 @@ impl Shelf {
         normal && key.ends_with(self.suffix) && !key.contains(['\\', ':'])
     }
 
-    fn walk(&self, dir: &Path, prefix: &str, keys: &mut Vec<String>) {
+    fn walk(&self, dir: &Path, prefix: &str, found: &mut Vec<(String, Metadata)>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -174,28 +196,35 @@ impl Shelf {
             if name.starts_with('.') {
                 continue;
             }
+            let meta = match entry.metadata() {
+                Ok(meta) if meta.is_symlink() => std::fs::metadata(entry.path()),
+                meta => meta,
+            };
+            let Ok(meta) = meta else {
+                continue;
+            };
             let key = format!("{prefix}{name}");
-            if entry.path().is_dir() {
-                self.walk(&entry.path(), &format!("{key}/"), keys);
+            if meta.is_dir() {
+                self.walk(&entry.path(), &format!("{key}/"), found);
             } else if name.ends_with(self.suffix) {
-                keys.push(key);
+                found.push((key, meta));
             }
         }
     }
 
-    fn keys(&self, root: &Path) -> Vec<String> {
-        let mut keys = Vec::new();
-        self.walk(root, "", &mut keys);
+    fn files(&self, root: &Path) -> Vec<(String, Metadata)> {
+        let mut found = Vec::new();
+        self.walk(root, "", &mut found);
 
-        keys
+        found
     }
 
     #[must_use]
     pub fn manifest(&self, root: &Path) -> Manifest {
         let items = self
-            .keys(root)
+            .files(root)
             .into_iter()
-            .filter_map(|key| self.remembered(root, key))
+            .filter_map(|(key, meta)| self.remembered(root, key, &meta))
             .collect();
 
         Manifest {
@@ -243,7 +272,7 @@ impl Shelf {
         let (id, _) = (self.identity)(text).context("The item has no id.")?;
         let same = |old: &str| (self.identity)(old).is_some_and(|(old, _)| old == id);
         let mut target = key.to_owned();
-        let mut kept = false;
+        let mut kept = None;
 
         if let Ok(old) = std::fs::read_to_string(root.join(key)) {
             if !same(&old) {
@@ -252,18 +281,23 @@ impl Shelf {
                 return Ok(target);
             } else {
                 keep(root, &id, &old, self.suffix)?;
-                kept = true;
+                kept = Some(old);
             }
         }
         if let Some(from) = from.filter(|from| *from != target)
             && let Ok(old) = std::fs::read_to_string(root.join(from))
             && same(&old)
         {
-            if !kept {
+            if kept.as_deref() != Some(old.as_str()) {
                 keep(root, &id, &old, self.suffix)?;
             }
-            atomic(&root.join(&target), text).context("cannot save the item")?;
-            std::fs::remove_file(root.join(from)).context("cannot move the item")?;
+            let path = root.join(&target);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).context("cannot move the item")?;
+            }
+            // on Windows and macOS both names can be one file, so never write first and delete after
+            std::fs::rename(root.join(from), &path).context("cannot move the item")?;
+            atomic(&path, text).context("cannot save the item")?;
             prune(root, from);
 
             return Ok(target);
@@ -316,14 +350,86 @@ impl Shelf {
         };
 
         match (self.identity)(&text) {
-            Some((known, updated)) if known == id && updated <= at => self.trash(root, key, at),
+            Some((known, updated)) if known == id && updated <= at => {
+                self.trash(root, key, at)?;
+                prune(root, key);
+
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
 
-    pub fn evict(&self, root: &Path, folder: &str) -> anyhow::Result<()> {
+    #[must_use]
+    pub(crate) fn alive(&self, root: &Path, folder: &str) -> bool {
+        let manifest = self.manifest(root);
+
+        (manifest.items.iter())
+            .filter(|entry| top(&entry.key) == folder)
+            .any(|entry| (manifest.gone.get(&entry.id)).is_none_or(|at| entry.updated > *at))
+    }
+
+    fn stray(&self, dir: &Path) -> Option<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Some(dir.to_owned());
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if JUNK.contains(&name.as_str()) {
+                continue;
+            }
+            if name.starts_with('.') {
+                return Some(path);
+            }
+            if path.is_dir() {
+                if let Some(found) = self.stray(&path) {
+                    return Some(found);
+                }
+                continue;
+            }
+            let syncs = name.ends_with(self.suffix)
+                && std::fs::read_to_string(&path)
+                    .is_ok_and(|text| (self.identity)(&text).is_some());
+            if !syncs {
+                return Some(path);
+            }
+        }
+
+        None
+    }
+
+    pub async fn release(&self, root: &Path, remote: &Remote, folder: &str) -> anyhow::Result<()> {
+        self.sync(root, remote).await?;
+        let theirs = remote.manifest(self).await?;
+
+        let dir = root.join(folder);
+        if dir.exists()
+            && let Some(stray) = self.stray(&dir)
+        {
+            let stray = stray.strip_prefix(root).unwrap_or(&stray).display();
+            bail!("{stray} does not sync to other devices. Move it out of {folder} and try again.");
+        }
+        let unsent = (self.manifest(root).items.into_iter())
+            .filter(|entry| top(&entry.key) == folder)
+            .find(|entry| {
+                !(theirs.items.iter()).any(|far| far.id == entry.id && far.hash == entry.hash)
+            });
+        if let Some(entry) = unsent {
+            bail!(
+                "{} did not reach {}. Unarchive {folder} if it is archived, then try again.",
+                entry.key,
+                remote.name
+            );
+        }
+
+        self.evict(root, folder)
+    }
+
+    fn evict(&self, root: &Path, folder: &str) -> anyhow::Result<()> {
         let nested = format!("{folder}/");
-        for key in self.keys(root) {
+        for (key, _) in self.files(root) {
             if !key.starts_with(&nested) {
                 continue;
             }
@@ -352,15 +458,28 @@ impl Shelf {
     pub async fn sync(&self, root: &Path, remote: &Remote) -> anyhow::Result<usize> {
         let theirs = remote.manifest(self).await?;
         let mine = self.manifest(root);
-        let here = |key: &str| !mine.remote.iter().any(|folder| folder == top(key));
-        let there = |key: &str| !theirs.remote.iter().any(|folder| folder == top(key));
+
+        Ok(self.settle(root, remote, &mine, &theirs).await?.changed)
+    }
+
+    pub async fn settle(
+        &self,
+        root: &Path,
+        remote: &Remote,
+        mine: &Manifest,
+        theirs: &Manifest,
+    ) -> anyhow::Result<Synced> {
+        let here = |key: &str| mine.holds(top(key));
+        let there = |key: &str| theirs.holds(top(key));
         let mut changed = 0;
+        let mut refused = 0;
 
         for (id, at) in &theirs.gone {
             if mine.gone.get(id) < Some(at) {
                 mourn(root, id, *at)?;
             }
         }
+        // 0.4.10 rewrites its deletion record without a lock, so deletions go one at a time
         for (id, at) in &mine.gone {
             if theirs.gone.get(id) < Some(at) {
                 remote.mourn(self, id, *at).await?;
@@ -380,7 +499,7 @@ impl Shelf {
 
         for entry in &mine.items {
             if let Some(at) = dead(entry) {
-                self.trash(root, &entry.key, at)?;
+                self.bury(root, &entry.key, &entry.id, at)?;
                 changed += 1;
             }
         }
@@ -390,12 +509,16 @@ impl Shelf {
             }
         }
 
-        let live = |items: &[Entry], id: &str| {
-            items
-                .iter()
-                .find(|entry| entry.id == id && dead(entry).is_none())
-                .cloned()
+        let live = |items: &[Entry]| {
+            let mut live: HashMap<String, Entry> = HashMap::new();
+            for entry in items.iter().filter(|entry| dead(entry).is_none()) {
+                live.entry(entry.id.clone())
+                    .or_insert_with(|| entry.clone());
+            }
+
+            live
         };
+        let (near, far) = (live(&mine.items), live(&theirs.items));
         let mut ids: Vec<(bool, String)> = (mine.items.iter().chain(&theirs.items))
             .filter(|entry| dead(entry).is_none())
             .map(|entry| (top(&entry.key) != crate::vaults::META, entry.id.clone()))
@@ -404,62 +527,123 @@ impl Shelf {
             .collect();
         let mut seen = BTreeSet::new();
         ids.retain(|(_, id)| seen.insert(id.clone()));
+        // the vault descriptions decide which of the other items this device takes
+        let (vaults, items): (Vec<_>, Vec<_>) = ids.into_iter().partition(|(item, _)| !item);
 
-        for (_, id) in ids {
-            match (live(&mine.items, &id), live(&theirs.items, &id)) {
-                (Some(near), Some(far)) if near.hash == far.hash => {}
-                (Some(near), Some(far))
-                    if (far.updated, &far.hash) > (near.updated, &near.hash) =>
-                {
-                    if here(&far.key) {
-                        let text = remote.fetch(self, &far.key).await?;
-                        self.write(root, &far.key, &text, Some(&near.key))?;
-                    } else {
-                        std::fs::remove_file(root.join(&near.key))?;
-                    }
-                    changed += 1;
-                }
-                (Some(near), Some(far)) => {
-                    if there(&near.key) {
-                        let text = self.read(root, &near.key)?;
-                        if let Err(error) = remote.put(self, &near.key, &text, Some(&far.key)).await
+        for group in [vaults, items] {
+            let wanted = group.iter().filter_map(|(_, id)| {
+                let theirs = far.get(id).filter(|theirs| here(&theirs.key))?;
+                let takes = match near.get(id) {
+                    Some(ours) if ours.hash == theirs.hash => false,
+                    Some(ours) => (theirs.updated, &theirs.hash) > (ours.updated, &ours.hash),
+                    None => there(&theirs.key) && (self.guard)(root, &theirs.key).is_ok(),
+                };
+
+                takes.then(|| theirs.key.clone())
+            });
+            let mut texts = remote.fetch_all(self, wanted.collect()).await?;
+            let mut taken = |key: &str| {
+                texts
+                    .remove(key)
+                    .with_context(|| format!("{key} was not fetched"))
+            };
+
+            let pushes = group.iter().filter_map(|(_, id)| {
+                let ours = near.get(id).filter(|ours| there(&ours.key))?;
+                let theirs = far.get(id);
+                let kept = theirs.is_some_and(|theirs| {
+                    theirs.hash == ours.hash
+                        || (theirs.updated, &theirs.hash) > (ours.updated, &ours.hash)
+                });
+
+                (!kept).then(|| (ours.clone(), theirs.cloned()))
+            });
+            let pushes: Vec<_> = pushes.collect();
+            refused += stream::iter(pushes)
+                .map(|(ours, theirs)| async move {
+                    let sent = self.push(root, remote, &ours, theirs.as_ref()).await;
+
+                    usize::from(!sent)
+                })
+                .buffer_unordered(FETCHES)
+                .fold(0, |sum, failed| ready(sum + failed))
+                .await;
+
+            for (_, id) in &group {
+                match (near.get(id), far.get(id)) {
+                    (Some(near), Some(far)) if near.hash == far.hash => {}
+                    (Some(near), Some(far))
+                        if (far.updated, &far.hash) > (near.updated, &near.hash) =>
+                    {
+                        if here(&far.key) {
+                            let text = taken(&far.key)?;
+                            let saved =
+                                self.save(root, &far.key, &text, &near.hash, Some(&near.key))?;
+                            if matches!(saved, Saved::Conflict(_)) {
+                                log::debug!("{} changed during the sync", near.key);
+                                continue;
+                            }
+                        } else if (self.read(root, &near.key))
+                            .is_ok_and(|text| hash(&text) == near.hash)
                         {
-                            log::debug!("cannot send {}: {error:#}", near.key);
+                            std::fs::remove_file(root.join(&near.key))?;
                         }
+                        changed += 1;
                     }
-                }
-                (None, Some(far))
-                    if here(&far.key)
-                        && there(&far.key)
-                        && (self.guard)(root, &far.key).is_ok() =>
-                {
-                    let text = remote.fetch(self, &far.key).await?;
-                    self.write(root, &far.key, &text, None)?;
-                    changed += 1;
-                }
-                (Some(near), None) if there(&near.key) => {
-                    let text = self.read(root, &near.key)?;
-                    if let Err(error) = remote.put(self, &near.key, &text, None).await {
-                        log::debug!("cannot send {}: {error:#}", near.key);
+                    (None, Some(far))
+                        if here(&far.key)
+                            && there(&far.key)
+                            && (self.guard)(root, &far.key).is_ok() =>
+                    {
+                        let text = taken(&far.key)?;
+                        self.write(root, &far.key, &text, None)?;
+                        changed += 1;
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
-        Ok(changed)
+        Ok(Synced { changed, refused })
     }
 
-    pub async fn holder(&self, peers: &[Remote], folder: &str) -> Option<(Remote, Manifest)> {
+    async fn push(
+        &self,
+        root: &Path,
+        remote: &Remote,
+        ours: &Entry,
+        theirs: Option<&Entry>,
+    ) -> bool {
+        let sent = async {
+            let text = self.read(root, &ours.key)?;
+            let Some(theirs) = theirs else {
+                return remote.put(self, &ours.key, &text, None).await.map(drop);
+            };
+            let from = Some(theirs.key.as_str());
+            let saved = remote
+                .save(self, &ours.key, &text, &theirs.hash, from)
+                .await?;
+            if matches!(saved, Saved::Conflict(_)) {
+                log::debug!("{} changed on {}", theirs.key, remote.name);
+            }
+
+            anyhow::Ok(())
+        };
+
+        sent.await
+            .inspect_err(|error| log::debug!("cannot send {}: {error:#}", ours.key))
+            .is_ok()
+    }
+
+    async fn survey(&self, peers: &[Remote]) -> Vec<(Remote, Manifest)> {
         let asks = peers.iter().map(|peer| async move {
             let started = Instant::now();
             let manifest = tokio::time::timeout(REACH, peer.manifest(self))
                 .await
                 .ok()?
                 .ok()?;
-            let holds = !manifest.remote.iter().any(|known| known == folder);
 
-            holds.then(|| (started.elapsed(), peer.clone(), manifest))
+            Some((started.elapsed(), peer.clone(), manifest))
         });
         let mut found: Vec<_> = futures_util::future::join_all(asks)
             .await
@@ -470,8 +654,14 @@ impl Shelf {
 
         found
             .into_iter()
-            .next()
             .map(|(_, peer, manifest)| (peer, manifest))
+            .collect()
+    }
+
+    pub async fn holder(&self, peers: &[Remote], folder: &str) -> Option<Remote> {
+        (self.survey(peers).await.into_iter())
+            .find(|(_, manifest)| manifest.holds(folder))
+            .map(|(peer, _)| peer)
     }
 
     pub async fn pull(
@@ -481,19 +671,28 @@ impl Shelf {
         folder: &str,
         known: &BTreeMap<String, String>,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let mut found = Vec::new();
-        for entry in (manifest.items.iter()).filter(|entry| top(&entry.key) == folder) {
-            let text = match known
+        let entries: Vec<&Entry> = (manifest.items.iter())
+            .filter(|entry| top(&entry.key) == folder)
+            .collect();
+        let kept = |entry: &Entry| {
+            known
                 .get(&entry.key)
                 .filter(|text| hash(text) == entry.hash)
-            {
-                Some(text) => text.clone(),
-                None => holder.fetch(self, &entry.key).await?,
-            };
-            found.push((entry.key.clone(), text));
-        }
+        };
+        let missing = (entries.iter())
+            .filter(|entry| kept(entry).is_none())
+            .map(|entry| entry.key.clone())
+            .collect();
+        let mut texts = holder.fetch_all(self, missing).await?;
 
-        Ok(found)
+        Ok(entries
+            .into_iter()
+            .filter_map(|entry| {
+                let text = kept(entry).cloned().or_else(|| texts.remove(&entry.key))?;
+
+                Some((entry.key.clone(), text))
+            })
+            .collect())
     }
 
     pub async fn send(
@@ -518,16 +717,19 @@ impl Shelf {
         known: &BTreeMap<String, String>,
     ) -> Lent {
         let mut lent = Lent::default();
+        let answers = self.survey(peers).await;
 
         for name in names {
-            let Some((holder, manifest)) = self.holder(peers, &name).await else {
+            let Some((holder, manifest)) =
+                (answers.iter()).find(|(_, manifest)| manifest.holds(&name))
+            else {
                 lent.holders.insert(name, None);
                 continue;
             };
-            match self.pull(&holder, &manifest, &name, known).await {
+            match self.pull(holder, manifest, &name, known).await {
                 Ok(found) => {
                     lent.texts.extend(found);
-                    lent.holders.insert(name, Some(holder));
+                    lent.holders.insert(name, Some(holder.clone()));
                 }
                 Err(error) => {
                     log::debug!("cannot borrow {name}: {error:#}");
@@ -612,6 +814,7 @@ pub(crate) fn atomic(path: &Path, text: &str) -> anyhow::Result<()> {
 }
 
 pub fn mourn(root: &Path, id: &str, at: i64) -> anyhow::Result<()> {
+    let _alone = MOURNING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut known = gone(root);
     if known.get(id).is_some_and(|known| *known >= at) {
         return Ok(());
@@ -664,8 +867,8 @@ impl Remote {
             .collect()
     }
 
-    async fn manifest(&self, shelf: &Shelf) -> anyhow::Result<Manifest> {
-        let answer = self.poll("replica", &[("shelf", shelf.name)]).await?;
+    pub async fn manifest(&self, shelf: &Shelf) -> anyhow::Result<Manifest> {
+        let answer = self.recall("replica", &[("shelf", shelf.name)]).await?;
 
         Ok(serde_json::from_str(self.answered(&answer)?)?)
     }
@@ -676,6 +879,22 @@ impl Remote {
             .await?;
 
         Ok(self.answered(&answer)?.to_owned())
+    }
+
+    async fn fetch_all(
+        &self,
+        shelf: &Shelf,
+        keys: Vec<String>,
+    ) -> anyhow::Result<HashMap<String, String>> {
+        stream::iter(keys)
+            .map(|key| async move {
+                let text = self.fetch(shelf, &key).await?;
+
+                anyhow::Ok((key, text))
+            })
+            .buffer_unordered(FETCHES)
+            .try_collect()
+            .await
     }
 
     async fn put(
@@ -740,7 +959,9 @@ impl Remote {
 
 fn prune(root: &Path, key: &str) {
     let mut dir = root.join(key);
-    while dir.pop() && dir.starts_with(root) && dir != root {
+    // a missing Vault folder makes the next migrate treat every vault as an old loose note
+    let meta = root.join(crate::vaults::META);
+    while dir.pop() && dir.starts_with(root) && dir != root && dir != meta {
         if std::fs::remove_dir(&dir).is_err() {
             break;
         }

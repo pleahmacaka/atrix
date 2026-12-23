@@ -1,13 +1,15 @@
 extern crate gpui_mobile;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use atrix_client::Remote;
+use atrix_client::{Remote, disk};
 use atrix_ui::Profile;
 use gpui_kit::App;
 
 const REMOTE_FILE: &str = "remote.txt";
+
+const NAME: &str = "Phone";
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -27,8 +29,31 @@ fn saved_remote(dir: Option<&PathBuf>) -> Option<Remote> {
     Remote::parse(&link)
 }
 
+fn save_remote(dir: &Path, remote: Option<&Remote>) -> std::io::Result<()> {
+    let path = dir.join(REMOTE_FILE);
+    match remote {
+        Some(remote) => disk::persist(&path, remote.link().as_bytes()),
+        None => std::fs::remove_file(path),
+    }
+}
+
+fn identify(dir: Option<&PathBuf>) {
+    let key = match dir.map(|dir| disk::secret(dir)) {
+        Some(Ok(key)) => key,
+        Some(Err(error)) => {
+            log::error!("cannot keep the key of this phone: {error:#}");
+            return;
+        }
+        None => return,
+    };
+    let name = phone_name().filter(|name| !name.trim().is_empty());
+
+    atrix_client::identify(key, name.unwrap_or_else(|| NAME.to_owned()));
+}
+
 pub fn start(cx: &mut App) {
     let dir = data_dir();
+    identify(dir.as_ref());
     let remote = saved_remote(dir.as_ref());
     let save_dir = dir.clone();
 
@@ -39,12 +64,11 @@ pub fn start(cx: &mut App) {
             me: "mobile".to_owned(),
             pairing: None,
             data_dir: dir,
-            save_remote: Some(Arc::new(move |remote: &Remote| {
-                if let Some(dir) = &save_dir {
-                    let _ = std::fs::create_dir_all(dir);
-                    if let Err(error) = std::fs::write(dir.join(REMOTE_FILE), remote.link()) {
-                        log::warn!("cannot save the pairing link: {error}");
-                    }
+            save_remote: Some(Arc::new(move |remote| {
+                if let Some(dir) = &save_dir
+                    && let Err(error) = save_remote(dir, remote)
+                {
+                    log::warn!("cannot save the pairing link: {error}");
                 }
             })),
         },
@@ -76,7 +100,7 @@ fn android_main(app: android_activity::AndroidApp) {
 
     android_logger::init_once(
         android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
+            .with_max_level(log::LevelFilter::Warn)
             .with_tag("atrix"),
     );
     jni::install_panic_hook();
@@ -92,6 +116,57 @@ fn android_main(app: android_activity::AndroidApp) {
         .run(start);
 
     std::process::exit(0);
+}
+
+#[cfg(target_os = "android")]
+fn phone_name() -> Option<String> {
+    use gpui_mobile::android::jni as helpers;
+    use jni::objects::JValue;
+
+    let named = helpers::with_env(|env| {
+        let activity = helpers::activity(env)?;
+        let key = env
+            .new_string("device_name")
+            .map_err(|error| error.to_string())?;
+        let resolver = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getContentResolver"),
+                jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })?;
+        let name = env
+            .call_static_method(
+                jni::jni_str!("android/provider/Settings$Global"),
+                jni::jni_str!("getString"),
+                jni::jni_sig!(
+                    "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;"
+                ),
+                &[JValue::Object(&resolver), JValue::Object(&key)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })?;
+
+        Ok((!name.is_null()).then(|| helpers::get_string(env, &name)))
+    });
+
+    named.unwrap_or_else(|error| {
+        log::warn!("cannot read the name of this phone: {error}");
+        None
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn phone_name() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "ios")]

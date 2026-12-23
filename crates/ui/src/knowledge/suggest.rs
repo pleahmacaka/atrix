@@ -174,6 +174,7 @@ impl Knowledge {
             editor.set_selected_range(caret..caret, cx);
             editor.focus(window, cx);
         });
+        self.touch(cx);
         cx.notify();
     }
 

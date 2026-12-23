@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
@@ -8,11 +10,11 @@ use gpui_kit::{
 };
 
 use super::Chat;
-use super::seek::{Seek, Target};
-use super::subagents::relayed;
+use super::seek::{self, Seek, Target};
 use crate::autoscroll::Autoscroll;
 use crate::style::Palette;
-use crate::transcript::{Item, tidy};
+use crate::touch::MOBILE;
+use crate::transcript::Item;
 use crate::{motion, smooth};
 
 const LABEL_WIDTH: f32 = 14.;
@@ -35,28 +37,33 @@ const OVERSCAN: usize = 4;
 
 pub type Marker = (usize, SharedString);
 
-pub fn markers(blocks: &[usize], items: &[Item]) -> Vec<Marker> {
-    blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, start)| match items.get(*start) {
-            Some(Item::User(text)) => {
-                let tidy = tidy(relayed(text).map_or(text, |(_, body)| body));
-                let label = tidy
+impl Chat {
+    pub(super) fn mark(&mut self) {
+        let markers = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, &start)| {
+                let Some(Item::User(text)) = self.transcript.items.get(start) else {
+                    return None;
+                };
+                let said = self.memo.said(start, text);
+                let label = said
                     .body
                     .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .map(|line| line.trim().to_owned())
-                    .or_else(|| tidy.files.into_iter().next())
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| SharedString::from(line.to_owned()))
+                    .or_else(|| said.files.first().cloned())
                     .unwrap_or_default();
-                Some((ix, label.into()))
-            }
-            _ => None,
-        })
-        .collect()
-}
 
-impl Chat {
+                Some((ix, label))
+            })
+            .collect();
+
+        self.markers = Rc::new(markers);
+    }
+
     fn rail_inset(&self) -> f32 {
         0.25
     }
@@ -64,7 +71,11 @@ impl Chat {
     pub(super) fn lane(&self, row: Div) -> Div {
         let left = if self.back { 0.75 } else { 1. };
         let overlap = 0.25;
-        let right = self.rail_inset() + RAIL_WIDTH + RAIL_GAP - overlap;
+        let right = if MOBILE {
+            left
+        } else {
+            self.rail_inset() + RAIL_WIDTH + RAIL_GAP - overlap
+        };
 
         row.w_full()
             .max_w(rems(left + COLUMN + right))
@@ -77,7 +88,7 @@ impl Chat {
         if self.list.is_following_tail() {
             return markers.len().checked_sub(1);
         }
-        let top = self.list.logical_scroll_top().item_ix;
+        let top = seek::reading(&self.list).item_ix;
 
         markers
             .iter()
@@ -87,12 +98,8 @@ impl Chat {
 
     pub(super) fn jump(&mut self, ix: usize, cx: &mut Context<Self>) {
         let target = Target::Item(ix);
-        if cx.reduce_motion() {
-            self.list.scroll_to(target.top(&self.list));
-        } else {
-            self.list.pause_following_tail();
-            self.seek = Some(Seek::new(target, &self.list));
-        }
+        self.list.pause_following_tail();
+        self.seek = Some(Seek::new(target, &self.list, cx.reduce_motion()));
         cx.notify();
     }
 
@@ -100,7 +107,7 @@ impl Chat {
         if cx.reduce_motion() || self.list.is_following_tail() {
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
-            self.seek = Some(Seek::new(Target::End, &self.list));
+            self.seek = Some(Seek::new(Target::End, &self.list, false));
         }
         cx.notify();
     }
@@ -108,13 +115,13 @@ impl Chat {
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let top = match self.seek {
             Some(seek) => seek.target.top(&self.list),
-            None => self.list.logical_scroll_top(),
+            None => seek::reading(&self.list),
         };
         let target = if forward {
             self.markers.iter().find(|(ix, _)| *ix > top.item_ix)
         } else {
             self.markers.iter().rev().find(|(ix, _)| {
-                *ix < top.item_ix || (*ix == top.item_ix && top.offset_in_item > px(1.))
+                *ix < top.item_ix || (*ix == top.item_ix && top.offset_in_item > px(seek::SLACK))
             })
         };
 
@@ -131,7 +138,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let shown = (self.markers.len() >= 2 && self.focused_thread().is_none())
+        let shown = (!MOBILE && self.markers.len() >= 2 && self.focused_thread().is_none())
             .then(|| ((), self.markers.clone()));
 
         motion::presence_by("rail", shown, window, cx)

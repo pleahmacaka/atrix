@@ -14,6 +14,7 @@ use super::preferences::{failure, group, row};
 use super::shelf::{self, Chip, Draft, Editor, Entry, Shelf, area, field, input};
 use crate::settings::Settings;
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{menu, motion};
 
 const ATRIX: &str = "atrix";
@@ -323,6 +324,7 @@ impl Render for McpSettings {
             .collect();
         let add = Button::new("mcp-add")
             .small()
+            .reach()
             .ghost()
             .icon(Icon::new(IconName::Plus))
             .cursor_pointer()

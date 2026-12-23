@@ -6,7 +6,9 @@ mod finder;
 mod general;
 mod instructions;
 mod keys;
+pub(crate) mod line;
 mod mcp_settings;
+mod narrow;
 mod outdated;
 mod pairing;
 mod panes;
@@ -18,22 +20,24 @@ mod profiles;
 mod rail;
 mod recognition;
 mod release;
+mod remembered;
+mod roll;
 mod sessions;
 mod shelf;
 mod side;
 mod sidebar;
 mod skills;
+mod start;
 mod tabs;
 mod titlebar;
 mod upgrade;
 mod voice;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use atrix_client::{Agent, Member, Remote};
 use gpui_kit::assets::IconName;
@@ -48,23 +52,25 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnimationExt, AnyElement, App, Axis, Context, DragMoveEvent, Entity, EntityId, FocusHandle,
-    Hsla, Image, ImageFormat, ObjectFit, SharedString, StyleRefinement, Subscription, Task,
-    UniformListScrollHandle, Window, div, img, px, rems,
+    Hsla, SharedString, StyleRefinement, Subscription, Task, UniformListScrollHandle, Window, div,
+    px, rems,
 };
 
 use self::commands::Commands;
 use self::devices::Device;
 use self::finder::Finder;
 use self::panes::{Closing, Pane, SIDEBAR_RANGE, SidebarEdge, Zone};
+use self::remembered::Remembered;
 use self::sessions::{Rows, RowsKey, key_text};
 use self::upgrade::{Check, Upgrade};
 use crate::autoscroll::{self, Autoscroll};
-use crate::chat::Chat;
-use crate::compose::{Compose, ComposeEvent};
+use crate::chat::{Birth, Chat};
+use crate::compose::Compose;
 use crate::knowledge::Knowledge;
 use crate::seen::Seen;
 use crate::settings::{MAX_SCALE, MIN_SCALE, Settings};
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{
     FindSessions, NewSession, Profile, SearchSessions, chrome, menu, motion, shade, spawn,
 };
@@ -78,6 +84,12 @@ const WIDE: f32 = 760.;
 pub(crate) use crate::touch::MOBILE;
 
 const POLL: Duration = Duration::from_secs(20);
+
+// harnesses without readable files list their sessions a few seconds after the host starts
+const LATE: Duration = Duration::from_secs(4);
+
+// a phone suspends the app, and its connections are gone after that
+const AWAY: Duration = Duration::from_secs(10);
 
 const AGENTS_CHECK: Duration = Duration::from_secs(5 * 60);
 
@@ -99,6 +111,8 @@ pub struct Workspace {
     page: Page,
     panes: Vec<Vec<Pane>>,
     tabs: Vec<Entity<Chat>>,
+    recent: Vec<Entity<Chat>>,
+    birth: Option<Birth>,
     preview: Option<EntityId>,
     tab_moved: Option<(EntityId, std::time::Instant)>,
     active: Option<EntityId>,
@@ -106,6 +120,7 @@ pub struct Workspace {
     sidebar: bool,
     peek: bool,
     peek_inside: bool,
+    peek_grace: Option<Task<()>>,
     finder: Finder,
     sidebar_width: f32,
     focus: FocusHandle,
@@ -120,6 +135,7 @@ pub struct Workspace {
     section_open: bool,
     settings_filter: Entity<InputState>,
     seen: Seen,
+    remembered: Remembered,
     collapsed: HashSet<String>,
     roster: Vec<Member>,
     renaming: Option<(String, Entity<InputState>)>,
@@ -131,6 +147,8 @@ pub struct Workspace {
     text_scale: Entity<SliderState>,
     accent: Entity<ColorPickerState>,
     rows: RefCell<Option<(RowsKey, Rows)>>,
+    pointed: Cell<Option<Instant>>,
+    held: Cell<bool>,
     closing: Vec<Closing>,
     autoscroll: Option<Autoscroll>,
     upgrade: Option<Upgrade>,
@@ -146,6 +164,7 @@ pub struct Workspace {
     channels: channels::Channels,
     knowledge: Option<Entity<Knowledge>>,
     sides: Vec<Entity<side::Side>>,
+    left: Option<SystemTime>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -174,6 +193,7 @@ impl Workspace {
         let accent = cx.new(|cx| ColorPickerState::new(window, cx).default_value(shown));
         let (finder, finding) = Finder::new(window, cx);
         let subscriptions = vec![
+            cx.observe_window_activation(window, Self::returned),
             finding,
             commanding,
             cx.subscribe_in(&opacity, window, |this, _, event, window, cx| {
@@ -253,12 +273,15 @@ impl Workspace {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
+        let agents = Rc::new(remembered::agents(remote.as_ref(), cx));
         let mut workspace = Self {
             remote,
             devices: Vec::new(),
             page: Page::Home,
             panes: Vec::new(),
             tabs: Vec::new(),
+            recent: Vec::new(),
+            birth: None,
             preview: None,
             tab_moved: None,
             active: None,
@@ -266,6 +289,7 @@ impl Workspace {
             sidebar: true,
             peek: false,
             peek_inside: false,
+            peek_grace: None,
             finder,
             sidebar_width: settings.sidebar,
             focus,
@@ -279,7 +303,8 @@ impl Workspace {
             setup_manual: false,
             section_open: false,
             settings_filter,
-            seen: Seen::load(cx.global::<Profile>().data_dir.as_ref()),
+            seen: Seen::load(cx),
+            remembered: Remembered::load(cx),
             collapsed: HashSet::new(),
             roster: Vec::new(),
             renaming: None,
@@ -291,6 +316,8 @@ impl Workspace {
             text_scale,
             accent,
             rows: RefCell::new(None),
+            pointed: Cell::new(None),
+            held: Cell::new(false),
             closing: Vec::new(),
             autoscroll: None,
             upgrade: None,
@@ -299,13 +326,14 @@ impl Workspace {
             voice: voice::Voice::new(cx.global::<Profile>().data_dir.as_deref()),
             compose: None,
             compose_subscription: None,
-            agents: Rc::new(Vec::new()),
+            agents,
             agent_config: None,
             upkeep: HashMap::new(),
             chatting: false,
             channels: channels::Channels::load(cx),
             knowledge: None,
             sides: Vec::new(),
+            left: None,
             _subscriptions: subscriptions,
         };
         workspace.refresh(cx);
@@ -321,9 +349,17 @@ impl Workspace {
         .detach();
         Self::check_updates(cx);
         cx.spawn(async move |this, cx| {
+            let mut wait = LATE;
             loop {
-                cx.background_executor().timer(POLL).await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                cx.background_executor().timer(wait).await;
+                wait = POLL;
+                let visible = cx.update(crate::visible);
+                let ticked = this.update(cx, |this, cx| {
+                    if visible {
+                        this.refresh(cx);
+                    }
+                });
+                if ticked.is_err() {
                     break;
                 }
             }
@@ -331,6 +367,30 @@ impl Workspace {
         .detach();
 
         workspace
+    }
+
+    fn returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            self.left = Some(SystemTime::now());
+            return;
+        }
+        let away = (self.left.take())
+            .and_then(|left| left.elapsed().ok())
+            .is_some_and(|away| away > AWAY);
+        if !away {
+            return;
+        }
+
+        if MOBILE {
+            let redialed = spawn(cx, atrix_client::redial());
+            cx.spawn(async move |this, cx| {
+                let _ = redialed.await;
+                let _ = this.update(cx, |this, cx| this.refresh(cx));
+            })
+            .detach();
+        } else {
+            self.refresh(cx);
+        }
     }
 
     fn reset_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -362,6 +422,7 @@ impl Workspace {
             return;
         };
 
+        let id = remote.id.to_string();
         let listed = spawn(cx, async move { remote.agents().await });
         cx.spawn(async move |this, cx| {
             let Ok(listed) = listed.await else {
@@ -369,6 +430,7 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| match listed {
                 Ok(agents) => {
+                    remembered::keep_agents(&id, &agents, cx);
                     this.agents = Rc::new(agents);
                     this.upkeep
                         .retain(|_, upkeep| *upkeep != outdated::Upkeep::Failed);
@@ -381,47 +443,9 @@ impl Workspace {
         .detach();
     }
 
-    fn ensure_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Compose> {
-        if let Some(compose) = &self.compose {
-            return compose.clone();
-        }
-
-        let places = self.places();
-        let compose = cx.new(|cx| Compose::new(places, 0, window, cx));
-        self.compose_subscription = Some(cx.subscribe_in(
-            &compose,
-            window,
-            |this, compose, event, window, cx| match event {
-                ComposeEvent::Back => this.show(Page::Home, cx),
-                ComposeEvent::Call => {
-                    if let Page::Chat(chat) = &this.page {
-                        chat.update(cx, |chat, cx| chat.start_call(cx));
-                    }
-                }
-                ComposeEvent::Started(device, entry, text, mentions) => {
-                    let top = compose.read(cx).card_top();
-                    compose.update(cx, |compose, cx| compose.clear(window, cx));
-                    this.select(*device, (**entry).clone(), window, cx);
-                    if let Page::Chat(chat) = &this.page {
-                        chat.update(cx, |chat, cx| {
-                            if let Some(top) = top {
-                                chat.launch(top, cx);
-                            }
-                            chat.queue(text.clone(), mentions.clone(), cx)
-                        });
-                    }
-                    this.refresh(cx);
-                }
-            },
-        ));
-        self.compose = Some(compose.clone());
-
-        compose
-    }
-
     fn sync_compose(&self, cx: &mut Context<Self>) {
         if let Some(compose) = self.compose.clone() {
-            let places = self.places();
+            let places = self.places(cx);
             compose.update(cx, |compose, cx| compose.update_places(places, cx));
         }
     }
@@ -470,9 +494,34 @@ impl Workspace {
     }
 
     fn mark_open(&mut self, cx: &Context<Self>) {
-        if let Page::Chat(chat) = &self.page {
-            self.seen.mark(key_text(&chat.read(cx).key()));
+        if let Some((key, updated)) = self.open_entry(cx) {
+            self.seen.mark(key, updated.as_deref(), cx);
         }
+    }
+
+    fn touch_open(&mut self, cx: &Context<Self>) {
+        if let Some((key, updated)) = self.open_entry(cx)
+            && self.seen.unread(&key, updated.as_deref())
+        {
+            self.seen.mark(key, updated.as_deref(), cx);
+        }
+    }
+
+    fn open_entry(&self, cx: &Context<Self>) -> Option<(String, Option<String>)> {
+        let Page::Chat(chat) = &self.page else {
+            return None;
+        };
+        if chat.read(cx).unborn() {
+            return None;
+        }
+        let key = chat.read(cx).key();
+        let updated = self
+            .devices
+            .iter()
+            .find(|device| device.remote.id.to_string() == key.0)
+            .and_then(|device| device.updated(&key.1, &key.2));
+
+        Some((key_text(&key), updated))
     }
 
     fn render_page(
@@ -487,7 +536,7 @@ impl Workspace {
                 let current = Some((chat.entity_id(), chat.clone()));
                 let chats = motion::presence_by("chat", current, window, cx);
 
-                motion::stage(chats, |chat| {
+                motion::swap(chats, Palette::of(cx).panel, |chat| {
                     chat.update(cx, |chat, cx| {
                         chat.set_back(back, cx);
                         chat.set_shared(false, cx);
@@ -607,7 +656,9 @@ impl Workspace {
         });
         let root = match (MOBILE, merged) {
             (true, _) => root,
-            (false, true) => root.child(release::guard(window, cx)),
+            (false, true) => root
+                .child(chrome::strip())
+                .child(release::guard(window, cx)),
             (false, false) => root
                 .child(self.render_title_bar(window, cx))
                 .child(release::guard(window, cx)),
@@ -663,93 +714,31 @@ impl Workspace {
     }
 
     fn render_body(&self, wide: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let palette = Palette::of(cx);
         let current = Some((discriminant(&self.page), self.page.clone()));
         let pages = motion::presence_by("page", current, window, cx);
-        let (veil_sidebar, veil_content) = privacy::veiled(cx);
 
         if !wide || MOBILE {
-            let deeper = |page: &Page| !matches!(page, Page::Home);
-
-            return motion::axis(pages, deeper, |page| {
-                let unread = match page {
-                    Page::Chat(chat) => {
-                        let selected = chat.read(cx).key();
-                        self.devices.iter().enumerate().any(|(index, device)| {
-                            self.visible(index)
-                                && match &device.listing {
-                                    devices::Listing::Ready(sessions) => {
-                                        sessions.iter().any(|entry| {
-                                            let key = (
-                                                device.remote.id.to_string(),
-                                                entry.harness.clone(),
-                                                entry.id.clone(),
-                                            );
-                                            selected != key
-                                                && self.seen.unread(
-                                                    &key_text(&key),
-                                                    entry.updated_at.as_deref(),
-                                                )
-                                        })
-                                    }
-                                    _ => false,
-                                }
-                        })
-                    }
-                    _ => false,
-                };
-                let (body, veiled) = match page {
-                    Page::Home => (
-                        self.side(side::HOME, true, palette.panel, window, cx),
-                        veil_sidebar,
-                    ),
-                    _ => (self.render_page(page, true, window, cx), veil_content),
-                };
-                let dots = motion::presence(
-                    (
-                        "chat-unread",
-                        match page {
-                            Page::Chat(chat) => chat.entity_id().as_u64(),
-                            _ => 0,
-                        },
-                    ),
-                    unread.then_some(()),
-                    window,
-                    cx,
-                );
-                let dot = motion::slot(dots, |()| {
-                    div()
-                        .size_2()
-                        .rounded_full()
-                        .bg(palette.unread)
-                        .into_any_element()
-                });
-                let root = div()
-                    .size_full()
-                    .relative()
-                    .bg(palette.panel)
-                    .child(privacy::veil("veil-page", veiled, body, window, cx));
-                let root = if matches!(page, Page::Chat(_)) {
-                    root.child(
-                        div()
-                            .absolute()
-                            .top(px(13.))
-                            .left(px(if MOBILE { 51. } else { 43. }))
-                            .child(dot),
-                    )
-                } else {
-                    root
-                };
-                root.into_any_element()
-            })
-            .into_any_element();
+            return self.render_narrow(pages, window, cx);
         }
 
-        let page = motion::stage(pages, |page| self.render_stage(page, window, cx));
+        self.render_wide(pages, window, cx)
+    }
+
+    fn render_wide(
+        &self,
+        pages: Vec<motion::Phase<Page>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::of(cx);
+        let (veil_sidebar, veil_content) = privacy::veiled(cx);
+        let page = motion::swap(pages, palette.panel, |page| {
+            self.render_stage(page, window, cx)
+        });
         let peeking = !self.sidebar && self.peek;
         let peeks = motion::presence("peek", peeking.then_some(()), window, cx);
         let docked = (self.sidebar || peeks.is_empty()).then(|| {
-            let sidebar = self.side(side::DOCKED, false, palette.window, window, cx);
+            let sidebar = self.side(side::DOCKED, palette.window, window, cx);
             div()
                 .size_full()
                 .child(privacy::veil(
@@ -774,8 +763,9 @@ impl Workspace {
                 .top_0()
                 .left_0()
                 .bottom_0()
+                .w(px(rail::RAIL))
                 .opacity(phase.level)
-                .child(self.render_rail(window, cx))
+                .child(self.side(side::RAIL, palette.window, window, cx))
         });
         let width = self.sidebar_width;
         let solid = Hsla {
@@ -808,7 +798,7 @@ impl Workspace {
                     cx.notify();
                 }))
                 .child({
-                    let sidebar = self.side(side::PEEK, false, solid, window, cx);
+                    let sidebar = self.side(side::PEEK, solid, window, cx);
                     privacy::veil("veil-peek", veil_sidebar, sidebar, window, cx)
                 })
         });
@@ -894,7 +884,7 @@ impl Workspace {
             Page::Chat(_) if self.paned() => div()
                 .size_full()
                 .px_1p5()
-                .pt_1p5()
+                .when(!chrome::merged(cx), |stage| stage.pt_1p5())
                 .child(self.render_panes(window, cx))
                 .into_any_element(),
             _ => {
@@ -909,43 +899,46 @@ impl Workspace {
             }
         };
 
-        let bare = matches!(page, Page::Home | Page::New(_)) && chrome::merged(cx);
-        let strip = bare.then(|| {
-            chrome::drag(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(chrome::ROW)),
-            )
-        });
-
         v_flex()
             .relative()
             .size_full()
             .child(div().flex_1().min_h_0().child(content))
             .children(composer)
-            .children(strip)
             .into_any_element()
     }
 }
 
+pub fn page_title(text: impl Into<SharedString>) -> gpui_kit::Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(rems(0.9375))
+        .font_medium()
+        .child(text.into())
+}
+
+pub fn back_button() -> Button {
+    Button::new("back")
+        .ghost()
+        .small()
+        .touch()
+        .icon(Icon::new(IconName::ArrowLeft))
+        .occlude()
+        .cursor_pointer()
+        .ml(px(if MOBILE { -20. } else { -4. }))
+}
+
 pub fn header(title: impl IntoElement, cx: &App) -> gpui_kit::Div {
     let inset = chrome::corner(cx).inset;
-    let row = h_flex()
+
+    h_flex()
         .flex_none()
         .h_9()
         .px_5()
         .gap_2()
         .items_center()
-        .child(title);
-
-    if inset > px(0.) {
-        chrome::drag(row.pr(inset))
-    } else {
-        row
-    }
+        .when(inset > px(0.), |row| row.pr(inset))
+        .child(title)
 }
 
 impl Render for Workspace {
@@ -955,30 +948,9 @@ impl Render for Workspace {
 
         self.compose(window, cx)
             .relative()
-            .children(grain.map(|grain| {
-                img(noise())
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .opacity(grain * 0.35)
-            }))
+            .children(grain.map(|level| crate::grain::grain(level * 0.35)))
             .children(self.render_search(window, cx))
     }
-}
-
-fn noise() -> Arc<Image> {
-    static NOISE: OnceLock<Arc<Image>> = OnceLock::new();
-
-    NOISE
-        .get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Svg,
-                br#"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="3" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="100%" height="100%" filter="url(#grain)"/></svg>"#
-                    .to_vec(),
-            ))
-        })
-        .clone()
 }
 
 fn scale_slider(scale: f32) -> SliderState {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,10 @@ const UNKNOWN: i64 = -32601;
 
 const WAIT_MAX: u64 = 30_000;
 
+const RETAINED: usize = 8 << 20;
+
+const KEPT: Duration = Duration::from_secs(5 * 60);
+
 const ENCODED: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -43,7 +47,7 @@ pub struct Exec {
     link: Arc<Link>,
     standin: String,
     out: UnboundedSender<String>,
-    processes: Mutex<HashMap<String, Arc<Process>>>,
+    processes: Arc<Mutex<HashMap<String, Arc<Process>>>>,
     opened: Mutex<HashMap<String, Vec<u8>>>,
 }
 
@@ -55,7 +59,8 @@ struct Process {
 
 #[derive(Default)]
 struct State {
-    chunks: Vec<(u64, &'static str, Vec<u8>)>,
+    chunks: VecDeque<(u64, &'static str, Vec<u8>)>,
+    held: usize,
     seq: u64,
     exit: Option<i32>,
     closed: bool,
@@ -70,7 +75,7 @@ impl Exec {
             link,
             standin,
             out,
-            processes: Mutex::new(HashMap::new()),
+            processes: Arc::default(),
             opened: Mutex::new(HashMap::new()),
         }
     }
@@ -396,6 +401,7 @@ impl Exec {
         lock(&self.processes).insert(id.clone(), process.clone());
 
         let out = self.out.clone();
+        let processes = self.processes.clone();
         tokio::spawn(async move {
             let mut header = Vec::new();
             let mut grouped = false;
@@ -431,6 +437,10 @@ impl Exec {
                 process.event(&out, &id, "process/exited", Some(-1));
             }
             process.event(&out, &id, "process/closed", None);
+            drop(out);
+
+            tokio::time::sleep(KEPT).await;
+            lock(&processes).retain(|_, known| !Arc::ptr_eq(known, &process));
         });
 
         Ok(json!({ "processId": params["processId"], "sandboxType": "none" }))
@@ -534,7 +544,13 @@ impl Process {
             let mut state = lock(&self.state);
             state.seq += 1;
             let seq = state.seq;
-            state.chunks.push((seq, stream, data.clone()));
+            state.held += data.len();
+            state.chunks.push_back((seq, stream, data.clone()));
+            while state.held > RETAINED
+                && let Some((_, _, old)) = state.chunks.pop_front()
+            {
+                state.held -= old.len();
+            }
             seq
         };
         let params = json!({

@@ -14,8 +14,10 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 use super::Workspace;
+use super::privacy::{veil, veiled};
 use super::sessions::key_text;
 use crate::chat::{Chat, ChatEvent, Place};
+use crate::privacy::{Lock, Sharing};
 use crate::settings::Settings;
 use crate::style::Palette;
 use crate::{ClosePane, Parked, Profile, Topmost, motion};
@@ -48,6 +50,7 @@ pub(super) struct Pip {
     home: AnyWindowHandle,
     own: AnyWindowHandle,
     focus: FocusHandle,
+    lock: Entity<Lock>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -66,7 +69,7 @@ impl Workspace {
         }
 
         self.forget_tab(chat.entity_id());
-        self.remove_pane(chat.entity_id(), window, cx);
+        self.detach_pane(chat.entity_id(), window, cx);
     }
 
     pub(super) fn adopt(
@@ -170,8 +173,13 @@ impl Pip {
             chat.focus(window, cx);
         });
         let subscriptions = vec![
-            cx.subscribe_in(&chat, window, |this, _, event, window, cx| match event {
+            cx.subscribe_in(&chat, window, |this, chat, event, window, cx| match event {
                 ChatEvent::Renamed => this.refresh(cx),
+                ChatEvent::Titled => {
+                    let _ = this
+                        .workspace
+                        .update(cx, |workspace, cx| workspace.retitle(chat, cx));
+                }
                 ChatEvent::Closed => {
                     this.refresh(cx);
                     window.remove_window();
@@ -179,6 +187,8 @@ impl Pip {
                 ChatEvent::Failed | ChatEvent::Back | ChatEvent::PopOut | ChatEvent::Sent => {}
             }),
             cx.observe_window_bounds(window, |this, window, _| this.bounds = window.bounds()),
+            cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            cx.observe_global::<Sharing>(|_, cx| cx.notify()),
             cx.on_app_quit(|this, cx| {
                 this.remember(cx);
                 async {}
@@ -196,6 +206,7 @@ impl Pip {
             home,
             own: window.window_handle(),
             focus: cx.focus_handle(),
+            lock: cx.new(|cx| Lock::new(true, window, cx)),
             _subscriptions: subscriptions,
         }
     }
@@ -287,9 +298,15 @@ impl Render for Pip {
         let pin = cx
             .has_global::<Topmost>()
             .then(|| self.render_pin(&palette, cx));
+        let chat = self
+            .chat
+            .clone()
+            .cached(StyleRefinement::default().size_full());
+        let chat = veil("veil-pip", veiled(cx).1, chat, window, cx);
 
         v_flex()
             .size_full()
+            .relative()
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &ClosePane, window, _| window.remove_window()))
             .bg(palette.window)
@@ -328,13 +345,8 @@ impl Render for Pip {
                         ),
                 ),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    self.chat
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(chat))
+            .child(self.lock.clone())
     }
 }
 

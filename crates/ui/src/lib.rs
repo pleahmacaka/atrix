@@ -5,7 +5,9 @@ mod chat;
 mod chrome;
 mod compose;
 mod config_tree;
+mod disk;
 mod draft;
+mod grain;
 mod inbox;
 mod invite;
 mod knowledge;
@@ -121,7 +123,7 @@ pub struct Runtime(pub tokio::runtime::Handle);
 
 impl Global for Runtime {}
 
-pub type SaveRemote = Arc<dyn Fn(&Remote) + Send + Sync>;
+pub type SaveRemote = Arc<dyn Fn(Option<&Remote>) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Profile {
@@ -144,6 +146,8 @@ impl Global for Scanner {}
 pub struct Topmost(pub fn(&Window, bool));
 
 impl Global for Topmost {}
+
+pub use privacy::{Shot, Snapshot};
 
 pub struct Parked;
 
@@ -189,6 +193,11 @@ pub fn init(cx: &mut App, runtime: tokio::runtime::Handle, profile: Profile) {
     privacy::init(cx);
     cx.set_global(Runtime(runtime));
     cx.set_global(profile);
+    cx.on_app_quit(|_| {
+        disk::flush();
+        async {}
+    })
+    .detach();
 }
 
 pub fn open(
@@ -218,7 +227,7 @@ fn open_main(
 ) -> anyhow::Result<()> {
     cx.open_window(window_options(cx, bounds, focus), |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(remote, window, cx));
-        let lock = (!touch::MOBILE).then(|| cx.new(|cx| privacy::Lock::new(window, cx)));
+        let lock = (!touch::MOBILE).then(|| cx.new(|cx| privacy::Lock::new(false, window, cx)));
         let frame = cx.new(|_| Frame { workspace, lock });
         cx.new(|cx| Root::new(frame, window, cx))
     })?;
@@ -255,6 +264,14 @@ impl Render for Frame {
             .children(self.lock.clone())
             .when(touch::MOBILE, |frame| frame.child(touch::release()))
     }
+}
+
+pub(crate) fn visible(cx: &mut App) -> bool {
+    (cx.windows().into_iter()).any(|window| {
+        window
+            .update(cx, |_, window, _| window.is_visible())
+            .unwrap_or(true)
+    })
 }
 
 fn spawn<T: Send + 'static>(

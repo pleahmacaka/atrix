@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, anyhow, bail};
+use atrix_client::replica::TRASH;
 use serde_json::{Map, Value, json};
 
 mod archive;
@@ -159,6 +160,52 @@ pub fn load(root: &Path) -> Vault {
     vault.remote = atrix_client::replica::remote_folders(root);
 
     vault
+}
+
+pub struct Disk {
+    pub pulse: u64,
+    pub vault: Vault,
+    pub trash: Vec<Trashed>,
+}
+
+pub fn read(root: &Path) -> Disk {
+    let pulse = pulse(root);
+
+    Disk {
+        pulse,
+        vault: load(root),
+        trash: trashed(root),
+    }
+}
+
+pub fn changed(root: &Path, known: u64) -> Option<Disk> {
+    (pulse(root) != known).then(|| read(root))
+}
+
+fn pulse(root: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    beat(root, &mut hasher);
+
+    hasher.finish()
+}
+
+fn beat(dir: &Path, hasher: &mut DefaultHasher) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let name = entry.file_name();
+        if !metadata.is_dir() {
+            (name, metadata.len(), metadata.modified().ok()).hash(hasher);
+        } else if name == TRASH || !name.to_string_lossy().starts_with('.') {
+            name.hash(hasher);
+            beat(&entry.path(), hasher);
+        }
+    }
 }
 
 fn walk(dir: &Path, prefix: &str, vault: &mut Vault) {
@@ -324,11 +371,18 @@ impl Doc {
         &self.raw
     }
 
-    pub fn version(&self) -> String {
-        let mut hasher = DefaultHasher::new();
-        self.raw.hash(&mut hasher);
-
-        format!("{:016x}", hasher.finish())
+    pub fn edited(&self, edit: Edit) -> Self {
+        Self {
+            title: edit.title,
+            description: edit.description,
+            tags: edit.tags,
+            scope: edit.scope,
+            links: edit.links,
+            created: edit.created,
+            updated: edit.updated,
+            body: edit.body,
+            ..self.clone()
+        }
     }
 
     pub fn edit(&self) -> Edit {
@@ -341,6 +395,25 @@ impl Doc {
             created: self.created.clone(),
             updated: self.updated.clone(),
             body: self.body.clone(),
+        }
+    }
+}
+
+impl Edit {
+    pub fn onto(self, base: &Self, next: &Doc) -> Self {
+        fn pick<T: PartialEq + Clone>(mine: T, base: &T, next: &T) -> T {
+            if mine == *base { next.clone() } else { mine }
+        }
+
+        Self {
+            title: pick(self.title, &base.title, &next.title),
+            description: pick(self.description, &base.description, &next.description),
+            tags: pick(self.tags, &base.tags, &next.tags),
+            scope: pick(self.scope, &base.scope, &next.scope),
+            links: pick(self.links, &base.links, &next.links),
+            created: pick(self.created, &base.created, &next.created),
+            updated: pick(self.updated, &base.updated, &next.updated),
+            body: pick(self.body, &base.body, &next.body),
         }
     }
 }
@@ -375,7 +448,7 @@ pub fn linked_markdown(body: &str, lookup: impl Fn(&str) -> Option<(String, Stri
     out
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     jiff::ZonedDateTime::now().strftime(STAMP).to_string()
 }
 
@@ -415,6 +488,18 @@ pub fn revert(root: &Path, doc: &Doc, version: &Version, actor: &Actor) -> anyho
     };
 
     replace(root, doc, edit, actor)
+}
+
+pub fn revive(root: &Path, doc: &Doc, edit: Edit, actor: &Actor) -> anyhow::Result<Doc> {
+    guard(root, &doc.key)?;
+    let dir = root.join(doc.folder());
+    std::fs::create_dir_all(&dir).context("cannot restore the note")?;
+    let file = doc.key.rsplit('/').next().unwrap_or(&doc.key);
+    let name = free_name(&dir, file.trim_end_matches(DOCUMENT))?;
+    let text = compose(doc, edit, actor)?.unwrap_or_else(|| doc.raw.clone());
+    let back = borrowed(&join(doc.folder(), &name), text).context("cannot restore the note")?;
+
+    touch(root, back, actor)
 }
 
 fn write(root: &Path, doc: &Doc, edit: Edit, actor: &Actor, force: bool) -> anyhow::Result<Doc> {
@@ -510,6 +595,10 @@ fn free_name(dir: &Path, base: &str) -> anyhow::Result<String> {
         .context("no free name")
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() {
         name.to_owned()
@@ -550,17 +639,21 @@ pub fn rename_folder(root: &Path, path: &str, name: &str, actor: &Actor) -> anyh
     if target == path {
         return Ok(target);
     }
-    if root.join(&target).exists() {
+    let (from, to) = (root.join(path), root.join(&target));
+    if to.exists() && !same_file(&from, &to) {
         bail!("A folder named {name} already exists. Choose another name.");
     }
-    std::fs::rename(root.join(path), root.join(&target)).context("cannot rename the folder")?;
+    std::fs::rename(from, to).context("cannot rename the folder")?;
     let nested = format!("{target}/");
+    let mut docs = Vec::new();
     for doc in load(root).docs {
-        if doc.key.starts_with(&nested) {
-            touch(root, doc, actor)?;
-        }
+        docs.push(if doc.key.starts_with(&nested) {
+            touch(root, doc, actor)?
+        } else {
+            doc
+        });
     }
-    relink(root, path, &target, actor);
+    relink(root, docs, path, &target, actor);
 
     Ok(target)
 }
@@ -582,7 +675,18 @@ pub fn delete_folder(root: &Path, path: &str, docs: &[Doc]) -> anyhow::Result<()
     for doc in docs.iter().filter(|doc| doc.key.starts_with(&nested)) {
         trash(root, doc)?;
     }
-    sweep(&root.join(path));
+    let dir = root.join(path);
+    sweep(&dir);
+    if dir.exists() {
+        let slot = root
+            .join(TRASH)
+            .join(ulid::Ulid::generate().to_string())
+            .join(path);
+        if let Some(parent) = slot.parent() {
+            std::fs::create_dir_all(parent).context("cannot delete the folder")?;
+        }
+        std::fs::rename(dir, slot).context("cannot delete the folder")?;
+    }
 
     Ok(())
 }
@@ -603,7 +707,7 @@ pub fn move_doc(root: &Path, doc: &Doc, folder: &str, actor: &Actor) -> anyhow::
         ..doc.clone()
     };
     let moved = touch(root, moved, actor)?;
-    relink(root, &doc.key, &moved.key, actor);
+    relink(root, load(root).docs, &doc.key, &moved.key, actor);
 
     Ok(moved)
 }
@@ -616,15 +720,21 @@ pub fn rename_doc(root: &Path, doc: &Doc, title: &str, actor: &Actor) -> anyhow:
     };
     let saved = save(root, doc, edit, actor)?;
     let base = clean(title);
-    if saved.key.rsplit('/').next() == Some(format!("{base}{DOCUMENT}").as_str()) {
+    let wanted = format!("{base}{DOCUMENT}");
+    if saved.key.rsplit('/').next() == Some(wanted.as_str()) {
         return Ok(saved);
     }
     let folder = saved.folder().to_owned();
     let dir = root.join(&folder);
-    let name = free_name(&dir, &base)?;
-    std::fs::rename(root.join(&saved.key), dir.join(&name)).context("cannot rename the note")?;
+    let old = root.join(&saved.key);
+    let name = if same_file(&old, &dir.join(&wanted)) {
+        wanted
+    } else {
+        free_name(&dir, &base)?
+    };
+    std::fs::rename(old, dir.join(&name)).context("cannot rename the note")?;
     let key = join(&folder, &name);
-    relink(root, &saved.key, &key, actor);
+    relink(root, load(root).docs, &saved.key, &key, actor);
 
     Ok(Doc { key, ..saved })
 }
@@ -734,13 +844,13 @@ fn retarget(body: &str, from: &str, to: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-pub fn relink(root: &Path, from: &str, to: &str, actor: &Actor) {
+fn relink(root: &Path, docs: Vec<Doc>, from: &str, to: &str, actor: &Actor) {
     let from = from.strip_suffix(DOCUMENT).unwrap_or(from);
     let to = to.strip_suffix(DOCUMENT).unwrap_or(to);
     if from.eq_ignore_ascii_case(to) {
         return;
     }
-    for doc in load(root).docs {
+    for doc in docs {
         let Some(body) = retarget(&doc.body, from, to) else {
             continue;
         };

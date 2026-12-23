@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
@@ -23,7 +23,7 @@ use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_router};
 use serde::Deserialize;
 
-use super::{Atrix, SessionArgs, entry, fail, json};
+use super::{Atrix, SessionArgs, entry, fail, json, room};
 
 const IMAGE_SIDE: u32 = 1568;
 
@@ -56,8 +56,10 @@ enum Source {
     File(String),
 }
 
+pub(super) type Scanned = Option<(String, Vec<Asset>)>;
+
 #[derive(Clone)]
-struct Asset {
+pub(super) struct Asset {
     id: String,
     turn: usize,
     from: &'static str,
@@ -359,8 +361,20 @@ impl Atrix {
             .map_err(fail("check the session with get_session"))?;
         let mut scan = Scan::default();
         frames.iter().for_each(|frame| scan.frame(frame));
+        *self.scanned() = Some((session_uri(remote, session), scan.found.clone()));
 
         Ok(scan.found)
+    }
+
+    fn scanned(&self) -> MutexGuard<'_, Scanned> {
+        self.scanned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn known(&self, session: &str, id: &str) -> Option<Asset> {
+        let scanned = self.scanned();
+        let (_, assets) = scanned.as_ref().filter(|(of, _)| of == session)?;
+
+        assets.iter().find(|asset| asset.id == id).cloned()
     }
 
     async fn resolve(&self, asset: &str) -> Result<(Remote, SessionEntry, Asset), String> {
@@ -373,6 +387,9 @@ impl Atrix {
         let at = SessionUri::parse(session).ok_or_else(invalid)?;
         let remote = self.device(Some(&at.device)).await?;
         let session = entry(at.harness, at.id);
+        if let Some(known) = self.known(&session_uri(&remote, &session), id) {
+            return Ok((remote, session, known));
+        }
 
         let found = self
             .assets(&remote, &session)
@@ -464,6 +481,7 @@ async fn frames(
     session: &SessionEntry,
     mcp: Option<bool>,
 ) -> anyhow::Result<Vec<Down>> {
+    let borrowed = room::borrowed(remote, session).await;
     let (_room, mut down) = remote.watch(session, mcp).await?;
     let (tee, mut teed) = tokio::sync::mpsc::unbounded_channel();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -480,8 +498,12 @@ async fn frames(
             }
         }
     });
-    settle(&mut teed, &mut Log::default()).await;
+    let mut log = Log::default();
+    settle(&mut teed, &mut log).await;
     copy.abort();
+    if borrowed {
+        room::give_back(remote, session, &log).await;
+    }
 
     let frames = std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner));
 

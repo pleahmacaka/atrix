@@ -1,18 +1,22 @@
 pub mod assets;
 pub mod bot;
+pub mod disk;
 pub mod extensions;
 pub mod history;
 mod profiles;
 pub mod remote;
 pub mod replica;
+pub mod session;
 pub mod speech;
 pub mod subagent;
 mod tunnel;
 pub mod vaults;
+pub mod wire;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use acp_room::event::{Down, Event, Participant};
 use acp_room::link::{self, RoomSender};
@@ -21,7 +25,10 @@ use futures_util::{SinkExt, StreamExt};
 use iroh::EndpointId;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message, http::StatusCode};
 
 pub use acp_room;
@@ -34,6 +41,8 @@ const SCHEME: &str = "atrix://";
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+const LOOPBACK: std::time::Duration = std::time::Duration::from_millis(100);
+
 const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 const CHUNK: usize = 1 << 20;
@@ -42,13 +51,32 @@ pub const TRUST_AFTER: u64 = 12 * 60 * 60;
 
 pub const DENIED: &str = "denied";
 
+pub const SAME: &str = "same";
+
 pub const EXPIRED: &str = "This QR code or link has expired. Show a new one on the other device.";
+
+pub const UNPAIRED: &str =
+    "These devices are no longer paired. Pair them again with a new QR code.";
+
+const GUEST: &str = "guest";
+
+const NAME_LIMIT: usize = 64;
 
 pub const MIRROR_KEY: &str = "atrix/mirror";
 
 pub const INVITE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 static VIA: OnceLock<(u16, String)> = OnceLock::new();
+
+type Heard = HashMap<(EndpointId, String), Arc<str>>;
+
+const HEARD_LIMIT: usize = 64;
+
+static HEARD: LazyLock<Mutex<Heard>> = LazyLock::new(Mutex::default);
+
+fn heard() -> MutexGuard<'static, Heard> {
+    HEARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn route_through(port: u16, token: String) {
     if VIA.set((port, token)).is_err() {
@@ -67,9 +95,16 @@ pub async fn local(port: u16, token: &str) -> anyhow::Result<(Remote, String)> {
         version: String,
     }
 
-    let me: Me = serde_json::from_str(
-        &fetch(format!("ws://127.0.0.1:{port}/me?token={}", encode(token))).await?,
-    )?;
+    // Windows keeps trying a closed loopback port for 2 s before it reports the refusal
+    let stream = tokio::time::timeout(LOOPBACK, TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .context("no host is running")??;
+    let url = format!("ws://127.0.0.1:{port}/me?token={}", encode(token));
+    let connect = tokio_tungstenite::client_async(url, stream);
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .context("the host did not answer in time")??;
+    let me: Me = serde_json::from_str(&answer(socket).await?)?;
     let mut remote = Remote::parse(&me.link).context("the host sent a broken link")?;
     remote.local = Some(port);
 
@@ -89,6 +124,12 @@ async fn post(url: String, body: Option<String>) -> anyhow::Result<String> {
         socket.send(Message::text(body)).await?;
     }
 
+    answer(socket).await
+}
+
+async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: WebSocketStream<S>,
+) -> anyhow::Result<String> {
     while let Some(message) = socket.next().await {
         if let Message::Text(text) = message? {
             return Ok(text.to_string());
@@ -104,11 +145,32 @@ pub(crate) async fn soon<T>(work: impl Future<Output = anyhow::Result<T>>) -> an
         .context("the device did not answer in time")?
 }
 
+#[must_use]
+pub fn unpaired(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Http(response)) if response.status() == StatusCode::FORBIDDEN
+    )
+}
+
 fn missing(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<tungstenite::Error>(),
         Some(tungstenite::Error::Http(response)) if response.status() == StatusCode::NOT_FOUND
     )
+}
+
+fn refusal(error: anyhow::Error) -> anyhow::Error {
+    let reason = match error.downcast_ref::<tungstenite::Error>() {
+        Some(tungstenite::Error::Http(response)) => response
+            .body()
+            .as_deref()
+            .map(|body| String::from_utf8_lossy(body).trim().to_owned())
+            .filter(|reason| !reason.is_empty()),
+        _ => None,
+    };
+
+    reason.map_or(error, anyhow::Error::msg)
 }
 
 fn fields(link: &str) -> Option<(EndpointId, impl Fn(&str) -> Option<String>)> {
@@ -136,7 +198,19 @@ pub fn invite_code(link: &str) -> Option<(EndpointId, String)> {
 }
 
 pub use profiles::{Profile, Profiles, split};
-pub use tunnel::use_endpoint;
+pub use tunnel::{identify, identity, leave, redial, stale, transport, use_endpoint};
+
+#[must_use]
+pub fn timestamp() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
+#[must_use]
+pub fn timestamp_of(time: std::time::SystemTime) -> Option<String> {
+    let at = jiff::Timestamp::try_from(time).ok()?;
+
+    Some(format!("{at:.3}"))
+}
 
 #[must_use]
 pub fn now() -> u64 {
@@ -159,12 +233,20 @@ pub struct Member {
 }
 
 impl Member {
+    // a guest such as a phone runs no host, so nothing can dial it
     #[must_use]
     pub fn remote(&self) -> Option<Remote> {
-        Remote::parse(&self.link).map(|remote| Remote {
-            name: self.name.clone(),
-            ..remote
-        })
+        Remote::parse(&self.link)
+            .filter(|remote| remote.token != GUEST)
+            .map(|remote| Remote {
+                name: self.name.clone(),
+                ..remote
+            })
+    }
+
+    #[must_use]
+    pub fn guest(&self) -> bool {
+        self.remote().is_none()
     }
 
     #[must_use]
@@ -345,15 +427,18 @@ impl Remote {
     }
 
     #[must_use]
-    pub fn is_link(link: &str) -> bool {
-        Self::parse(link).is_some() || invite_code(link).is_some()
+    pub fn guest(id: EndpointId, name: &str) -> Self {
+        let name: String = name.trim().chars().take(NAME_LIMIT).collect();
+
+        Self {
+            id,
+            name,
+            token: GUEST.to_owned(),
+            local: None,
+        }
     }
 
     pub async fn resolve(link: &str) -> anyhow::Result<Self> {
-        if let Some(remote) = Self::parse(link) {
-            return Ok(remote);
-        }
-
         let (id, code) = invite_code(link).context("not a device link")?;
         let inviter = Self {
             id,
@@ -361,7 +446,9 @@ impl Remote {
             token: String::new(),
             local: None,
         };
-        let answer = inviter.ask("redeem", &[("code", &code)]).await?;
+        let mut params = vec![("code", code.as_str())];
+        params.extend(identity().map(|(_, name)| ("guest", name)));
+        let answer = inviter.poll("redeem", &params).await?;
         anyhow::ensure!(answer != DENIED, "{EXPIRED}");
 
         Self::parse(&answer).context("the device sent an invalid link")
@@ -433,6 +520,38 @@ impl Remote {
         soon(self.ask(path, params)).await
     }
 
+    pub(crate) async fn recall(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> anyhow::Result<String> {
+        if self.local.is_some() {
+            return self.poll(path, params).await;
+        }
+        let slot = (self.id, format!("{path}{params:?}"));
+        let known = heard().get(&slot).cloned();
+        let digest = known.as_deref().map(replica::hash);
+        let asked: Vec<_> = params
+            .iter()
+            .copied()
+            .chain(digest.as_deref().map(|digest| ("known", digest)))
+            .collect();
+
+        let answer = self.poll(path, &asked).await?;
+        if answer == SAME
+            && let Some(known) = known
+        {
+            return Ok(known.to_string());
+        }
+        let mut heard = heard();
+        if heard.len() >= HEARD_LIMIT {
+            heard.clear();
+        }
+        heard.insert(slot, answer.as_str().into());
+
+        Ok(answer)
+    }
+
     pub async fn search(&self, query: &str) -> anyhow::Result<Vec<Hit>> {
         Ok(serde_json::from_str(
             &self.poll("search", &[("q", query)]).await?,
@@ -444,7 +563,21 @@ impl Remote {
     }
 
     pub async fn sessions(&self) -> anyhow::Result<Vec<SessionEntry>> {
-        Ok(serde_json::from_str(&self.poll("sessions", &[]).await?)?)
+        Ok(serde_json::from_str(&self.recall("sessions", &[]).await?)?)
+    }
+
+    pub async fn attached(&self) -> anyhow::Result<Vec<(String, String)>> {
+        match self.poll("attached", &[]).await {
+            Ok(answer) => Ok(serde_json::from_str(&answer)?),
+            Err(error) if missing(&error) => Ok(self
+                .sessions()
+                .await?
+                .into_iter()
+                .filter(|entry| entry.open)
+                .map(|entry| (entry.harness, entry.id))
+                .collect()),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn room(&self, room: &str) -> anyhow::Result<Option<(String, String)>> {
@@ -457,8 +590,8 @@ impl Remote {
         Ok(serde_json::from_str(&self.poll("devices", &[]).await?)?)
     }
 
-    pub async fn pair(&self, device: &Remote) -> anyhow::Result<()> {
-        self.command("pair", &[("link", &device.link())]).await
+    pub async fn pair(&self, invite: &str) -> anyhow::Result<()> {
+        self.command("pair", &[("link", invite)]).await
     }
 
     pub async fn join(&self, roster: &[Member]) -> anyhow::Result<Vec<Member>> {
@@ -484,7 +617,7 @@ impl Remote {
 
     async fn exchange(&self, path: &str, roster: &[Member]) -> anyhow::Result<Vec<Member>> {
         let roster = serde_json::to_string(roster)?;
-        let answer = self.ask(path, &[("roster", &roster)]).await?;
+        let answer = self.poll(path, &[("roster", &roster)]).await?;
         anyhow::ensure!(answer != DENIED, "{} refused the request", self.name);
 
         Ok(serde_json::from_str(&answer)?)
@@ -492,7 +625,7 @@ impl Remote {
 
     async fn command(&self, path: &str, params: &[(&str, &str)]) -> anyhow::Result<()> {
         let answer = self.ask(path, params).await?;
-        anyhow::ensure!(answer != DENIED, "{} refused the request", self.name);
+        self.answered(&answer)?;
 
         Ok(())
     }
@@ -552,14 +685,18 @@ impl Remote {
         entry: &SessionEntry,
         agent: &str,
         hint: &str,
+        brief: bool,
     ) -> anyhow::Result<Option<subagent::Thread>> {
-        let params = [
+        let mut params = vec![
             ("harness", entry.harness.as_str()),
             ("id", &entry.id),
             ("agent", agent),
             ("hint", hint),
         ];
-        match self.ask("subagent", &params).await {
+        if brief {
+            params.push(("brief", "1"));
+        }
+        match self.recall("subagent", &params).await {
             Ok(answer) => Ok(serde_json::from_str(&answer)?),
             Err(error) if missing(&error) => Ok(None),
             Err(error) => Err(error),
@@ -656,7 +793,12 @@ impl Remote {
     }
 
     pub async fn stamp(&self, entry: &SessionEntry) -> anyhow::Result<String> {
-        self.ask("stamp", &[("harness", &entry.harness), ("id", &entry.id)])
+        self.poll("stamp", &[("harness", &entry.harness), ("id", &entry.id)])
+            .await
+    }
+
+    pub async fn wake(&self, entry: &SessionEntry) -> anyhow::Result<()> {
+        self.command("wake", &[("harness", &entry.harness), ("id", &entry.id)])
             .await
     }
 
@@ -673,19 +815,15 @@ impl Remote {
     }
 
     pub async fn retitle(&self, entry: &SessionEntry, title: &str) -> anyhow::Result<()> {
-        let answer = self
-            .ask(
-                "retitle",
-                &[
-                    ("harness", &entry.harness),
-                    ("id", &entry.id),
-                    ("title", title),
-                ],
-            )
-            .await?;
-        self.answered(&answer)?;
-
-        Ok(())
+        self.command(
+            "retitle",
+            &[
+                ("harness", &entry.harness),
+                ("id", &entry.id),
+                ("title", title),
+            ],
+        )
+        .await
     }
 
     pub async fn watch(
@@ -693,14 +831,28 @@ impl Remote {
         entry: &SessionEntry,
         mcp: Option<bool>,
     ) -> anyhow::Result<(RoomSender, UnboundedReceiver<Down>)> {
-        let mut params = vec![("harness", entry.harness.as_str()), ("id", &entry.id)];
+        self.tune(entry, mcp, Some(0)).await
+    }
+
+    async fn tune(
+        &self,
+        entry: &SessionEntry,
+        mcp: Option<bool>,
+        since: Option<u64>,
+    ) -> anyhow::Result<(RoomSender, UnboundedReceiver<Down>)> {
+        let mut params = vec![
+            ("harness", entry.harness.as_str()),
+            ("id", &entry.id),
+            ("lazy", "1"),
+        ];
         if let Some(mcp) = mcp {
             params.push(("mcp", if mcp { "1" } else { "0" }));
         }
         let url = self.url("session", &params).await?;
 
-        link::open(&url, Some(0))
+        link::open(&url, since)
             .await
+            .map_err(refusal)
             .context("cannot reach the session")
     }
 

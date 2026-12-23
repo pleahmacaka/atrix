@@ -12,7 +12,7 @@ use gpui_kit::{
 use super::blocks::{self, Block, Lead};
 use super::doc::{BODY, LINE, fingerprint};
 use super::page::Page;
-use super::store::{self, Doc};
+use super::store::Doc;
 use super::{Knowledge, open_link, toc};
 use crate::style::Palette;
 use crate::{motion, smooth};
@@ -217,7 +217,7 @@ impl Knowledge {
         });
 
         motion::blend(phases, |editing| {
-            let inner = if *editing {
+            let inner = if *editing && active {
                 self.render_editor(page, id, &shape, palette, window, cx)
             } else {
                 self.render_read(page, id, &content, &shape, window, cx)
@@ -365,8 +365,7 @@ impl Knowledge {
         let shown: AnyElement = if content.trim().is_empty() {
             div().h(shape.height).into_any_element()
         } else {
-            let markdown =
-                store::linked_markdown(content, |target| self.resolve(target, top(&page.key)));
+            let markdown = self.markdown(content, top(&page.key));
             TextView::markdown(
                 SharedString::from(format!(
                     "kg-block/{}/{id}/{:x}",
@@ -393,7 +392,15 @@ impl Knowledge {
             })
             .cursor_text()
             .child(shown)
-            .on_click(cx.listener(move |this, _, window, cx| this.activate(id, None, window, cx)))
+            .on_click(
+                cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    this.activate(id, None, window, cx);
+                    if let Some(page) = this.page.as_ref() {
+                        page.editor
+                            .update(cx, |editor, _| editor.aim(event.position()));
+                    }
+                }),
+            )
             .into_any_element()
     }
 }

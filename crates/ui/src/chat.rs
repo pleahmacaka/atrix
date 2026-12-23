@@ -4,11 +4,14 @@ mod blocks;
 mod call;
 mod composer;
 mod draft;
+mod early;
 mod find;
 mod latest;
 mod memo;
 mod mention;
+mod opening;
 mod outbox;
+mod pictures;
 mod place;
 mod rail;
 mod seek;
@@ -24,27 +27,29 @@ mod work;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acp_room::event::{Down, Event, Participant};
 use acp_room::link::RoomSender;
 use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigOptionValue, SessionUpdate};
 use atrix_client::{Remote, SessionEntry};
-use futures::channel::{mpsc, oneshot};
-use futures::future::{Either, select};
+use futures::channel::oneshot;
 use futures::{FutureExt, StreamExt};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AsyncApp, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, FollowMode, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
-    SharedString, Subscription, Task, WeakEntity, Window, div, px, rems,
+    AnimationExt, AnyElement, App, AsyncApp, Context, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, FollowMode, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    Pixels, SharedString, Subscription, Task, WeakEntity, Window, div, px, rems,
 };
 
 use self::ask::Answers;
 use self::attach::Attachment;
 use self::find::Find;
+pub use self::opening::Birth;
+use self::opening::{Frames, begin, open, settle};
 use self::outbox::Outbox;
 pub use self::place::Place;
 use self::rail::Marker;
@@ -61,11 +66,15 @@ use crate::voice::call::Call;
 use crate::voice::mic::Mic;
 use crate::workspace::MOBILE;
 use crate::{Profile, spawn};
-use crate::{menu, motion, options, smooth};
+use crate::{menu, motion, options};
+
+const CHROME: f32 = 72.;
+
+const FIND: f32 = 48.;
 
 const FOLLOW: Duration = Duration::from_secs(3);
 
-const SETTLE: Duration = Duration::from_millis(400);
+const SETTLE: Duration = Duration::from_millis(150);
 
 const RELOAD_LIMIT: Duration = Duration::from_secs(20);
 
@@ -75,13 +84,12 @@ const BATCH: usize = 4096;
 
 const TICK: Duration = Duration::from_secs(1);
 
-type Frames = mpsc::UnboundedReceiver<Down>;
-
 pub enum ChatEvent {
     Failed,
     Back,
     Closed,
     Renamed,
+    Titled,
     PopOut,
     Sent,
 }
@@ -97,7 +105,7 @@ pub struct Chat {
     list: ListState,
     blocks: Vec<usize>,
     extent: usize,
-    markers: Vec<Marker>,
+    markers: Rc<Vec<Marker>>,
     generation: u64,
     stamp: Option<String>,
     heard: Instant,
@@ -109,21 +117,29 @@ pub struct Chat {
     numbered: usize,
     open: HashSet<usize>,
     expanded: HashSet<String>,
+    earlier: HashMap<usize, usize>,
     answers: Answers,
     back: bool,
     shared: bool,
+    resting: bool,
+    fit: Option<(Pixels, Instant)>,
     place: Place,
     opened: Option<Instant>,
+    partial: bool,
     born: HashMap<usize, Instant>,
     autoscroll: Option<Autoscroll>,
     rail_scroll: Option<Autoscroll>,
     launch: Option<(Pixels, Instant)>,
     work: Entity<work::WorkState>,
+    memo: memo::Memo,
+    pictures: pictures::Pictures,
     marker_scroll: gpui_kit::ScrollHandle,
     wheeled: Rc<Cell<bool>>,
     drift: latest::Drift,
     slash: Suggest,
     queued: Option<(String, Vec<Attachment>)>,
+    previewed: bool,
+    stirred: bool,
     mentions: mention::Mentions,
     outbox: Outbox,
     last_agent: Option<usize>,
@@ -138,6 +154,7 @@ pub struct Chat {
     mic: Entity<Mic>,
     call: Entity<Call>,
     kept: Task<()>,
+    reviving: Vec<String>,
     subagents: Subagents,
     viewer: Option<viewer::Viewer>,
     _subscription: Subscription,
@@ -151,6 +168,7 @@ impl Chat {
     pub fn new(
         remote: Remote,
         entry: SessionEntry,
+        birth: Option<Birth>,
         mcp: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -169,13 +187,21 @@ impl Chat {
         let wheeled = Rc::new(Cell::new(false));
         let me = cx.global::<Profile>().me.clone();
         let attach = mcp || Settings::get(cx).atrix_mcp;
-        let opened = spawn(cx, open(remote.clone(), entry.clone(), me, attach));
+        let (made, options) = birth.map(|birth| (birth.made, birth.options)).unzip();
+        let limit = if made.is_some() {
+            Duration::ZERO
+        } else {
+            Self::glance(remote.clone(), entry.clone(), cx);
+            OPEN_LIMIT
+        };
+        let opened = spawn(cx, begin(made, remote.clone(), entry.clone(), me, attach));
 
         cx.spawn(async move |this, cx| {
-            let mut frames = match opened.await {
-                Ok(Ok((room, frames))) => {
+            let frames = match opened.await {
+                Ok(Ok((entry, room, frames))) => {
                     let _ = this.update(cx, |this, cx| {
                         this.room = Some(room);
+                        this.settle_in(entry, cx);
                         if let Some((text, attachments)) = this.queued.take() {
                             this.post(text, attachments, cx);
                         }
@@ -197,12 +223,13 @@ impl Chat {
                 Err(_) => return,
             };
 
-            let staged = settle(&mut frames, OPEN_LIMIT, cx).await;
+            let (staged, frames) = settle(frames, limit, cx).await;
             let swapped = this.update(cx, |this, cx| {
-                if !staged.options.is_empty() {
+                // reading an old session must not change the model of the next new one
+                if !Settings::get(cx).options.contains_key(&this.entry.harness) {
                     Settings::remember(&this.entry.harness, &staged.options, cx);
                 }
-                this.swap(staged, cx);
+                this.adopt(staged, cx);
                 this.opened = Some(Instant::now());
             });
             if swapped.is_ok() {
@@ -211,6 +238,7 @@ impl Chat {
         })
         .detach();
         Self::watch(cx);
+        cx.on_release(Self::forget).detach();
 
         let mut chat = Self {
             remote,
@@ -218,7 +246,7 @@ impl Chat {
             entry,
             room: None,
             failed: None,
-            transcript: Transcript::default(),
+            transcript: Transcript::offering(options.unwrap_or_default()),
             input,
             list: {
                 let list = ListState::new(0, ListAlignment::Top, px(1000.));
@@ -229,7 +257,7 @@ impl Chat {
             },
             blocks: Vec::new(),
             extent: 0,
-            markers: Vec::new(),
+            markers: Rc::default(),
             generation: 0,
             stamp: None,
             heard: Instant::now(),
@@ -241,21 +269,29 @@ impl Chat {
             numbered: 0,
             open: HashSet::new(),
             expanded: HashSet::new(),
+            earlier: HashMap::new(),
             answers: Answers::default(),
             back: false,
             shared: false,
+            resting: false,
+            fit: None,
             place: Place::Fixed,
             opened: None,
+            partial: false,
             born: HashMap::new(),
             autoscroll: None,
             rail_scroll: None,
             launch: None,
             work: cx.new(|_| work::WorkState::default()),
+            memo: memo::Memo::default(),
+            pictures: pictures::Pictures::default(),
             marker_scroll: gpui_kit::ScrollHandle::new(),
             wheeled,
             drift: latest::Drift::default(),
             slash: Suggest::default(),
             queued: None,
+            previewed: false,
+            stirred: false,
             mentions: mention::Mentions::default(),
             outbox: Outbox::default(),
             last_agent: None,
@@ -270,6 +306,7 @@ impl Chat {
             mic,
             call,
             kept: Task::ready(()),
+            reviving: Vec::new(),
             subagents: Subagents::default(),
             viewer: None,
             _subscription: subscription,
@@ -314,6 +351,7 @@ impl Chat {
         let mut configured = false;
         let mut ended = false;
 
+        let staffed = !self.transcript.agents.is_empty();
         for frame in batch {
             let ours = self.transcript.running;
             configured |= matches!(
@@ -342,10 +380,15 @@ impl Chat {
             }
             ended |= ours && !running;
         }
+        if configured || staffed == self.transcript.agents.is_empty() {
+            self.stamp = None;
+            self.stirred = false;
+        }
         if std::mem::take(&mut self.transcript.released) {
             self.reload(self.stamp.clone().unwrap_or_default(), cx);
         }
         self.hold_clock();
+        self.announce(cx);
 
         if configured {
             Settings::remember(&self.entry.harness, &self.transcript.options, cx);
@@ -356,6 +399,19 @@ impl Chat {
             self.flush(cx);
         }
         cx.notify();
+    }
+
+    fn announce(&mut self, cx: &mut Context<Self>) {
+        let Some(title) = self.transcript.title.take() else {
+            return;
+        };
+        let replayed = self.transcript.since.is_none() && self.entry.title.is_some();
+        if replayed || self.retitling || self.entry.title.as_ref() == Some(&title) {
+            return;
+        }
+
+        self.entry.title = Some(title);
+        cx.emit(ChatEvent::Titled);
     }
 
     fn hold_clock(&mut self) {
@@ -386,7 +442,7 @@ impl Chat {
                 cx.background_executor().timer(TICK).await;
                 let running = this.update(cx, |this, cx| {
                     cx.notify();
-                    this.transcript.running
+                    this.transcript.running && !this.resting
                 });
                 if !matches!(running, Ok(true)) {
                     break;
@@ -400,7 +456,8 @@ impl Chat {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(FOLLOW).await;
-                let asked = match this.update(cx, |this, cx| this.ask_stamp(cx)) {
+                let visible = cx.update(crate::visible);
+                let asked = match this.update(cx, |this, cx| this.ask_stamp(visible, cx)) {
                     Ok(asked) => asked,
                     Err(_) => break,
                 };
@@ -420,15 +477,21 @@ impl Chat {
 
     fn idle(&self) -> bool {
         self.room.is_some()
+            && !self.resting
             && !self.reloading
             && !self.retitling
             && !self.transcript.running
             && !self.transcript.mirrored
+            && self.transcript.tasks.running().next().is_none()
             && self.heard.elapsed() >= FOLLOW.max(self.reload_cost * 2)
     }
 
-    fn ask_stamp(&self, cx: &Context<Self>) -> Option<oneshot::Receiver<anyhow::Result<String>>> {
-        self.idle().then(|| {
+    fn ask_stamp(
+        &self,
+        visible: bool,
+        cx: &Context<Self>,
+    ) -> Option<oneshot::Receiver<anyhow::Result<String>>> {
+        (visible && self.idle()).then(|| {
             let remote = self.remote.clone();
             let entry = self.entry.clone();
             spawn(cx, async move { remote.stamp(&entry).await })
@@ -463,7 +526,7 @@ impl Chat {
         });
 
         cx.spawn(async move |this, cx| {
-            let (room, mut frames) = match opened.await {
+            let (room, frames) = match opened.await {
                 Ok(Ok(opened)) => opened,
                 result => {
                     if let Ok(Err(error)) = &result {
@@ -480,7 +543,7 @@ impl Chat {
                 }
             };
 
-            let staged = settle(&mut frames, RELOAD_LIMIT, cx).await;
+            let (staged, frames) = settle(frames, RELOAD_LIMIT, cx).await;
             let swapped = this.update(cx, |this, cx| {
                 this.room = Some(room);
                 this.swap(staged, cx);
@@ -496,7 +559,12 @@ impl Chat {
 
     fn swap(&mut self, staged: Transcript, cx: &mut Context<Self>) {
         self.transcript = staged;
-        self.started = self.transcript.running.then(Instant::now);
+        self.memo = memo::Memo::default();
+        if self.entry.title.is_some() {
+            self.transcript.title = None;
+        }
+        self.announce(cx);
+        self.started = (self.transcript.since).filter(|_| self.transcript.running);
         self.paused = None;
         self.hold_clock();
         if self.started.is_some() {
@@ -542,6 +610,10 @@ impl Chat {
         .detach();
     }
 
+    pub fn failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
     pub fn sync(&mut self, sessions: &[SessionEntry]) {
         if self.retitling {
             return;
@@ -549,6 +621,7 @@ impl Chat {
         if let Some(entry) = sessions
             .iter()
             .find(|entry| entry.harness == self.entry.harness && entry.id == self.entry.id)
+            && entry.title.is_some()
         {
             self.entry.title.clone_from(&entry.title);
         }
@@ -574,11 +647,15 @@ impl Chat {
         let palette = Palette::of(cx);
 
         div()
-            .relative()
             .w_full()
             .px_4()
-            .children(self.render_commands(true, window, cx))
-            .child(self.render_composer(&palette, window, cx))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .children(self.render_commands(true, window, cx))
+                    .child(self.render_composer(&palette, window, cx)),
+            )
             .into_any_element()
     }
 
@@ -600,25 +677,6 @@ impl Chat {
             .unwrap_or_else(|| cx.global::<Profile>().me.clone())
     }
 
-    pub fn launch(&mut self, top: Pixels, cx: &mut Context<Self>) {
-        self.launch = Some((top, Instant::now()));
-        cx.notify();
-    }
-
-    pub fn queue(
-        &mut self,
-        text: String,
-        mentions: Vec<crate::mention::Target>,
-        cx: &mut Context<Self>,
-    ) {
-        let attachments = self.mentioned(mentions, cx);
-        if self.room.is_some() {
-            self.post(text, attachments, cx);
-        } else {
-            self.queued = Some((text, attachments));
-        }
-    }
-
     fn agent(&self) -> String {
         self.transcript
             .agents
@@ -635,7 +693,9 @@ impl Chat {
             return;
         };
 
-        options::choose(&mut self.transcript.options, &option, &value);
+        self.transcript.options = self.offered(cx);
+        let offered = Arc::make_mut(&mut self.transcript.options);
+        options::choose(offered, &option, &value);
         room.send(Event::Configure {
             by: self.me(cx),
             agent: self.agent(),
@@ -657,7 +717,11 @@ impl Chat {
         if now && self.transcript.holds() {
             self.outbox.defer(text, attachments);
             self.cancel(cx);
-        } else if self.transcript.holds() || self.room.is_none() || !self.outbox.is_empty() {
+        } else if self.transcript.holds()
+            || self.room.is_none()
+            || self.partial
+            || !self.outbox.is_empty()
+        {
             if now {
                 self.outbox.defer(text, attachments);
             } else {
@@ -684,6 +748,11 @@ impl Chat {
             return;
         }
 
+        if self.transcript.running {
+            self.outbox.steer(text.clone(), attachments.clone());
+        } else {
+            self.outbox.settle();
+        }
         let agent = self.agent();
         let content = std::iter::once(format!("@{agent} {text}").into())
             .chain(
@@ -695,10 +764,14 @@ impl Chat {
         let Some(room) = &self.room else {
             return;
         };
+        if !self.transcript.running && !std::mem::take(&mut self.previewed) {
+            self.transcript.expect(&content);
+        }
         room.send(Event::Message {
             from: Participant::Human(self.me(cx)),
             content,
         });
+        self.relist();
         self.seek_end(cx);
         cx.notify();
     }
@@ -706,6 +779,7 @@ impl Chat {
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(room) = &self.room {
             room.send(Event::Cancel { by: self.me(cx) });
+            self.transcript.stopping = self.transcript.running;
         }
     }
 
@@ -736,9 +810,10 @@ impl Render for Chat {
             self.list.remeasure();
         }
         self.scroll(window);
+        self.sync_auto_diff(cx);
 
         let palette = Palette::of(cx);
-        let floating = self.place != Place::Window && (self.back || MOBILE);
+        let floating = self.floating();
         let headed = self.place != Place::Window && !floating;
         let header = motion::presence("chat-header", headed.then_some(()), window, cx);
         let header = motion::band(header, |_| {
@@ -800,7 +875,6 @@ impl Render for Chat {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .when(floating, |area| area.pt(px(72.)))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -808,10 +882,18 @@ impl Render for Chat {
                             cx.notify();
                         }),
                     )
-                    .child(transcript)
+                    .child(self.fitted(transcript))
                     .children(rail)
                     .child(latest)
-                    .child(finder),
+                    .child(finder)
+                    .with_spring(
+                        "find-room",
+                        motion::spring(self.find.is_some()),
+                        move |area, phase| {
+                            let chrome = if floating { CHROME } else { 0. };
+                            area.pt(px(chrome + FIND * phase.0))
+                        },
+                    ),
             )
             .child(motion::fly(
                 self.launch,
@@ -821,67 +903,23 @@ impl Render for Chat {
                     .mx_auto()
                     .when(self.back, |column| column.pl_3())
                     .when(!self.back, |column| column.pl_4())
-                    .pr_8()
+                    .map(|column| if MOBILE { column.pr_3() } else { column.pr_8() })
                     .flex_none()
                     .pb_2()
-                    .relative()
-                    .children(commands)
-                    .child(outbox)
-                    .child(motion::dock(docked, |ask| match ask {
-                        Some((index, item)) => {
-                            let card = div()
-                                .id(("ask", *index))
-                                .max_h(rems(26.))
-                                .overflow_y_scroll()
-                                .rounded_xl()
-                                .shadow_md()
-                                .children(self.render_ask(*index, item, &palette, window, cx));
-
-                            smooth::region(("ask-scroll", *index), card, window, cx)
-                                .surface(palette.raised)
-                                .into_any_element()
-                        }
-                        None => self.render_composer(&palette, window, cx),
-                    })),
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .children(commands)
+                            .child(outbox)
+                            .child(motion::dock(docked, |ask| match ask {
+                                Some((index, item)) => {
+                                    self.render_ask(*index, item, &palette, window, cx)
+                                }
+                                None => self.render_composer(&palette, window, cx),
+                            })),
+                    ),
             ))
             .child(div().absolute().top_0().left_0().right_0().child(chrome))
     }
-}
-
-async fn open(
-    remote: Remote,
-    entry: SessionEntry,
-    me: String,
-    mcp: bool,
-) -> anyhow::Result<(RoomSender, Frames)> {
-    let (room, mut down) = remote.open(&entry, &me, Some(mcp)).await?;
-    let (tx, rx) = mpsc::unbounded();
-    tokio::spawn(async move {
-        while let Some(frame) = down.recv().await {
-            if tx.unbounded_send(frame).is_err() {
-                break;
-            }
-        }
-    });
-
-    Ok((room, rx))
-}
-
-async fn settle(frames: &mut Frames, limit: Duration, cx: &mut AsyncApp) -> Transcript {
-    let mut staged = Transcript::default();
-    let began = Instant::now();
-    loop {
-        let left = limit.saturating_sub(began.elapsed());
-        let wait = if staged.items.is_empty() {
-            left
-        } else {
-            SETTLE.min(left)
-        };
-        match select(frames.next(), cx.background_executor().timer(wait)).await {
-            Either::Left((Some(frame), _)) => staged.apply(frame),
-            Either::Left((None, _)) | Either::Right(_) => break,
-        }
-    }
-
-    staged
 }

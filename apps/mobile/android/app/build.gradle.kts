@@ -61,6 +61,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            excludes += setOf("**/libgpui_mobile.so", "**/libiroh.so", "**/libiroh_relay.so")
         }
     }
 

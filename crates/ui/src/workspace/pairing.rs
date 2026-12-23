@@ -1,7 +1,7 @@
+use atrix_client::{Member, UNPAIRED};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -12,6 +12,7 @@ use super::Workspace;
 use super::devices::{Listing, Manage};
 use super::preferences::{Filter, group, row};
 use crate::style::Palette;
+use crate::touch::Touch;
 use crate::{Profile, Scanner};
 use crate::{menu, motion};
 
@@ -23,18 +24,44 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let now = atrix_client::now();
-        let manager = self.primary_trusted();
+        let manager = self.trusted_here();
+        let here = atrix_client::identity().map(|(id, _)| id);
+        let renaming = |id: &str| {
+            (self.renaming.as_ref())
+                .filter(|(target, _)| target == id)
+                .map(|(_, input)| input.clone())
+        };
 
+        let guests = (self.guests())
+            .filter(|guest| filter.admits(&guest.name))
+            .filter_map(|guest| {
+                let id = guest.id()?;
+                let this = here == Some(id);
+                let (trusted, detail) = standing(Some(guest), this);
+                let id = id.to_string();
+                let row = DeviceRow {
+                    name: guest.name.clone(),
+                    trusted,
+                    detail,
+                    build: None,
+                    renaming: renaming(&id),
+                    trust: manager && !trusted,
+                    unpair: manager || this,
+                    id: id.clone(),
+                };
+
+                Some((id, row))
+            });
         let rows = (0..self.devices.len())
             .filter(|&index| self.visible(index))
             .filter(|&index| filter.admits(&self.devices[index].remote.name))
             .map(|index| {
                 let device = &self.devices[index];
-                let member = self.member(index);
-                let trusted = member.is_none_or(|member| member.is_trusted(now));
+                let (trusted, detail) = standing(self.member(index), device.remote.local.is_some());
                 let status = match &device.listing {
+                    _ if device.offline => "Offline".to_owned(),
                     Listing::Loading => "Connecting".to_owned(),
+                    Listing::Failed(reason) if *reason == UNPAIRED => "Not paired".to_owned(),
                     Listing::Failed(_) => "Offline".to_owned(),
                     Listing::Ready(sessions) => format!("{} sessions", sessions.len()),
                 };
@@ -50,37 +77,21 @@ impl Workspace {
                     Some(None) => Some(("Outdated Atrix".to_owned(), palette.danger)),
                     None => None,
                 };
-                let detail = match (device.remote.local.is_some(), trusted, member) {
-                    (true, true, _) => "This device, trusted".to_owned(),
-                    (true, false, _) => "This device, new".to_owned(),
-                    (false, true, _) => "Trusted".to_owned(),
-                    (false, false, Some(member)) => {
-                        let hours = member.trusted_at().saturating_sub(now).div_ceil(3600);
-                        format!("New, trusted automatically in {hours} h")
-                    }
-                    (false, false, None) => "New".to_owned(),
-                };
                 let id = device.remote.id.to_string();
-                let renaming = self
-                    .renaming
-                    .as_ref()
-                    .filter(|(target, _)| *target == id)
-                    .map(|(_, input)| input.clone());
-
                 let row = DeviceRow {
                     id: id.clone(),
                     name: device.remote.name.clone(),
-                    link: device.remote.link(),
                     trusted,
                     detail: format!("{detail}. {status}"),
                     build,
-                    renaming,
+                    renaming: renaming(&id),
                     trust: manager && !trusted,
                     unpair: manager && index != 0,
                 };
 
                 (id, row)
             })
+            .chain(guests)
             .collect::<Vec<_>>();
         let open = !rows.is_empty() || self.device_note.is_some();
         let rows = motion::presence_list("devices", rows, window, cx);
@@ -130,9 +141,9 @@ impl Workspace {
         let add = row("Add device").child(
             Button::new("adding-device")
                 .small()
-                .outline()
+                .reach()
+                .ghost()
                 .icon(Icon::new(if adding { IconName::X } else { IconName::Plus }))
-                .label(if adding { "Cancel" } else { "Add" })
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.adding_device = !this.adding_device;
@@ -153,7 +164,6 @@ impl Workspace {
                 admitted && adding,
                 palette,
                 v_flex()
-                    .gap_3()
                     .py_3()
                     .child(
                         h_flex()
@@ -198,15 +208,14 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .when(!note.is_empty(), |column| {
-                        column.child(motion::band(note, |note| {
-                            div()
-                                .text_sm()
-                                .text_color(palette.muted)
-                                .child(note.clone())
-                                .into_any_element()
-                        }))
-                    }),
+                    .child(motion::band(note, |note| {
+                        div()
+                            .pt_3()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child(note.clone())
+                            .into_any_element()
+                    })),
                 window,
                 cx,
             ))
@@ -228,13 +237,8 @@ fn device(
     let trust = motion::presence(key("trust"), row.trust.then_some(()), window, cx);
     let unpair = motion::presence(key("unpair"), row.unpair.then_some(()), window, cx);
     let (live, muted) = (palette.live, palette.muted);
-    let link = row.link.clone();
 
     h_flex()
-        .id(key("row"))
-        .context_menu(move |popup, _, _| {
-            popup.item(menu::copy("Copy device link", IconName::Link, link.clone()))
-        })
         .w_full()
         .gap_3()
         .py_3()
@@ -294,11 +298,12 @@ fn device(
                     actions.child(motion::slot(trust, |_| {
                         Button::new("trust")
                             .small()
+                            .press()
                             .outline()
                             .label("Trust")
                             .cursor_pointer()
-                            .on_click(on_device(&row.id, cx, |this, index, _, cx| {
-                                this.manage(Manage::Trust, index, cx)
+                            .on_click(on_device(&row.id, cx, |this, id, _, cx| {
+                                this.manage(Manage::Trust, id.to_owned(), cx)
                             }))
                             .into_any_element()
                     }))
@@ -306,24 +311,26 @@ fn device(
                 .child(
                     Button::new("rename")
                         .small()
+                        .reach()
                         .ghost()
                         .icon(Icon::new(IconName::Pencil))
                         .tooltip("Rename")
                         .cursor_pointer()
-                        .on_click(on_device(&row.id, cx, |this, index, window, cx| {
-                            this.start_rename(index, window, cx)
+                        .on_click(on_device(&row.id, cx, |this, id, window, cx| {
+                            this.start_rename(id, window, cx)
                         })),
                 )
                 .when(!unpair.is_empty(), |actions| {
                     actions.child(motion::slot(unpair, |_| {
                         Button::new("unpair")
                             .small()
+                            .reach()
                             .ghost()
                             .icon(Icon::new(IconName::Unlink))
                             .tooltip("Unpair")
                             .cursor_pointer()
-                            .on_click(on_device(&row.id, cx, |this, index, _, cx| {
-                                this.manage(Manage::Unpair, index, cx)
+                            .on_click(on_device(&row.id, cx, |this, id, _, cx| {
+                                this.manage(Manage::Unpair, id.to_owned(), cx)
                             }))
                             .into_any_element()
                     }))
@@ -335,26 +342,34 @@ fn device(
 fn on_device(
     id: &str,
     cx: &mut Context<Workspace>,
-    act: impl Fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>) + 'static,
+    act: impl Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let id = id.to_owned();
 
-    cx.listener(move |this, _: &ClickEvent, window, cx| {
-        let index = this
-            .devices
-            .iter()
-            .position(|device| device.remote.id.to_string() == id);
-        if let Some(index) = index {
-            act(this, index, window, cx);
+    cx.listener(move |this, _: &ClickEvent, window, cx| act(this, &id, window, cx))
+}
+
+fn standing(member: Option<&Member>, this: bool) -> (bool, String) {
+    let now = atrix_client::now();
+    let trusted = member.is_none_or(|member| member.is_trusted(now));
+    let detail = match (this, trusted, member) {
+        (true, true, _) => "This device, trusted".to_owned(),
+        (true, false, _) => "This device, new".to_owned(),
+        (false, true, _) => "Trusted".to_owned(),
+        (false, false, Some(member)) => {
+            let hours = member.trusted_at().saturating_sub(now).div_ceil(3600);
+            format!("New, trusted automatically in {hours} h")
         }
-    })
+        (false, false, None) => "New".to_owned(),
+    };
+
+    (trusted, detail)
 }
 
 #[derive(Clone)]
 struct DeviceRow {
     id: String,
     name: String,
-    link: String,
     trusted: bool,
     detail: String,
     build: Option<(String, Hsla)>,
